@@ -4,7 +4,9 @@
 // 夹具只安排三笔绘制的位置和着色器；回放核心决定前置段和拆遍。
 #define main backend_fixture_main
 #define nvn_plat_flag backend_fixture_flag
+#define vkQueueSubmit backend_fixture_submit
 #include "t_backend_vk.c"
+#undef vkQueueSubmit
 #undef nvn_plat_flag
 #undef main
 __typeof__(backend_fixture_flag) nvn_plat_flag;
@@ -16,8 +18,11 @@ __typeof__(backend_fixture_flag) nvn_plat_flag;
 #include <stdatomic.h>
 
 static nvn_gpu_err test_err;
-static int hoist, pass_open, passes;
+static int hoist, exact_guard, span_hoist, pass_open, passes;
+static int rot_mixed, rot_wide;
+static VkSemaphore rot_submit_gate;
 static void (*prepare_write)(void *, size_t);
+void nvn_be_pool_add_flags(const void *, uint64_t, unsigned);
 
 #define REQUIRE(expr) do { if (!(expr)) { \
     fprintf(stderr, "mirror fixture line %d: %s (%d %s)\n", __LINE__, #expr, test_err.rc.code, test_err.why); \
@@ -26,7 +31,47 @@ static void (*prepare_write)(void *, size_t);
 
 int nvn_plat_flag(const char *key, int dflt) {
     if (!strcmp(key, "nvk_mirror_disjoint")) return hoist;
+    if (!strcmp(key, "nvk_mirror_exact_guard") && exact_guard) return 1;
+    if (!strcmp(key, "nvk_mirror_span_hoist")) return span_hoist;
+    if (rot_mixed) {
+        if (!strcmp(key, "nvk_land_defer_cs") || !strcmp(key, "nvk_land_defer_record_rot") ||
+            !strcmp(key, "nvk_land_defer_record_rot_subpage") || !strcmp(key, "nvk_land_defer_record_rot_mixed_copy"))
+            return 1;
+        if (!strcmp(key, "nvk_land_defer_record_rot_cap32")) return rot_wide;
+        if (!strcmp(key, "nvk_timeline_fence")) return getenv("S2A_TEST_ROT_TIMELINE") != NULL;
+    }
     return backend_fixture_flag(key, dflt);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits, VkFence fence) {
+    if (!rot_submit_gate) return backend_fixture_submit(queue, count, submits, fence);
+    REQUIRE(count == 1 && !submits[0].waitSemaphoreCount);
+    REQUIRE((submits[0].signalSemaphoreCount != 0) == (getenv("S2A_TEST_ROT_TIMELINE") != NULL));
+    const VkSemaphore gate = rot_submit_gate;
+    rot_submit_gate = VK_NULL_HANDLE;
+    VkSubmitInfo submit = submits[0];
+    VkTimelineSemaphoreSubmitInfoKHR timeline = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO_KHR};
+    if (submit.pNext) {
+        const VkTimelineSemaphoreSubmitInfoKHR *prior = submit.pNext;
+        REQUIRE(prior->sType == timeline.sType);
+        timeline = *prior;
+    }
+    const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    const uint64_t value = 1;
+    timeline.waitSemaphoreValueCount = 1;
+    timeline.pWaitSemaphoreValues = &value;
+    submit.pNext = &timeline;
+    submit.waitSemaphoreCount = 1;
+    submit.pWaitSemaphores = &gate;
+    submit.pWaitDstStageMask = &stages;
+    return backend_fixture_submit(queue, count, &submit, fence);
+}
+_Static_assert(__builtin_types_compatible_p(__typeof__(&vkQueueSubmit), PFN_vkQueueSubmit), "vkQueueSubmit ABI");
+
+size_t rp_platform_land_defer_install(struct nvn_dirty_deferred_source *source) {
+    (void)source;
+    REQUIRE(0);   // This producer is MIXED and must retain the eager path.
+    return 0;
 }
 
 static int (*dirty_fault)(void *, int, void *);
@@ -34,10 +79,15 @@ void dm_fault_hook_register(int (*fn)(void *, int, void *)) { dirty_fault = fn; 
 // 只允许完成回调写入本臂指定的物理字时认领一次缺页。宿主可能把受保护
 // 的写报告为 MAPERR 或 ACCERR，交给真实脏页钩子判定它是否能释放这页。
 static _Atomic(uintptr_t) landing_word;
+static _Atomic(uintptr_t) rot_landing_lo, rot_landing_hi;
 static void alias_page_fault(int sig, siginfo_t *info, void *context) {
     uintptr_t address = (uintptr_t)info->si_addr;
     if (info->si_code > 0 && address && dirty_fault &&
         atomic_compare_exchange_strong(&landing_word, &address, 0) &&
+        dirty_fault(info->si_addr, 1, context)) return;
+    address = (uintptr_t)info->si_addr;
+    const uintptr_t lo = atomic_load(&rot_landing_lo), hi = atomic_load(&rot_landing_hi);
+    if (info->si_code > 0 && lo && address >= lo && address < hi && dirty_fault &&
         dirty_fault(info->si_addr, 1, context)) return;
     _Exit(128 + sig);
 }
@@ -220,15 +270,114 @@ static void test_aligned_aliases(void) {
     REQUIRE(!sigaction(SIGSEGV, &old_action, NULL));
 }
 
+static void test_rotation_cap32(const char *shader_dir) {
+    enum { WRITES = 18, RANGE_BYTES = 20 };
+    const size_t page = nvn_dirty_page_size(), bytes = (WRITES + 2) * page;
+    uint8_t *guest = NULL;
+    REQUIRE(!posix_memalign((void **)&guest, page, bytes));
+    memset(guest, 0x52, bytes);
+    const uint64_t base = (uintptr_t)guest;
+    REQUIRE(nvn_dirty_log_configure(1));
+    nvn_dirty_add_range(guest, bytes);
+    REQUIRE(prepare_write && nvn_dirty_tracked(guest, bytes));
+    nvn_be_pool_add_flags(guest, bytes, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+    const nvn_gpu_layout_ent entry = {.cls = NVN_GPU_RES_SSBO, .access = NVN_GPU_ACC_W,
+                                      .count = 1, .stages = 1u << NVN_GPU_SH_CS};
+    const nvn_gpu_layout layout = {.ent = &entry, .nent = 1};
+    nvn_gpu_shader shader;
+    const nvn_gpu_pipe pipe = mk_cpipe(shader_dir, "compute_read_args.comp", &layout, &shader);
+    REQUIRE(pipe && shader);
+    nvn_gpu_buf a = NULL, b = NULL, readback = NULL;
+    REQUIRE(OK(nvn_gpu_buf_create(WRITES * 3 * sizeof(uint32_t), NVN_GPU_MEM_POOL_MIRROR, NULL, &readback, &test_err)));
+
+    nvn_be_sub_begin();
+    REQUIRE(rp_buf_resolve(g_cmd, base, bytes, &a, NULL));
+    commit_mirror();
+    const struct sigaction action = {.sa_sigaction = alias_page_fault, .sa_flags = SA_SIGINFO};
+    struct sigaction old_action;
+    REQUIRE(!sigaction(SIGSEGV, &action, &old_action));
+
+    nvn_be_sub_begin();
+    for (unsigned i = 0; i < WRITES; i++) {
+        const uint64_t off = (i + 1) * page;
+        const nvn_gpu_binding binding = {.cls = NVN_GPU_RES_SSBO, .u.b = {a, off, 16}};
+        nvn_gpu_set_pipe(g_cmd, pipe);
+        nvn_gpu_bind(g_cmd, NVN_GPU_SH_CS, &binding, 1);
+        nvn_gpu_dispatch(g_cmd, pipe, 1, 1, 1, NULL, 0);
+        REQUIRE(rp_post_gpu_write_tagged(base + off, 64, 16, 64, 64, 1, 1, RP_LAND_SSBO, NVN_GPU_SH_CS + 1));
+        const uint64_t args[] = {base + off, base + off + 16, 4};
+        REQUIRE(rp_op_copy_b2b_gpu(g_cmd, args, NULL));  // production OP_COPY_B2B GPU branch
+    }
+    REQUIRE(g_dev.timeline_semaphore_enabled && !g_pre);
+    const VkSemaphoreTypeCreateInfoKHR type = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO_KHR, .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE_KHR,
+    };
+    const VkSemaphoreCreateInfo gate_info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type};
+    VkSemaphore gate = VK_NULL_HANDLE;
+    REQUIRE(vkCreateSemaphore(g_dev.device, &gate_info, NULL, &gate) == VK_SUCCESS);
+    rot_submit_gate = gate;
+    const uint64_t first = nvn_be_sub_commit();
+    REQUIRE(!rot_submit_gate && !rp_fence_done(first));
+
+    nvn_be_sub_begin();
+    REQUIRE(rp_buf_resolve_readonly(g_cmd, base + page, RANGE_BYTES, &b, NULL));
+    REQUIRE(b && (b != a) == rot_wide && (g_pre != NULL) == rot_wide);
+    for (unsigned i = 0; i < WRITES; i++) {
+        const uint64_t off = (i + 1) * page, dst = i * 3 * sizeof(uint32_t);
+        REQUIRE(guest[off] == 0x52 && guest[off + 16] == 0x52 && guest[off + RANGE_BYTES] == 0x52);
+        nvn_gpu_copy_buf(g_cmd, b, off, readback, dst, 4);
+        nvn_gpu_copy_buf(g_cmd, b, off + 16, readback, dst + 4, 4);
+        nvn_gpu_copy_buf(g_cmd, b, off + RANGE_BYTES, readback, dst + 8, 4);
+    }
+    const uint64_t second = nvn_be_sub_commit();
+    REQUIRE(!rp_fence_done(first));
+    atomic_store(&rot_landing_hi, base + bytes);
+    atomic_store(&rot_landing_lo, base);
+    const PFN_vkSignalSemaphoreKHR signal = (PFN_vkSignalSemaphoreKHR)vkGetDeviceProcAddr(g_dev.device, "vkSignalSemaphoreKHR");
+    const VkSemaphoreSignalInfoKHR signal_info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO_KHR, .semaphore = gate, .value = 1,
+    };
+    REQUIRE(signal && signal(g_dev.device, &signal_info) == VK_SUCCESS);
+    REQUIRE(OK(nvn_gpu_fence_wait(second, 5000000000ull, &test_err)));
+    atomic_store(&rot_landing_lo, 0);
+    REQUIRE(rp_fence_done(first) && rp_fence_done(second) && !nvn_gpu_fence_failed());
+    const uint32_t *seen = (const uint32_t *)nvn_gpu_buf_cpu(readback);
+    REQUIRE(seen);
+    for (unsigned i = 0; i < WRITES; i++) {
+        const uint64_t off = (i + 1) * page;
+        uint32_t landed;
+        memcpy(&landed, guest + off + 16, sizeof landed);
+        REQUIRE(seen[i * 3] == 3 && seen[i * 3 + 1] == 3 && seen[i * 3 + 2] == UINT32_C(0x52525252));
+        REQUIRE(landed == 3 && guest[off + RANGE_BYTES] == 0x52);
+    }
+    REQUIRE(!nvn_unimpl_kinds());
+    nvn_gpu_shader_release(shader);
+    nvn_gpu_buf_release(readback, NULL, NULL);
+    vkDestroySemaphore(g_dev.device, gate, NULL);
+    nvn_be_pool_del(guest);
+    nvn_dirty_remove_range(guest);
+    free(guest);
+    REQUIRE(!sigaction(SIGSEGV, &old_action, NULL));
+    printf("ROT_CAP wide=%d writes=%u switched=%d exact_copy_and_eager_ok=1\n", rot_wide, WRITES, rot_wide);
+}
+
 int main(int argc, char **argv) {
     REQUIRE(argc == 3);
     const char *arm = argv[2];
-    const int overlap = !strcmp(arm, "overlap");
-    const int pending = !strcmp(arm, "pending");
+    const int span_read = !strcmp(arm, "span-read");
+    span_hoist = span_read || !strcmp(arm, "span-pending");
+    const int overlap = !strcmp(arm, "overlap") || span_read;
+    const int pending_gap = !strcmp(arm, "exact-pending-gap");
+    const int pending_hit = !strcmp(arm, "exact-pending-hit") || span_hoist;
+    const int grown_gap = !strcmp(arm, "exact-grown-gap");
+    const int pending = !strcmp(arm, "pending") || pending_gap || pending_hit;
     const int off = !strcmp(arm, "off");
     const int alias = !strcmp(arm, "alias");
-    REQUIRE(alias || overlap || pending || off || !strcmp(arm, "gap"));
+    rot_wide = !strcmp(arm, "rot-cap32-on");
+    rot_mixed = rot_wide || !strcmp(arm, "rot-cap32-off");
+    REQUIRE(rot_mixed || alias || overlap || pending || grown_gap || off || !strcmp(arm, "gap"));
     hoist = !off;
+    exact_guard = pending_gap || pending_hit || grown_gap;
     char why[256] = {0};
     REQUIRE(!s2a_vk_device_create(&g_dev, why, sizeof why));
     printf("device: %s (%s)\n", g_dev.properties.deviceName, g_dev.driver_name);
@@ -236,8 +385,9 @@ int main(int argc, char **argv) {
     g_desc.app_label = "replay-mirror-hoist";
     REQUIRE(open_backend());
 
-    if (alias) {
-        test_aligned_aliases();
+    if (alias || rot_mixed) {
+        if (alias) test_aligned_aliases();
+        else test_rotation_cap32(argv[1]);
         CHECK(OK(nvn_gpu_close(5000000000ull, &test_err)), "backend close failed: %s", test_err.why);
         CHECK(!s2a_vk_device_destroy(&g_dev, 1), "device destroy failed");
         return g_fail ? 1 : 0;
@@ -268,9 +418,16 @@ int main(int argc, char **argv) {
     const size_t pixel_bytes = WIDTH * HEIGHT * 4;
     nvn_gpu_buf readback = make_buf(pixel_bytes, NVN_GPU_MEM_SHARED, NULL);
     REQUIRE(pipe && tex && view && readback);
+    const uint64_t gpu_off = pending_hit ? 4 * page - sizeof(uint32_t) : 5 * page;
+    struct sigaction old_action;
+    if (pending_hit) {
+        struct sigaction action = {.sa_sigaction = alias_page_fault, .sa_flags = SA_SIGINFO};
+        REQUIRE(atomic_is_lock_free(&landing_word));
+        REQUIRE(!sigemptyset(&action.sa_mask) && !sigaction(SIGSEGV, &action, &old_action));
+        atomic_store(&landing_word, (uintptr_t)(guest + gpu_off));
+    }
     nvn_be_sub_begin();
     if (pending) {
-        const uint64_t gpu_off = 5 * page;
         const uint32_t marker = 0xdecafbad;
         // 完成回调在宿主写回；把目标页开放给它，回写数据仍必须来自 GPU。
         prepare_write(guest + gpu_off, sizeof marker);
@@ -281,13 +438,23 @@ int main(int argc, char **argv) {
     // [第 0 页，第 6 页] 的老桶包络罩住第 3 页。overlap 臂再让第一笔真实读取第 3 页。
     draw_column(view, pipe, overlap ? target : guest, 0);
     draw_column(view, pipe, guest + 6 * page, 1);
+    if (grown_gap) {
+        for (unsigned i = 0; i < 40; i++) {
+            REQUIRE(rp_buf_resolve(g_cmd, (uintptr_t)(guest + page + 2 * i), 1, &mirror, NULL));
+            REQUIRE(rp_buf_resolve(g_cmd, (uintptr_t)(guest + 5 * page + 2 * i), 1, &mirror, NULL));
+        }
+    }
     if (overlap) write_vertices(target, 1);
     write_vertices(target + 128, 1);
     draw_column(view, pipe, target + 128, 2);
     const int pre = g_pre != NULL;
     rp_pass_end(g_cmd);
     nvn_gpu_copy_tex_buf(g_cmd, tex, 0, 0, NULL, readback, 0, WIDTH * 4, pixel_bytes);
+    const void *span = pending_hit ? nvn_dirty_span(guest + gpu_off, sizeof(uint32_t)) : NULL;
+    REQUIRE(!pending_hit || (span && nvn_dirty_page_armed(span, guest + gpu_off)));
+    const uint64_t before_landing = nvn_dirty_now();
     commit_mirror();
+    if (pending_hit) REQUIRE(!sigaction(SIGSEGV, &old_action, NULL));
 
     static const uint8_t row[WIDTH][4] = {{255, 0, 0, 255}, {255, 0, 0, 255},
                                            {0, 255, 0, 255}, {0, 0, 0, 255}};
@@ -297,13 +464,15 @@ int main(int argc, char **argv) {
     for (int y = 0; y < HEIGHT; y++)
         for (int x = 0; x < WIDTH; x++) bad += memcmp(pixels + 4 * (y * WIDTH + x), row[x], 4) != 0;
     uint32_t landed = 0;
-    memcpy(&landed, guest + 5 * page, sizeof landed);
+    memcpy(&landed, guest + gpu_off, sizeof landed);
     printf("MIRROR_HOIST arm=%s pre=%d passes=%d draw1=%02x%02x%02x%02x bad_pixels=%u landed=%08x\n",
            arm, pre, passes, pixels[0], pixels[1], pixels[2], pixels[3], bad, landed);
-    const int want_pre = !off && !overlap && !pending;
+    const int want_pre = !off && !overlap && (!pending || pending_gap || span_hoist);
     CHECK(pre == want_pre && passes == 2 - want_pre, "%s: wrong pre-submit placement / pass count", arm);
     CHECK(!bad, "%s: rendered bytes changed", arm);
     CHECK(landed == (pending ? 0xdecafbadu : 0), "%s: GPU writeback changed", arm);
+    CHECK(!pending_hit || nvn_dirty_since_span(span, guest + gpu_off, sizeof landed, before_landing),
+          "%s: landing did not dirty the protected page", arm);
     CHECK(!nvn_unimpl_kinds(), "%s: replay reported unsupported calls", arm);
 
     nvn_gpu_buf_release(readback, NULL, NULL);
