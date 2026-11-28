@@ -23,6 +23,7 @@ static int rot_mixed, rot_wide;
 static VkSemaphore rot_submit_gate;
 static void (*prepare_write)(void *, size_t);
 void nvn_be_pool_add_flags(const void *, uint64_t, unsigned);
+void rp_buf_land_diag_log(double frames);
 
 #define REQUIRE(expr) do { if (!(expr)) { \
     fprintf(stderr, "mirror fixture line %d: %s (%d %s)\n", __LINE__, #expr, test_err.rc.code, test_err.why); \
@@ -38,6 +39,7 @@ int nvn_plat_flag(const char *key, int dflt) {
             !strcmp(key, "nvk_land_defer_record_rot_subpage") || !strcmp(key, "nvk_land_defer_record_rot_mixed_copy"))
             return 1;
         if (!strcmp(key, "nvk_land_defer_record_rot_cap32")) return rot_wide;
+        if (!strcmp(key, "nvk_land_defer_record_rot_ready_diag")) return getenv("S2A_TEST_ROT_READY_DIAG") != NULL;
         if (!strcmp(key, "nvk_timeline_fence")) return getenv("S2A_TEST_ROT_TIMELINE") != NULL;
     }
     return backend_fixture_flag(key, dflt);
@@ -358,6 +360,7 @@ static void test_rotation_cap32(const char *shader_dir) {
     nvn_dirty_remove_range(guest);
     free(guest);
     REQUIRE(!sigaction(SIGSEGV, &old_action, NULL));
+    rp_buf_land_diag_log(1);
     printf("ROT_CAP wide=%d writes=%u switched=%d exact_copy_and_eager_ok=1\n", rot_wide, WRITES, rot_wide);
 }
 

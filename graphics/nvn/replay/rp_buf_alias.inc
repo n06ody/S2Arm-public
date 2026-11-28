@@ -32,7 +32,7 @@ static void alias_stale(struct shadow *s, struct mirror *m, uint64_t at, uint64_
     if (q >= s->npages) q = s->npages - 1;
     if (m->path == MP_LOG) stale_set(m, p, q);
     const uint64_t off = at - (uintptr_t)s->mem;
-    record_rot_ready_dirty(m, off, off + len);
+    record_rot_ready_dirty(m, off, off + len, READY_ALIAS_DIRTY);
     memset(m->synced + p, 0, (q - p + 1) * sizeof *m->synced);
 }
 static void alias_dirty(const struct buf_alias *a, uint64_t lo, uint64_t hi) {

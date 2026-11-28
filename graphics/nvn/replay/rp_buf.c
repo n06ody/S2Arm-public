@@ -57,9 +57,16 @@ struct write_copy_set {
     struct write_copy_span spans[RP_GPU_WRITE_COPY_MAX];
 };
 struct land_admit_epoch { uint64_t pool, mapping, alias; };
+enum { ROT_READY_COMPARE_MAX = 64, ROT_READY_COMPARE_MIRRORS = 256 };
+struct land_rot_ready_compare {
+    unsigned count;
+    int overflow;
+    struct write_copy_span spans[ROT_READY_COMPARE_MAX];
+};
 struct land_rot_ready {
     uint64_t mapping;
     struct write_copy_set spans;
+    struct land_rot_ready_compare *compare;
 };
 struct gpu_write {
     uint64_t off, len, id;
@@ -99,7 +106,7 @@ struct mirror_admit {
     int untyped, readonly;
 };
 struct mirror { nvn_gpu_buf buf;
-                struct mirror_deferred *deferred; uint64_t *synced, *sub, *checked; uint64_t seen_map; uint8_t seen_ok, path; uint64_t use_sub, use_fence, prev_fence;
+                struct mirror_deferred *deferred; uint64_t *synced, *sub, *checked; uint64_t seen_map; uint8_t seen_ok, path, rot_ready_missing; uint64_t use_sub, use_fence, prev_fence;
                 uint64_t *stale, *stale_sum; uint64_t log_cur, log_id, alias_sub;
                 struct read_range reads[READ_BUCKETS]; struct mirror_exact *exact;
                 struct mirror_admit admit;
@@ -217,6 +224,18 @@ struct land_rot_counts {
     unsigned max_pending_writes, max_spans;
 };
 static struct land_rot_counts g_land_rot;
+enum rot_ready_missing {
+    READY_NEVER_SYNCED, READY_SYNC_BLOCKED, READY_SYNC_UNARMED, READY_SYNC_PARTIAL, READY_ALLOC_FAILED,
+    READY_MAPPING_RESET, READY_LOG_RESET, READY_LOG_DIRTY, READY_REPLAY_DIRTY, READY_ALIAS_DIRTY, READY_MISSING_COUNT
+};
+struct land_rot_ready_counts {
+    uint64_t merge_overflow, split_overflow, orig_uncovered, edge_pad_uncovered, log_emptied;
+    uint64_t wider_covers, wider_misses, wider_unavailable, no_ready_wider_unchecked;
+    uint64_t no_ready[READY_MISSING_COUNT];
+    unsigned max_ready_spans, max_wider_spans;
+};
+static struct land_rot_ready_counts g_land_rot_ready;   // g_bmu
+static unsigned g_rot_ready_compare_live;   // g_bmu, includes mirrors retained across windows
 enum { ROT_WRITER_PAIRS = RP_LAND_ORIGINS * RP_LAND_STAGES, ROT_MIXED_MASKS = 16 };
 _Static_assert(ROT_WRITER_PAIRS <= 64, "writer origin/stage provenance must fit its bitset");
 enum rot_cap_shape { ROT_CAP_OTHER_GEN, ROT_CAP_BAD_SPAN, ROT_CAP_SPANS_OVER, ROT_CAP_EDGE_OUT, ROT_CAP_EDGE_IN };
@@ -231,8 +250,8 @@ static struct land_rot_reject_diag g_land_rot_reject;   // g_bmu
 static const char *const land_origins[] = {"unknown", "ssbo", "ubop", "image_buffer", "texture_to_buffer",
                                           "update", "copy", "clear", "mixed"};
 static const char *const land_stages[] = {"none", "vs", "fs", "gs", "tcs", "tes", "cs"};
-static uint64_t g_rot_prev_mp, g_rot_extra_bytes;
-static int g_rot_config = -1;   // g_bmu; see land_record_rot_config_locked
+static uint64_t g_rot_prev_mp, g_rot_prev_probe_mp, g_rot_extra_bytes;
+static int g_rot_config = -1, g_rot_ready_diag;   // g_bmu; see land_record_rot_config_locked
 static struct { uint64_t sub, fence; } g_rot_accepted[ROT_ACCEPTED_CAP];  // g_bmu
 enum { ADMIT_NEITHER, ADMIT_OPEN, ADMIT_BORROW, ADMIT_BOTH, ADMIT_QUADRANTS };
 enum { BORROW_READONLY, BORROW_DISJOINT, BORROW_OVERLAP, BORROW_UNKNOWN, BORROW_BUCKETS };
@@ -295,9 +314,11 @@ int rp_buf_replay_versioned(void) { return (land_flags() & LAND_LAZY_UMA) != 0; 
 
 // Proof begins at the first mirror upload, before any GPU write registration.
 static int land_record_rot_config_locked(void) {
-    if (g_rot_config < 0)
+    if (g_rot_config < 0) {
         g_rot_config = nvn_plat_flag("nvk_land_defer_record_rot", 0) == 1 &&
                        nvn_plat_flag("nvk_land_defer_cs", 0) == 1;
+        g_rot_ready_diag = g_rot_config && nvn_plat_flag("nvk_land_defer_record_rot_ready_diag", 0) == 1;
+    }
     return g_rot_config;
 }
 
@@ -465,6 +486,31 @@ static void record_rot_reject_log(double frames, const struct land_rot_reject_di
     nvn_plat_log(NVN_PLAT_LOG_INFO, "land-defer-record-cap", line);
 }
 
+static void record_rot_ready_log(double frames, const struct land_rot_ready_counts *ready) {
+    char line[640];
+    snprintf(line, sizeof line,
+             "frames=%.0f ready_merge_overflow=%llu ready_split_overflow=%llu orig_uncovered=%llu "
+             "edge_pad_uncovered=%llu log_emptied=%llu wider_covers=%llu wider_misses=%llu wider_unavailable=%llu "
+             "max_ready_spans=%u max_wider_spans=%u",
+             frames, (unsigned long long)ready->merge_overflow, (unsigned long long)ready->split_overflow,
+             (unsigned long long)ready->orig_uncovered, (unsigned long long)ready->edge_pad_uncovered,
+             (unsigned long long)ready->log_emptied, (unsigned long long)ready->wider_covers,
+             (unsigned long long)ready->wider_misses, (unsigned long long)ready->wider_unavailable,
+             ready->max_ready_spans, ready->max_wider_spans);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "land-defer-record-ready", line);
+    snprintf(line, sizeof line,
+             "frames=%.0f never_synced=%llu sync_blocked=%llu sync_unarmed=%llu sync_partial=%llu "
+             "alloc_failed=%llu mapping_reset=%llu log_reset=%llu log_dirty=%llu replay_dirty=%llu "
+             "alias_dirty=%llu wider_unchecked=%llu",
+             frames, (unsigned long long)ready->no_ready[READY_NEVER_SYNCED],
+             (unsigned long long)ready->no_ready[READY_SYNC_BLOCKED], (unsigned long long)ready->no_ready[READY_SYNC_UNARMED],
+             (unsigned long long)ready->no_ready[READY_SYNC_PARTIAL], (unsigned long long)ready->no_ready[READY_ALLOC_FAILED],
+             (unsigned long long)ready->no_ready[READY_MAPPING_RESET], (unsigned long long)ready->no_ready[READY_LOG_RESET],
+             (unsigned long long)ready->no_ready[READY_LOG_DIRTY], (unsigned long long)ready->no_ready[READY_REPLAY_DIRTY],
+             (unsigned long long)ready->no_ready[READY_ALIAS_DIRTY], (unsigned long long)ready->no_ready_wider_unchecked);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "land-defer-record-no-ready", line);
+}
+
 void rp_buf_land_diag_log(double frames) {
     span_diag_log();
     if (land_flags() & LAND_READ_PROBE) {
@@ -507,6 +553,12 @@ void rp_buf_land_diag_log(double frames) {
         const int rot_diag = rp_buf_record_rot_on();
         const int flags = land_flags();
         const int reject_diag = flags & LAND_DEFER_RECORD_REJECT_DIAG;
+        const int ready_diag = g_rot_ready_diag;
+        struct land_rot_ready_counts ready;
+        if (ready_diag) {
+            ready = g_land_rot_ready;
+            memset(&g_land_rot_ready, 0, sizeof g_land_rot_ready);
+        }
         struct land_rot_counts rot;
         if (rot_diag) {
             rot = g_land_rot;
@@ -527,24 +579,27 @@ void rp_buf_land_diag_log(double frames) {
         if (nvn_dirty_read_probe_stats) nvn_dirty_read_probe_stats(&stats);
         char line[576];
         if (rot_diag) {
-            uint64_t ordinary = 0, pages, ns;
-            if (nvn_dirty_mp_stats) nvn_dirty_mp_stats(&ordinary, &pages, &ns);
-            const uint64_t total_mp = ordinary + stats.mp_calls;
+            uint64_t total_mp = 0, pages, ns;
+            if (nvn_dirty_mp_stats) nvn_dirty_mp_stats(&total_mp, &pages, &ns);
+            // probe_mp() calls mp(); its counter is a subset of the total.
             pthread_mutex_lock(&g_bmu);
             const uint64_t calls = total_mp >= g_rot_prev_mp ? total_mp - g_rot_prev_mp : total_mp;
+            const uint64_t probe_calls = stats.mp_calls >= g_rot_prev_probe_mp ?
+                                         stats.mp_calls - g_rot_prev_probe_mp : stats.mp_calls;
             g_rot_prev_mp = total_mp;
+            g_rot_prev_probe_mp = stats.mp_calls;
             pthread_mutex_unlock(&g_bmu);
             uint64_t range = 0;
             for (unsigned i = 1; i < ROT_RANGE_COUNT; i++) range += rot.range[i];
             snprintf(line, sizeof line,
-                     "frames=%.0f rot_admit=%llu two_slot_busy=%llu already_bound=%llu multi_backing=%llu range=%llu other=%llu gpu_inherit_bytes=%llu eager_writeback_bytes=%llu mprotect_calls=%llu replace_pages=%llu cross_submit=%llu same_submit_overlap=%llu pre_unavailable=%llu",
+                     "frames=%.0f rot_admit=%llu two_slot_busy=%llu already_bound=%llu multi_backing=%llu range=%llu other=%llu gpu_inherit_bytes=%llu eager_writeback_bytes=%llu mprotect_calls=%llu replace_pages=%llu cross_submit=%llu same_submit_overlap=%llu pre_unavailable=%llu mprotect_probe_calls=%llu",
                      frames, (unsigned long long)rot.admit, (unsigned long long)rot.reject[ROT_TWO_SLOT_BUSY],
                      (unsigned long long)rot.reject[ROT_ALREADY_BOUND], (unsigned long long)rot.reject[ROT_MULTI_BACKING],
                      (unsigned long long)range, (unsigned long long)rot.reject[ROT_OTHER],
                      (unsigned long long)rot.gpu_bytes, (unsigned long long)rot.eager_bytes,
                      (unsigned long long)calls, (unsigned long long)rot.replaced_pages,
                      (unsigned long long)rot.cross_submit, (unsigned long long)rot.same_submit_overlap,
-                     (unsigned long long)rot.reject[ROT_PRE_UNAVAILABLE]);
+                     (unsigned long long)rot.reject[ROT_PRE_UNAVAILABLE], (unsigned long long)probe_calls);
             nvn_plat_log(NVN_PLAT_LOG_INFO, "land-defer-record-rot", line);
             snprintf(line, sizeof line,
                      "frames=%.0f invalid_span=%llu unaligned_subpage=%llu pending_gt16=%llu spans_gt16=%llu "
@@ -590,6 +645,7 @@ void rp_buf_land_diag_log(double frames) {
                                           names[i], (unsigned long long)rot.first[i][0]);
             nvn_plat_log(NVN_PLAT_LOG_INFO, "land-defer-record-first", first);
             if (reject_diag) record_rot_reject_log(frames, &reject, rot.other[ROT_OTHER_WRITER_ORIGIN]);
+            if (ready_diag) record_rot_ready_log(frames, &ready);
             if (flags & LAND_DEFER_RECORD_MIXED_COPY) {
                 snprintf(line, sizeof line, "frames=%.0f admit=%llu range_unproved=%llu", frames,
                          (unsigned long long)rot.mixed_copy_admit, (unsigned long long)rot.mixed_copy_unproved);
@@ -786,6 +842,10 @@ static void mirror_free(struct mirror *m, int defer) {
     if (m->buf && !(defer && limbo_push(m->buf))) nvn_gpu_buf_release(m->buf, NULL, NULL);
     if (m->exact) free(m->exact->coarse);
     free(m->synced); free(m->sub); free(m->checked); free(m->stale); free(m->stale_sum); free(m->exact);
+    if (m->rot_ready && m->rot_ready->compare) {
+        free(m->rot_ready->compare);
+        --g_rot_ready_compare_live;
+    }
     free(m->rot_ready);
     memset(m, 0, sizeof *m);
 }
@@ -813,15 +873,14 @@ static void stale_clear(struct mirror *m, uint64_t k) {
     stale_clear_mask(m, k >> 6, 1ull << (k & 63));
 }
 
-static void record_rot_ready_dirty(struct mirror *m, uint64_t lo, uint64_t hi) {
-    if (!m->rot_ready) return;
-    struct write_copy_set *ready = &m->rot_ready->spans;
-    for (unsigned i = 0; i < ready->count;) {
-        struct write_copy_span *span = &ready->spans[i];
+static int record_rot_trim(struct write_copy_span *spans, unsigned *count, unsigned cap, uint64_t lo, uint64_t hi) {
+    int overflow = 0;
+    for (unsigned i = 0; i < *count;) {
+        struct write_copy_span *span = &spans[i];
         if (span->end <= lo || hi <= span->begin) { i++; continue; }
         if (lo <= span->begin && span->end <= hi) {
-            --ready->count;
-            memmove(span, span + 1, (ready->count - i) * sizeof *span);
+            --*count;
+            memmove(span, span + 1, (*count - i) * sizeof *span);
             continue;
         }
         if (lo <= span->begin) span->begin = hi;
@@ -829,15 +888,56 @@ static void record_rot_ready_dirty(struct mirror *m, uint64_t lo, uint64_t hi) {
         else {
             const uint64_t end = span->end;
             span->end = lo;
-            if (ready->count < RP_GPU_WRITE_COPY_MAX) {
-                memmove(span + 2, span + 1, (ready->count - i - 1) * sizeof *span);
+            if (*count < cap) {
+                memmove(span + 2, span + 1, (*count - i - 1) * sizeof *span);
                 span[1] = (struct write_copy_span){hi, end};
-                ready->count++;
-            }
+                ++*count;
+            } else overflow = 1;
         }
         i++;
     }
+    return overflow;
 }
+
+static void record_rot_ready_peak(const struct land_rot_ready *ready) {
+    if (ready->spans.count > g_land_rot_ready.max_ready_spans)
+        g_land_rot_ready.max_ready_spans = ready->spans.count;
+    const struct land_rot_ready_compare *compare = ready->compare;
+    if (compare && !compare->overflow && compare->count > g_land_rot_ready.max_wider_spans)
+        g_land_rot_ready.max_wider_spans = compare->count;
+}
+
+static void record_rot_ready_dirty(struct mirror *m, uint64_t lo, uint64_t hi, enum rot_ready_missing cause) {
+    if (!m->rot_ready) return;
+    struct land_rot_ready *ready = m->rot_ready;
+    const unsigned before = ready->spans.count;
+    const int overflow = record_rot_trim(ready->spans.spans, &ready->spans.count, RP_GPU_WRITE_COPY_MAX, lo, hi);
+    if (!g_rot_ready_diag) return;
+    if (before && !ready->spans.count) m->rot_ready_missing = cause;
+    g_land_rot_ready.split_overflow += overflow;
+    struct land_rot_ready_compare *compare = ready->compare;
+    if (compare && !compare->overflow)
+        compare->overflow = record_rot_trim(compare->spans, &compare->count, ROT_READY_COMPARE_MAX, lo, hi);
+    record_rot_ready_peak(ready);
+}
+
+static void record_rot_ready_reset(struct mirror *m, enum rot_ready_missing cause) {
+    struct land_rot_ready *ready = m->rot_ready;
+    if (!ready) return;
+    ready->spans.count = 0;
+    if (g_rot_ready_diag) m->rot_ready_missing = cause;
+    if (ready->compare) {
+        ready->compare->count = 0;
+        ready->compare->overflow = 0;
+    }
+}
+
+static void record_rot_ready_log_reset(struct mirror *m) {
+    if (!m->rot_ready) return;
+    const int remapped = g_rot_ready_diag && m->rot_ready->mapping != nvn_dirty_mapping_generation();
+    record_rot_ready_reset(m, remapped ? READY_MAPPING_RESET : READY_LOG_RESET);
+}
+
 struct log_fill { struct shadow *s; struct mirror *m; uint64_t n; };
 static void log_event(void *user, uintptr_t a, uintptr_t b) {   // 事件 [a, b)：宿主页对齐地址，裁到这个池
     struct log_fill *f = user; struct shadow *s = f->s; const size_t ps = nvn_dirty_page_size();
@@ -848,11 +948,11 @@ static void log_event(void *user, uintptr_t a, uintptr_t b) {   // 事件 [a, b)
     if (b > hi) b = hi;
     stale_set(f->m, (a - lo) / ps, (b - 1 - lo) / ps);
     const uintptr_t pool = (uintptr_t)s->mem;
-    if (b > pool) record_rot_ready_dirty(f->m, a > pool ? a - pool : 0, b - pool);
+    if (b > pool) record_rot_ready_dirty(f->m, a > pool ? a - pool : 0, b - pool, READY_LOG_DIRTY);
 }
 // 重建：先起游标（之后的写都会进日志），再按逐页代号标旧（这一刻之前的写），两者合起来不漏。整池 O(页数)，只在日志不可用时付一次。
 static int log_rebuild(struct shadow *s, struct mirror *m) {
-    if (m->rot_ready) m->rot_ready->spans.count = 0;
+    record_rot_ready_log_reset(m);
     if (!nvn_dirty_log_open(s->span, &m->log_id, &m->log_cur)) return 0;
     const size_t ps = nvn_dirty_page_size();
     enum { CH = 4096 };
@@ -886,7 +986,7 @@ static void log_drop(struct mirror *m) {
     m->stale = m->stale_sum = NULL;
     m->path = MP_PLAIN;
     m->seen_ok = 0;
-    if (m->rot_ready) m->rot_ready->spans.count = 0;
+    record_rot_ready_log_reset(m);
 }
 // 弱链接[replay]：nvn_vk_cold_mirror_track
 // 弱链接[replay]：nvn_vk_load_dc_mirror_write_begin
@@ -1093,7 +1193,7 @@ static void pages_invalidate_locked(struct shadow *s, uint64_t off, uint64_t len
     for (int i = 0; i < 2; i++) {
         struct mirror *m = &s->m[i];
         if (i == skip_mi || !m->synced) continue;
-        record_rot_ready_dirty(m, off, off + len);
+        record_rot_ready_dirty(m, off, off + len, READY_REPLAY_DIRTY);
         for (uint64_t k = p; k <= q && k < s->npages; k++) m->synced[k] = 0;
     }
 }
@@ -1522,17 +1622,53 @@ static void record_rot_note_writer(const struct gpu_write *w) {
     diag->mixed_unlisted++;
 }
 
+// Apply the same exact sorted union to the proof and to its wider comparison.
+// A full set can still absorb a touching or overlapping insertion.
+static int record_rot_insert(struct write_copy_span *spans, unsigned *count, unsigned cap,
+                             struct write_copy_span span) {
+    unsigned first = 0;
+    while (first < *count && spans[first].end < span.begin) first++;
+    unsigned end = first;
+    while (end < *count && spans[end].begin <= span.end) {
+        if (spans[end].begin < span.begin) span.begin = spans[end].begin;
+        if (spans[end].end > span.end) span.end = spans[end].end;
+        end++;
+    }
+    if (first == end && *count == cap) return 0;
+    memmove(spans + first + 1, spans + end, (*count - end) * sizeof span);
+    spans[first] = span;
+    *count = *count - (end - first) + 1;
+    return 1;
+}
+
 static void record_rot_ready_add(struct mirror *m, uint64_t mapping, uint64_t first, uint64_t end) {
-    if (!m->rot_ready) m->rot_ready = calloc(1, sizeof *m->rot_ready);
-    if (!m->rot_ready) return;
+    const int diag = g_rot_ready_diag;
+    if (!m->rot_ready) {
+        m->rot_ready = calloc(1, sizeof *m->rot_ready);
+        if (!m->rot_ready) {
+            if (diag) m->rot_ready_missing = READY_ALLOC_FAILED;
+            return;
+        }
+        if (diag && g_rot_ready_compare_live < ROT_READY_COMPARE_MIRRORS) {
+            m->rot_ready->compare = calloc(1, sizeof *m->rot_ready->compare);
+            if (m->rot_ready->compare) ++g_rot_ready_compare_live;
+        }
+    }
     struct land_rot_ready *ready = m->rot_ready;
     if (ready->mapping != mapping) {
+        record_rot_ready_reset(m, READY_MAPPING_RESET);
         ready->mapping = mapping;
-        ready->spans.count = 0;
     }
-    const struct write_copy_set new = {1, {{first, end}}};
-    if (ready->spans.count) write_copy_union(&ready->spans, &new);
-    if (!ready->spans.count) ready->spans = new;
+    const struct write_copy_span span = {first, end};
+    const int inserted = record_rot_insert(ready->spans.spans, &ready->spans.count, RP_GPU_WRITE_COPY_MAX, span);
+    if (!inserted) ready->spans = (struct write_copy_set){1, {span}};
+    if (diag) {
+        g_land_rot_ready.merge_overflow += !inserted;
+        struct land_rot_ready_compare *compare = ready->compare;
+        if (compare && !compare->overflow)
+            compare->overflow = !record_rot_insert(compare->spans, &compare->count, ROT_READY_COMPARE_MAX, span);
+        record_rot_ready_peak(ready);
+    }
 }
 
 // The regular uploader proves initialized RO pages as it clears stale bits.
@@ -1543,34 +1679,62 @@ static int record_rot_log_current(const struct shadow *s, const struct mirror *m
     return nvn_dirty_log_open(s->span, &ident, &head) && ident == m->log_id && head == m->log_cur;
 }
 
-static enum rot_range_reason record_rot_fresh(struct shadow *s, struct mirror *m, const struct land_record_rot *plan,
-                                              size_t page, int has_edges) {
-    if (!s->rot_tracked || m->path != MP_LOG) return ROT_RANGE_FRESH_UNTRACKED;
-    if (!m->rot_ready || !m->rot_ready->spans.count) return ROT_RANGE_FRESH_NO_READY;
-    if (m->rot_ready->mapping != plan->mapping_epoch) return ROT_RANGE_EPOCH;
-    struct log_fill f = {s, m, 0};
-    if (!nvn_dirty_log_read(s->span, m->log_id, &m->log_cur, log_event, &f)) {
-        m->rot_ready->spans.count = 0;
-        return ROT_RANGE_FRESH_GAP;
-    }
-    rp_perf_add(RP_PERF_BUF_LOG_EV, f.n);
-    if (!record_rot_log_current(s, m)) return ROT_RANGE_FRESH_GAP;
-    const struct write_copy_set *ready = &m->rot_ready->spans;
+static int record_rot_covers(const struct shadow *s, const struct land_record_rot *plan, size_t page, int pad,
+                             const struct write_copy_span *spans, unsigned count) {
     unsigned j = 0;
     for (unsigned i = 0; i < plan->nspans; i++) {
         const nvn_gpu_mirror_range span = plan->spans[i];
         uint64_t lo = span.off, end = lo + span.bytes;
-        if (has_edges) {
+        if (pad) {
             // Boundary ownership was checked before rounding out the proof
             // (the Vulkan copy still uses the exact byte range).
             lo -= ((uintptr_t)s->mem + lo) & (page - 1);
             end += (-(uintptr_t)(s->mem + end)) & (page - 1);
         }
-        while (j < ready->count && ready->spans[j].end <= lo) j++;
-        if (j == ready->count || lo < ready->spans[j].begin || end > ready->spans[j].end)
-            return ROT_RANGE_FRESH_UNCOVERED;
+        while (j < count && spans[j].end <= lo) j++;
+        if (j == count || lo < spans[j].begin || end > spans[j].end) return 0;
     }
-    return ROT_RANGE_OK;
+    return 1;
+}
+
+static enum rot_range_reason record_rot_fresh(struct shadow *s, struct mirror *m, const struct land_record_rot *plan,
+                                              size_t page, int has_edges) {
+    if (!s->rot_tracked || m->path != MP_LOG) return ROT_RANGE_FRESH_UNTRACKED;
+    const int diag = g_rot_ready_diag;
+    struct land_rot_ready *ready = m->rot_ready;
+    if (diag && ready) record_rot_ready_peak(ready);
+    if (!ready || !ready->spans.count) {
+        if (diag) {
+            g_land_rot_ready.no_ready[m->rot_ready_missing]++;
+            // The production early return has not consumed the dirty log.
+            // A nonempty comparison here is not proof of current coverage.
+            const struct land_rot_ready_compare *compare = ready ? ready->compare : NULL;
+            if (compare && compare->count && !compare->overflow && ready->mapping == plan->mapping_epoch)
+                g_land_rot_ready.no_ready_wider_unchecked++;
+        }
+        return ROT_RANGE_FRESH_NO_READY;
+    }
+    if (ready->mapping != plan->mapping_epoch) return ROT_RANGE_EPOCH;
+    struct log_fill f = {s, m, 0};
+    if (!nvn_dirty_log_read(s->span, m->log_id, &m->log_cur, log_event, &f)) {
+        record_rot_ready_log_reset(m);
+        return ROT_RANGE_FRESH_GAP;
+    }
+    rp_perf_add(RP_PERF_BUF_LOG_EV, f.n);
+    if (!record_rot_log_current(s, m)) return ROT_RANGE_FRESH_GAP;
+    if (record_rot_covers(s, plan, page, has_edges, ready->spans.spans, ready->spans.count)) return ROT_RANGE_OK;
+    if (diag) {
+        if (!ready->spans.count) g_land_rot_ready.log_emptied++;
+        else if (has_edges && record_rot_covers(s, plan, page, 0, ready->spans.spans, ready->spans.count))
+            g_land_rot_ready.edge_pad_uncovered++;
+        else g_land_rot_ready.orig_uncovered++;
+        const struct land_rot_ready_compare *compare = ready->compare;
+        if (!compare || compare->overflow) g_land_rot_ready.wider_unavailable++;
+        else if (record_rot_covers(s, plan, page, has_edges, compare->spans, compare->count))
+            g_land_rot_ready.wider_covers++;
+        else g_land_rot_ready.wider_misses++;
+    }
+    return ROT_RANGE_FRESH_UNCOVERED;
 }
 
 // Sort bounded source spans once, then merge the copy union without losing
@@ -1883,7 +2047,7 @@ static int record_rot_try(struct shadow *s, const struct gpu_write *first, uint6
         const uint64_t off = (uintptr_t)(s->mem + span.off) - s->page0;
         const uint64_t first_page = off / page, last_page = (off + span.bytes - 1) / page;
         memset(dst->synced + first_page, 0, (last_page - first_page + 1) * sizeof *dst->synced);
-        record_rot_ready_dirty(dst, span.off, span.off + span.bytes);
+        record_rot_ready_dirty(dst, span.off, span.off + span.bytes, READY_REPLAY_DIRTY);
         // The earlier transfer belongs to this command. If CPU bytes later
         // have to be uploaded here, order them on the GPU after inheritance.
         mirror_note_read(dst, first_page, last_page);
@@ -3031,6 +3195,7 @@ static int resolve_log(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t
     const uint64_t p = ((uintptr_t)addr - s->page0) / ps, q = ((uintptr_t)addr + len - 1 - s->page0) / ps;
     const int prove = s->rot_tracked && !s->ngw && !s->inherit_sub && !s->m[0].deferred && !s->m[1].deferred;
     const uint64_t mapping = prove ? nvn_dirty_mapping_generation() : 0;
+    const int diag = s->rot_tracked && g_rot_ready_diag;
     uint64_t words = 0, pages = 0;
     for (uint64_t w = p >> 6; w <= q >> 6;) {   // 每次跳到下一个非零字：汇总字为 0 的整 4096 页一步跨过
         const uint64_t sw = w >> 6, sbits = m->stale_sum[sw] >> (w & 63);
@@ -3052,6 +3217,13 @@ static int resolve_log(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t
                     nvn_dirty_page_armed(s->span, (const void *)(s->page0 + (uintptr_t)(k * ps)))) stale_clear(m, k);
             }
             bits &= ~mask;
+            if (diag && !m->rot_ready) {
+                // Prior established proofs retain the reason that emptied
+                // them. Before the first proof, record the last sync outcome.
+                if (!prove) m->rot_ready_missing = READY_SYNC_BLOCKED;
+                else if (m->stale[w] & mask) m->rot_ready_missing = READY_SYNC_UNARMED;
+                else m->rot_ready_missing = READY_SYNC_PARTIAL;
+            }
             if (prove && !(m->stale[w] & mask)) {
                 const uintptr_t lo = s->page0 + i * ps, hi = s->page0 + (j + 1) * ps;
                 // Only complete host pages belong in the proof.
@@ -3367,10 +3539,12 @@ void rp_buf_reset(void) {
     memset(&g_land_defer, 0, sizeof g_land_defer);
     memset(&g_land_admit, 0, sizeof g_land_admit);
     memset(&g_land_rot, 0, sizeof g_land_rot);
+    memset(&g_land_rot_ready, 0, sizeof g_land_rot_ready);
     memset(&g_land_rot_reject, 0, sizeof g_land_rot_reject);
     memset(g_rot_accepted, 0, sizeof g_rot_accepted);
-    g_rot_prev_mp = 0;
+    g_rot_prev_mp = g_rot_prev_probe_mp = 0;
     g_rot_config = -1;
+    g_rot_ready_diag = 0;
     g_land_admit_diag = 0;
     if (rp_buf_land_guard_active()) alias_epoch++;
     __atomic_store_n(&g_land_flags, -1, __ATOMIC_RELEASE);

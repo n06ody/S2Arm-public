@@ -50,7 +50,8 @@ static char g_land_probe_line[768];
 static int g_flag_land_admit_diag, g_flag_land_record_rot, g_flag_rot_land_bound;
 static int g_flag_land_record_rot_subpage, g_flag_land_record_rot_reject_diag;
 static int g_flag_land_record_rot_mixed_copy;
-static int g_flag_land_record_rot_cap32;
+static int g_flag_land_record_rot_cap32, g_flag_land_record_rot_ready_diag;
+static char g_record_ready_line[640], g_record_no_ready_line[640];
 static char g_admit_log[4][220], g_admit_first_reject[360], g_record_rot_line[576], g_record_first_line[768];
 static char g_record_range_line[576];
 static char g_record_other_line[576], g_record_subpage_line[576];
@@ -84,6 +85,14 @@ void nvn_plat_log(int level, const char *cls, const char *text) {
     }
     if (cls && !strcmp(cls, "land-defer-record-rot")) {
         snprintf(g_record_rot_line, sizeof g_record_rot_line, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-defer-record-ready")) {
+        snprintf(g_record_ready_line, sizeof g_record_ready_line, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-defer-record-no-ready")) {
+        snprintf(g_record_no_ready_line, sizeof g_record_no_ready_line, "%s", text);
         return;
     }
     if (cls && !strcmp(cls, "land-defer-record-range")) {
@@ -225,6 +234,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_land_defer_record_rot_reject_diag")) return g_flag_land_record_rot_reject_diag;
     if (!strcmp(name, "nvk_land_defer_record_rot_mixed_copy")) return g_flag_land_record_rot_mixed_copy;
     if (!strcmp(name, "nvk_land_defer_record_rot_cap32")) return g_flag_land_record_rot_cap32;
+    if (!strcmp(name, "nvk_land_defer_record_rot_ready_diag")) return g_flag_land_record_rot_ready_diag;
     if (!strcmp(name, "nvk_land_bound")) return g_flag_rot_land_bound;
     if (!strcmp(name, "nvk_land_lazy_uma")) return g_flag_land_lazy_uma;
     if (!strcmp(name, "nvk_land_upload_versions")) return g_flag_land_upload_versions;
@@ -467,7 +477,11 @@ void nvn_dirty_stats(uint64_t *f, uint64_t *p) { *f = 0; *p = 0; }
 static uint64_t g_dirty_map = 1; uint64_t nvn_dirty_mapping_generation(void) { return g_dirty_map; }
 static int g_block_unreliable;
 int nvn_dirty_tracking_unreliable(void) { return g_block_unreliable; }
-void nvn_dirty_mp_stats(uint64_t *c, uint64_t *g, uint64_t *n) { *c = 0; *g = 0; *n = 0; }
+static uint64_t g_fake_mp_total, g_fake_mp_probe;
+void nvn_dirty_mp_stats(uint64_t *c, uint64_t *g, uint64_t *n) { *c = g_fake_mp_total; *g = 0; *n = 0; }
+void nvn_dirty_read_probe_stats(struct nvn_dirty_read_probe_stats *out) {
+    *out = (struct nvn_dirty_read_probe_stats){.mp_calls = g_fake_mp_probe};
+}
 void nvn_dirty_span_stats(uint64_t *h, uint64_t *s, uint64_t *n) { *h = 0; *s = 0; *n = 0; }
 void nvn_dirty_slot_stats(int *live, int *used, uint64_t *adds) { *live = 0; *used = 0; *adds = 0; }
 uint64_t nvn_dirty_now(void) { return g_dirty_now; }
@@ -7879,7 +7893,7 @@ static void t_land_defer_record_cap32(size_t page) {
 
 static void t_land_defer_record_ranges(size_t page) {
     enum { FIVE, FULL, COALESCE, PENDING_OVER_OFF, PENDING_OVER, CAP_17, CAP_32, CAP_33, CAP_EDGE, CAP_IN, CAP_BAD,
-           SPANS_OVER, WIDE_SPANS_OVER, NO_TRACK, NO_READY, GAP, EPOCH };
+           SPANS_OVER, WIDE_SPANS_OVER, NO_TRACK, NO_READY, GAP, EPOCH, READY_MERGE, READY_SPLIT, READY_EMPTY, READY_MISS, READY_OFF, READY_MAP_RESET, READY_LOG_RESET };
     static const struct {
         unsigned writes, copies, max_pending, max_spans;
         const char *reject;
@@ -7901,6 +7915,13 @@ static void t_land_defer_record_ranges(size_t page) {
         [NO_READY] = {1, 0, 1, 1, "freshness_no_ready"},
         [GAP] = {1, 0, 1, 1, "freshness_gap"},
         [EPOCH] = {1, 0, 1, 1, "epoch_mismatch"},
+        [READY_MERGE] = {1, 0, 1, 1, "freshness_uncovered"},
+        [READY_SPLIT] = {1, 0, 1, 1, "freshness_uncovered"},
+        [READY_EMPTY] = {1, 0, 1, 1, "freshness_uncovered"},
+        [READY_MISS] = {1, 0, 1, 1, "freshness_uncovered"},
+        [READY_OFF] = {1, 0, 1, 1, "freshness_uncovered"},
+        [READY_MAP_RESET] = {1, 0, 1, 1, "freshness_no_ready"},
+        [READY_LOG_RESET] = {1, 0, 1, 1, "freshness_no_ready"},
     };
     const int previous_log = g_flag_buf_dirtylog;
     const int previous_merge = g_flag_land_merge;
@@ -7910,7 +7931,8 @@ static void t_land_defer_record_ranges(size_t page) {
         const unsigned count = cases[i].writes;
         const int cap_contiguous = CAP_17 <= i && i <= CAP_BAD;
         const unsigned stride = i == COALESCE || cap_contiguous ? 1 : 2;
-        const size_t bytes = (stride * (count - 1) + 2) * page;
+        const size_t bytes = (i >= READY_MERGE ? 12 : stride * (count - 1) + 2) * page;
+        const size_t target = i == READY_SPLIT ? 2 * page : 0;
         uint8_t *guest = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         CHECK(guest != MAP_FAILED);
         if (guest == MAP_FAILED) continue;
@@ -7918,6 +7940,7 @@ static void t_land_defer_record_ranges(size_t page) {
         g_flag_buf_dirtylog = g_flag_land_defer_cs = g_flag_land_record_rot = g_buf_cpu_auto = 1;
         g_flag_land_record_rot_reject_diag = PENDING_OVER <= i && i <= CAP_BAD;
         g_flag_land_record_rot_cap32 = i == WIDE_SPANS_OVER;
+        g_flag_land_record_rot_ready_diag = i == NO_READY || (i >= READY_MERGE && i != READY_OFF);
         g_flag_land_record_rot_subpage = i == CAP_EDGE || i == CAP_IN;
         g_flag_land_merge = i != COALESCE && !cap_contiguous;
         rp_test_gw_merge_reload();
@@ -7937,12 +7960,33 @@ static void t_land_defer_record_ranges(size_t page) {
 
         nvn_be_sub_begin();
         nvn_gpu_buf source = NULL;
-        CHECK(rp_buf_resolve(&g_fake_cmd, base, pool_bytes, &source, NULL) && source && source->cpu);
+        if (i == READY_MERGE || i == READY_SPLIT) {
+            const size_t prefix = i == READY_SPLIT ? 4 * page : page;
+            const unsigned next = i == READY_SPLIT ? 6 : 2;
+            const unsigned last = i == READY_SPLIT ? 10 : 8;
+            CHECK(rp_buf_resolve(&g_fake_cmd, base, prefix, &source, NULL));
+            for (unsigned k = next; k <= last; k += 2) {
+                nvn_gpu_buf more = NULL;
+                CHECK(rp_buf_resolve(&g_fake_cmd, base + k * page, page, &more, NULL) && more == source);
+            }
+        } else {
+            const int skip = i == READY_MISS || i == READY_OFF;
+            const size_t warm = i >= READY_EMPTY ? page : pool_bytes;
+            CHECK(rp_buf_resolve(&g_fake_cmd, base + (skip ? 4 * page : 0), warm, &source, NULL));
+        }
         if (!source || !source->cpu) abort();
+        if (i == READY_MAP_RESET || i == READY_LOG_RESET) {
+            // On reopen the ordinary generation comparison leaves the
+            // already-synchronized page clean, but discards the proof.
+            ++g_rot_log_id;
+            if (i == READY_MAP_RESET) ++g_dirty_map;
+            nvn_gpu_buf reopened = NULL;
+            CHECK(rp_buf_resolve(&g_fake_cmd, base, page, &reopened, NULL) && reopened == source);
+        }
         // Register writes in reverse order. F2 resolves only the first page
         // but must inherit the exact union of all outstanding ranges.
         for (unsigned j = count; j > 0; j--) {
-            size_t off = stride * (j - 1) * page;
+            size_t off = target + stride * (j - 1) * page;
             size_t copy = page;
             if (i == CAP_EDGE && j > 1) off -= 4;
             if (j == 1 && (i == CAP_EDGE || i == CAP_IN)) {
@@ -7962,12 +8006,19 @@ static void t_land_defer_record_ranges(size_t page) {
         const uint64_t fence = rp_sub_fence();
         nvn_be_sub_commit();
 
+        if (i == READY_SPLIT || i == READY_EMPTY) {
+            const unsigned k = i == READY_SPLIT ? 1 : 0;
+            g_rot_log[0].lo = base + k * page;
+            g_rot_log[0].hi = base + (k + 1) * page;
+            g_rot_log_head = 1;
+            g_rot_page_gen[k] = ++g_dirty_now;
+        }
         if (i == GAP) g_rot_log_head = sizeof g_rot_log / sizeof g_rot_log[0] + 1;
         if (i == EPOCH) g_rot_change_map_on_open = 1;
         nvn_be_sub_begin();
         nvn_gpu_buf destination = NULL;
         g_rot_log_reads = g_rot_log_opens = 0;
-        CHECK(rp_buf_resolve_readonly(&g_fake_cmd, base, page, &destination, NULL));
+        CHECK(rp_buf_resolve_readonly(&g_fake_cmd, base + target, page, &destination, NULL));
         if (i == PENDING_OVER_OFF) {
             normal_reads = g_rot_log_reads;
             normal_opens = g_rot_log_opens;
@@ -7986,7 +8037,7 @@ static void t_land_defer_record_ranges(size_t page) {
         fake_complete_first(1);
         CHECK(rp_fence_done(fence));
         for (unsigned j = 0; j < count; j++) {
-            size_t off = stride * j * page;
+            size_t off = target + stride * j * page;
             if (i == CAP_EDGE && j) off -= 4;
             if (i == CAP_IN && !j) off += 4;
             CHECK(pool[off] == 0xa1 + j);
@@ -7998,7 +8049,37 @@ static void t_land_defer_record_ranges(size_t page) {
         fake_complete(NVN_GPU_DONE_OK);
         g_record_rot_line[0] = g_record_range_line[0] = 0;
         g_record_cap_line[0] = g_record_cap_writes[0] = 0;
+        g_record_ready_line[0] = g_record_no_ready_line[0] = 0;
+        if (i == NO_READY) {
+            // The seven calls from the probe are already part of the eleven
+            // counted by mp(), just as in nvn_dirty.c.
+            g_fake_mp_total = 11;
+            g_fake_mp_probe = 7;
+        }
         rp_buf_land_diag_log(1);
+        if (i == NO_READY) {
+            CHECK(record_rot_field(g_record_rot_line, "mprotect_calls") == 11);
+            CHECK(record_rot_field(g_record_rot_line, "mprotect_probe_calls") == 7);
+            CHECK(record_rot_field(g_record_no_ready_line, "sync_unarmed") == 1);
+            g_fake_mp_total = g_fake_mp_probe = 0;
+        }
+        if (READY_MERGE <= i && i < READY_OFF) {
+            CHECK(record_rot_field(g_record_ready_line, "ready_merge_overflow") == (unsigned)(i == READY_MERGE));
+            CHECK(record_rot_field(g_record_ready_line, "ready_split_overflow") == (unsigned)(i == READY_SPLIT));
+            CHECK(record_rot_field(g_record_ready_line, "log_emptied") == (unsigned)(i == READY_EMPTY));
+            CHECK(record_rot_field(g_record_ready_line, "orig_uncovered") == (unsigned)(i != READY_EMPTY));
+            CHECK(record_rot_field(g_record_ready_line, "edge_pad_uncovered") == 0);
+            CHECK(record_rot_field(g_record_ready_line, "wider_covers") == (unsigned)(i == READY_MERGE || i == READY_SPLIT));
+            CHECK(record_rot_field(g_record_ready_line, "max_ready_spans") == (i <= READY_SPLIT ? 4u : 1u));
+            CHECK(record_rot_field(g_record_ready_line, "max_wider_spans") == (i <= READY_SPLIT ? 5u : 1u));
+            CHECK(record_rot_field(g_record_ready_line, "wider_misses") == (unsigned)(i > READY_SPLIT));
+        }
+        if (i == READY_OFF) CHECK(!g_record_ready_line[0] && !g_record_no_ready_line[0]);
+        if (i == READY_MAP_RESET || i == READY_LOG_RESET) {
+            CHECK(record_rot_field(g_record_no_ready_line, "mapping_reset") == (unsigned)(i == READY_MAP_RESET));
+            CHECK(record_rot_field(g_record_no_ready_line, "log_reset") == (unsigned)(i == READY_LOG_RESET));
+            CHECK(record_rot_field(g_record_no_ready_line, "never_synced") == 0);
+        }
         check_record_range_reason(cases[i].reject);
         CHECK(record_rot_field(g_record_rot_line, "cross_submit") == 1);
         CHECK(record_rot_field(g_record_rot_line, "rot_admit") == (unsigned)!cases[i].reject);
@@ -8028,7 +8109,7 @@ static void t_land_defer_record_ranges(size_t page) {
 
         nvn_be_pool_del(pool);
         g_flag_land_record_rot_reject_diag = g_flag_land_record_rot_subpage = 0;
-        g_flag_land_record_rot_cap32 = 0;
+        g_flag_land_record_rot_cap32 = g_flag_land_record_rot_ready_diag = 0;
         g_test_host_page = 0;
         g_rot_track_guest = NULL;
         g_rot_track_bytes = 0;
