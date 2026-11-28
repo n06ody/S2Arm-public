@@ -15,12 +15,15 @@
 #include "nvn_deswizzle.h"
 #include "../replay/nvn_unimpl.h"
 #include "../replay/nvn_plat.h"
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 static int g_fail, g_checks;
 // 红行立刻刷出：dirty_span_memo_mutation_test.py 经管道读本进程的输出，管道上 stdio 整块缓冲；变异体放行池外访问后，
@@ -40,24 +43,178 @@ static int g_dl_unread, g_dl_lines;   // 逐笔日志（cls "draw"）：含「�
 static int g_mm_lines; static char g_mm_last[200];   // #1810：「贴图类型不符」行数与最近一行
 static char g_spill_line[300]; static const char *g_cs_note_stub;   // spill 派发日志行（回放层，cls "replay"）/ 后端给的「没走出库」原因替身
 const char *nvk_shader_cs_lib_note(const uint8_t key[8]) { (void)key; return g_cs_note_stub; }   // 弱符号的真实现在 nvk_shader.c；这里给回放核心用例一个可控替身
-void nvn_plat_log(int level, const char *cls, const char *text) { if (cls && text && !strcmp(cls, "replay") && strstr(text, "spill 派发")) snprintf(g_spill_line, sizeof g_spill_line, "%s", text); if (cls && text && !strcmp(cls, "tex") && strstr(text, "贴图类型不符")) { g_mm_lines++; snprintf(g_mm_last, sizeof g_mm_last, "%s", text); } if (cls && text && !strcmp(cls, "draw")) { if (strstr(text, "读不到")) g_dl_unread++; if (strstr(text, " 存")) g_dl_lines++; } if (cls && !strcmp(cls, "tex-reupload-summary")) { snprintf(g_tdiag_summary, sizeof g_tdiag_summary, "%s", text); g_tdiag_summaries++; return; } if (cls && !strcmp(cls, "tex-reupload")) { if (g_tdiag_n < 32) snprintf(g_tdiag_lines[g_tdiag_n], 320, "%s", text); g_tdiag_n++; return; } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "类型 3 句柄的采样器号")) { g_csd_lines++; snprintf(g_csd_line, sizeof g_csd_line, "%s", text); } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "常量缓冲句柄指向没登记的贴图号")) { g_ubo_zero_lines++; snprintf(g_ubo_zero_line, sizeof g_ubo_zero_line, "%s", text); } if (cls && !strcmp(cls, "poolstats")) { if (g_ps_n < 8) snprintf(g_ps_lines[g_ps_n], 320, "%s", text); g_ps_n++; return; } if(level == NVN_PLAT_LOG_RED && strstr(text,"后续不同原因详情省略（最多8）"))g_arena_truncated_lines++; if (level == NVN_PLAT_LOG_RED && strstr(text,"arena_alloc_failed rc=")) { if(g_arena_detail_lines<32)snprintf(g_arena697_lines[g_arena_detail_lines],256,"%s",text); g_arena_detail_lines++; snprintf(g_arena_detail,sizeof g_arena_detail,"%s",text); } if (level == NVN_PLAT_LOG_RED && text && strstr(text, "图形管线建失败")) { g_pf_red++; snprintf(g_pf_last, sizeof g_pf_last, "%s", text); } if (level == NVN_PLAT_LOG_RED) { g_red_lines++; snprintf(g_last_red, sizeof g_last_red, "%s", text); } }
+static char g_land_diag_last[512];
+static int g_land_diag_lines, g_flag_land_diag;
+static int g_flag_land_read_probe, g_flag_land_defer_cs, g_flag_land_defer_inherit;
+static char g_land_probe_line[768];
+static int g_flag_land_admit_diag, g_flag_land_record_rot, g_flag_rot_land_bound;
+static int g_flag_land_record_rot_subpage, g_flag_land_record_rot_reject_diag;
+static int g_flag_land_record_rot_mixed_copy;
+static int g_flag_land_record_rot_cap32, g_flag_land_record_rot_ready_diag;
+static char g_record_ready_line[640], g_record_no_ready_line[640];
+static char g_admit_log[4][220], g_admit_first_reject[360], g_record_rot_line[576], g_record_first_line[768];
+static char g_record_range_line[576];
+static char g_record_other_line[576], g_record_subpage_line[576];
+static char g_record_writer_line[256], g_record_writer_sum[256], g_record_mixed_line[256];
+static char g_record_mixed_members[768], g_record_cap_line[576], g_record_cap_writes[256];
+static char g_record_mixed_copy_line[160];
+static const char *const g_admit_tag[4] = {
+    "land-defer-admit-pages", "land-defer-admit-bytes",
+    "land-defer-borrow-pages", "land-defer-borrow-bytes"
+};
+static int g_flag_land_lazy_uma;
+static char g_land_pool_lines[8][256], g_land_invalidate_last[128];
+static char g_land_replay_read_last[256];
+static unsigned g_land_pool_n;
+void nvn_be_pool_add_flags(const void *, uint64_t, unsigned);
+void rp_buf_land_invalidate_note(size_t);
+extern void rp_buf_land_diag_log(double frames) __attribute__((weak));
+static int g_span_diag_lines;
+static char g_span_diag_line[1024];
+static int g_upload_diag_lines;
+static char g_upload_diag_log[8192];
+void nvn_plat_log(int level, const char *cls, const char *text) {
+    for (unsigned i = 0; cls && i < 4; i++)
+        if (!strcmp(cls, g_admit_tag[i])) {
+            snprintf(g_admit_log[i], sizeof g_admit_log[i], "%s", text);
+            return;
+        }
+    if (cls && !strcmp(cls, "land-defer-record-first")) {
+        snprintf(g_record_first_line, sizeof g_record_first_line, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-defer-record-rot")) {
+        snprintf(g_record_rot_line, sizeof g_record_rot_line, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-defer-record-ready")) {
+        snprintf(g_record_ready_line, sizeof g_record_ready_line, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-defer-record-no-ready")) {
+        snprintf(g_record_no_ready_line, sizeof g_record_no_ready_line, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-defer-record-range")) {
+        snprintf(g_record_range_line, sizeof g_record_range_line, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-defer-record-other")) {
+        snprintf(g_record_other_line, sizeof g_record_other_line, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-defer-record-subpage")) {
+        snprintf(g_record_subpage_line, sizeof g_record_subpage_line, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-defer-record-writer")) {
+        snprintf(g_record_writer_line, sizeof g_record_writer_line, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-defer-record-writer-sum")) {
+        snprintf(g_record_writer_sum, sizeof g_record_writer_sum, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-defer-record-mixed")) {
+        snprintf(g_record_mixed_line, sizeof g_record_mixed_line, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-defer-record-mixed-copy")) {
+        snprintf(g_record_mixed_copy_line, sizeof g_record_mixed_copy_line, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-defer-record-mixed-member")) {
+        const size_t used = strlen(g_record_mixed_members);
+        snprintf(g_record_mixed_members + used, sizeof g_record_mixed_members - used, "%s\n", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-defer-record-cap")) {
+        snprintf(g_record_cap_line, sizeof g_record_cap_line, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-defer-record-cap-writes")) {
+        snprintf(g_record_cap_writes, sizeof g_record_cap_writes, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-defer-reject-pages")) {
+        snprintf(g_admit_first_reject, sizeof g_admit_first_reject, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-read-probe")) {
+        snprintf(g_land_probe_line, sizeof g_land_probe_line, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "mirror-span-diag")) {
+        g_span_diag_lines++;
+        snprintf(g_span_diag_line, sizeof g_span_diag_line, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-accounting-read") && strstr(text, "reader=replay")) {
+        snprintf(g_land_replay_read_last, sizeof g_land_replay_read_last, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-accounting-pool")) {
+        if (g_land_pool_n < sizeof g_land_pool_lines / sizeof g_land_pool_lines[0])
+            snprintf(g_land_pool_lines[g_land_pool_n++], sizeof g_land_pool_lines[0], "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-accounting-invalidate")) {
+        snprintf(g_land_invalidate_last, sizeof g_land_invalidate_last, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "tex-upload-diag")) {
+        size_t used = strlen(g_upload_diag_log);
+        snprintf(g_upload_diag_log + used, sizeof g_upload_diag_log - used, "%s\n", text);
+        g_upload_diag_lines++;
+        return;
+    }
+    if (cls && !strcmp(cls, "land-accounting")) { g_land_diag_lines++; snprintf(g_land_diag_last, sizeof g_land_diag_last, "%s", text); return; } if (cls && text && !strcmp(cls, "replay") && strstr(text, "spill 派发")) snprintf(g_spill_line, sizeof g_spill_line, "%s", text); if (cls && text && !strcmp(cls, "tex") && strstr(text, "贴图类型不符")) { g_mm_lines++; snprintf(g_mm_last, sizeof g_mm_last, "%s", text); } if (cls && text && !strcmp(cls, "draw")) { if (strstr(text, "读不到")) g_dl_unread++; if (strstr(text, " 存")) g_dl_lines++; } if (cls && !strcmp(cls, "tex-reupload-summary")) { snprintf(g_tdiag_summary, sizeof g_tdiag_summary, "%s", text); g_tdiag_summaries++; return; } if (cls && !strcmp(cls, "tex-reupload")) { if (g_tdiag_n < 32) snprintf(g_tdiag_lines[g_tdiag_n], 320, "%s", text); g_tdiag_n++; return; } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "类型 3 句柄的采样器号")) { g_csd_lines++; snprintf(g_csd_line, sizeof g_csd_line, "%s", text); } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "常量缓冲句柄指向没登记的贴图号")) { g_ubo_zero_lines++; snprintf(g_ubo_zero_line, sizeof g_ubo_zero_line, "%s", text); } if (cls && !strcmp(cls, "poolstats")) { if (g_ps_n < 8) snprintf(g_ps_lines[g_ps_n], 320, "%s", text); g_ps_n++; return; } if(level == NVN_PLAT_LOG_RED && strstr(text,"后续不同原因详情省略（最多8）"))g_arena_truncated_lines++; if (level == NVN_PLAT_LOG_RED && strstr(text,"arena_alloc_failed rc=")) { if(g_arena_detail_lines<32)snprintf(g_arena697_lines[g_arena_detail_lines],256,"%s",text); g_arena_detail_lines++; snprintf(g_arena_detail,sizeof g_arena_detail,"%s",text); } if (level == NVN_PLAT_LOG_RED && text && strstr(text, "图形管线建失败")) { g_pf_red++; snprintf(g_pf_last, sizeof g_pf_last, "%s", text); } if (level == NVN_PLAT_LOG_RED) { g_red_lines++; snprintf(g_last_red, sizeof g_last_red, "%s", text); } }
 static int g_flag_finish_lag;   // 用例设：开关 nvk_finish_lag 的值
 static int g_flag_spill = 1;    // 用例设：开关 nvk_spill（缺省同产品：开）
 static int g_flag_sync_lag;     // 用例设：开关 nvk_sync_lag 的值（产品缺省 1＝允许一格在飞；用例固定 0，测的是「真等」这条契约）
+static int g_flag_sync_record_diag;
+static int g_flag_binst_pre_resolve, g_flag_binst_spirv_unread;
+static int g_flag_binst_cut_diag, g_flag_binst_grow, g_flag_binst_unread_diag;
+static unsigned g_binst_events[2], g_binst_stages[2], g_binst_bad_class;
+void nvn_vk_frame_log_binst(unsigned cut, unsigned need, unsigned lib, unsigned read, unsigned unread) {
+    g_binst_events[cut]++;
+    g_binst_stages[cut] |= need;
+    if (lib != 1 || read != 2 || unread != 1) g_binst_bad_class++;
+}
 static int g_flag_binst_hoist = -1;   // 用例设：开关 nvk_binst_hoist（-1 = 缺省）
 static int g_flag_clear_only_attachments;
 static int g_flag_mirror_disjoint = -1;
+static int g_flag_mirror_exact_guard;
+static int g_flag_mirror_span_hoist;
 static int g_flag_state_keep = 1, g_flag_rt_cont = 1, g_flag_clear_park = 1, g_flag_pass_area = 1;   // 用例设：开关 nvk_state_keep / nvk_rt_cont / nvk_clear_park / nvk_pass_area 的值（缺省同产品：都开）
 static int g_flag_pool_memo = 1;   // 用例设：开关 nvk_pool_memo 的值（缺省同产品：开）；备忘每 4096 次查找才重读一次，换值后要用 pm_flag() 推一下
 static int g_flag_land_merge = 1;  // 用例设：开关 nvk_land_merge 的值（缺省同产品：开）；每 256 次登记才重读一次，换值后要用 rp_test_gw_merge_reload() 推一下
+static int g_flag_land_disjoint_copy = 1;
 static int g_flag_buf_dirtylog = -1, g_dirtylog_dflt = -1;   // 用例设：开关 nvk_buf_dirtylog（-1 = 没设，取产品写的缺省；--dirtylog-off 整套以 0 跑一遍）。受跟踪的池都有替身日志，见「脏页追加日志替身」
 static int g_flag_land_noresync = -1;
 static int g_flag_vf_key = 1;      // 用例设：开关 nvk_vf_key 的值（缺省同产品：视图表按存储认视图）；每 256 次取视图重读一次，换值后要用 vf_push() 推一下
 static int g_flag_ub_steal = -1;   // 用例设：开关 nvk_ub_fill_steal（-1 = 缺省）；rp_draw 缓存它，换值后要 pass_fresh（会话重开清缓存）
+static int g_flag_pass_discard;
+static int g_flag_pass_discard_scope;
+static int g_flag_pass_discard_scan, g_flag_pass_discard_next_diag;
+static const uint8_t *g_pdc_record;
+static size_t g_pdc_record_size;
+static unsigned g_pdc_record_copies;
+
+size_t nvn_cmd_record_copy(const void *record, void *out, size_t capacity) {
+    g_pdc_record_copies++;
+    const uintptr_t start = (uintptr_t)g_pdc_record, addr = (uintptr_t)record;
+    if (!start || addr < start || addr - start >= g_pdc_record_size) return 0;
+    const size_t left = g_pdc_record_size - (addr - start);
+    const size_t copied = left < capacity ? left : capacity;
+    memcpy(out, record, copied);
+    return copied;
+}
 static int g_flag_split_pass = -1, g_flag_diag_load_dc, g_flag_diag_store_dc;   // 用例设：开关 nvk_split_pass（-1 = 缺省）、诊断开关 nvk_diag_load_dontcare / nvk_diag_store_dontcare
 static int g_flag_pool_stats;   // 用例设：开关 pool_stats（缺省同产品：关）
 static int g_diag_frames;
 void s2a_direct_diag_frame(void) { g_diag_frames++; }
+static int g_flag_land_upload_versions;
 int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_tex_reupload_diag")) return g_flag_tdiag;
     if (!strcmp(name, "nvk_buf_dirtylog")) return g_flag_buf_dirtylog < 0 ? dflt : g_flag_buf_dirtylog;
@@ -66,6 +223,21 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_spill")) return g_flag_spill;
     if (!strcmp(name, "nvk_pool_memo")) return g_flag_pool_memo;
     if (!strcmp(name, "nvk_land_merge")) return g_flag_land_merge;
+    if (!strcmp(name, "nvk_land_disjoint_copy")) return g_flag_land_disjoint_copy;
+    if (!strcmp(name, "nvk_land_accounting")) return g_flag_land_diag;
+    if (!strcmp(name, "nvk_land_read_probe")) return g_flag_land_read_probe;
+    if (!strcmp(name, "nvk_land_defer_cs")) return g_flag_land_defer_cs;
+    if (!strcmp(name, "nvk_land_defer_inherit")) return g_flag_land_defer_inherit;
+    if (!strcmp(name, "nvk_land_defer_admit_diag")) return g_flag_land_admit_diag;
+    if (!strcmp(name, "nvk_land_defer_record_rot")) return g_flag_land_record_rot;
+    if (!strcmp(name, "nvk_land_defer_record_rot_subpage")) return g_flag_land_record_rot_subpage;
+    if (!strcmp(name, "nvk_land_defer_record_rot_reject_diag")) return g_flag_land_record_rot_reject_diag;
+    if (!strcmp(name, "nvk_land_defer_record_rot_mixed_copy")) return g_flag_land_record_rot_mixed_copy;
+    if (!strcmp(name, "nvk_land_defer_record_rot_cap32")) return g_flag_land_record_rot_cap32;
+    if (!strcmp(name, "nvk_land_defer_record_rot_ready_diag")) return g_flag_land_record_rot_ready_diag;
+    if (!strcmp(name, "nvk_land_bound")) return g_flag_rot_land_bound;
+    if (!strcmp(name, "nvk_land_lazy_uma")) return g_flag_land_lazy_uma;
+    if (!strcmp(name, "nvk_land_upload_versions")) return g_flag_land_upload_versions;
     if (!strcmp(name, "nvk_vf_key")) return g_flag_vf_key;
     if (!strcmp(name, "nvk_finish_lag")) return g_flag_finish_lag;
     if (!strcmp(name, "nvk_sync_lag")) return g_flag_sync_lag;
@@ -74,12 +246,24 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_clear_park")) return g_flag_clear_park;
     if (!strcmp(name, "nvk_clear_only_attachments")) return g_flag_clear_only_attachments;
     if (!strcmp(name, "nvk_pass_area")) return g_flag_pass_area;
+    if (!strcmp(name, "nvk_pass_dont_care")) return g_flag_pass_discard;
+    if (!strcmp(name, "nvk_pass_discard_scope")) return g_flag_pass_discard_scope;
+    if (!strcmp(name, "nvk_pass_discard_scan")) return g_flag_pass_discard_scan;
+    if (!strcmp(name, "nvk_pass_discard_next_diag")) return g_flag_pass_discard_next_diag;
     if (!strcmp(name, "nvk_ub_fill_steal")) return g_flag_ub_steal < 0 ? dflt : g_flag_ub_steal;
     if (!strcmp(name, "nvk_split_pass")) return g_flag_split_pass < 0 ? dflt : g_flag_split_pass;
     if (!strcmp(name, "nvk_diag_load_dontcare")) return g_flag_diag_load_dc;
     if (!strcmp(name, "nvk_diag_store_dontcare")) return g_flag_diag_store_dc;
+    if (!strcmp(name, "nvk_sync_record_diag")) return g_flag_sync_record_diag;
+    if (!strcmp(name, "nvk_binst_pre_resolve")) return g_flag_binst_pre_resolve;
+    if (!strcmp(name, "nvk_binst_spirv_unread")) return g_flag_binst_spirv_unread;
+    if (!strcmp(name, "nvk_binst_grow")) return g_flag_binst_grow;
+    if (!strcmp(name, "nvk_binst_unread_diag")) return g_flag_binst_unread_diag;
+    if (!strcmp(name, "nvk_binst_cut_diag")) return g_flag_binst_cut_diag;
     if (!strcmp(name, "nvk_binst_hoist")) return g_flag_binst_hoist < 0 ? dflt : g_flag_binst_hoist;
     if (!strcmp(name, "nvk_mirror_disjoint")) return g_flag_mirror_disjoint < 0 ? dflt : g_flag_mirror_disjoint;
+    if (!strcmp(name, "nvk_mirror_exact_guard") && g_flag_mirror_exact_guard) return 1;
+    if (!strcmp(name, "nvk_mirror_span_hoist")) return g_flag_mirror_span_hoist;
     return dflt;
 }
 const char *nvn_plat_dir(int which) { (void)which; return NULL; }
@@ -124,9 +308,27 @@ void nvn_hle_submit_lock(void) { g_rt_locks++; CHECK(g_rt_locks == g_rt_unlocks 
 void nvn_hle_submit_unlock(void) { g_rt_unlocks++; CHECK(g_rt_unlocks == g_rt_locks); }
 static uint8_t gpu_byte(uint32_t layer, uint32_t level, int yo, int xo, uint64_t y, uint64_t i) { return (uint8_t)(0x40 + layer * 17 + level * 5 + ((uint64_t)yo + y) * 3 + ((uint64_t)xo + i)); }
 static void fake_complete(uint32_t status);   // 定义在本文件后面
-static struct { nvn_gpu_done_fn fn; void *user; uint64_t signal; uint32_t nts; nvn_gpu_timestamp_result ts[64]; } g_pend[72]; static int g_npend, g_main_commits;
+#ifdef S2A_GPU_LAND_TEST
+enum { LAND_MIRROR, LAND_STAGED, LAND_NO_SLOT };
+static int g_readback_mode;
+static uint64_t g_readback_bytes, g_readback_signal, g_readback_requested;
+static uint8_t g_readback_data[96 * 1024];
+#endif
+enum { MIRROR_TEST_SPANS = 8, MIRROR_TEST_ATOM = 64 };
+static int g_mirror_fixture, g_mirror_busy, g_mirror_inv_fail;
+static uint64_t g_mirror_landing_fence;
+static nvn_gpu_readback_span g_mirror_spans[MIRROR_TEST_SPANS];
+static uint32_t g_mirror_span_count;
+static struct {
+    nvn_gpu_done_fn fn; void *user; uint64_t signal;
+    uint32_t nts; nvn_gpu_timestamp_result ts[64];
+    uint32_t mirror_count; nvn_gpu_readback_span mirror[MIRROR_TEST_SPANS];
+} g_pend[72];
+static int g_npend, g_main_commits;
 static int g_gdraws, g_ncd, g_cd[16];   // g_cd：每个主段提交时累计画了几笔（超长通道中途先交的用例看每段的笔数）   // g_pend：一次提交最多 64 个中间值 + 主段；g_main_commits：不算前置段
 static uint64_t g_fdone;
+static void (*g_after_fence_wait)(void);
+static uint64_t g_land_waited_fence;
 static uint32_t g_occ_slots_decl; static int g_occ_log[32], g_nocc_log; static int g_rcond;
 int s2a_nvn_render_cond(void) { return g_rcond; }
 static int g_ts_calls; static uint32_t g_ts_types[128];
@@ -172,8 +374,24 @@ int nvn_gpu_arena_fill_take(uint64_t t) {
     return 0; }
 void nvn_gpu_cmd_abort(nvn_gpu_cmd c) { fill_run_to(UINT64_MAX); c->live = 0; g_aborts++; }
 nvn_gpu_rc nvn_gpu_cmd_commit(nvn_gpu_cmd c, uint64_t signal, nvn_gpu_done_fn done, void *user, nvn_gpu_err *err) {
-    (void)err; fill_run_to(UINT64_MAX); c->live = 0; g_commits++; g_last_signal = signal; if (!c->is_pre) { g_main_commits++; if (g_ncd < 16) g_cd[g_ncd++] = g_gdraws; } g_pend[g_npend].fn = done; g_pend[g_npend].user = user; g_pend[g_npend].signal = signal; g_pend[g_npend].nts = c->nts; memcpy(g_pend[g_npend].ts, c->ts, sizeof c->ts); g_npend++; return (nvn_gpu_rc){NVN_GPU_OK}; }
-nvn_gpu_rc nvn_gpu_fence_wait(uint64_t v, uint64_t timeout_ns, nvn_gpu_err *err) { (void)timeout_ns; (void)err; if (g_auto_done && v > g_fdone && g_npend) fake_complete(NVN_GPU_DONE_OK); return (nvn_gpu_rc){v <= g_fdone ? NVN_GPU_OK : NVN_GPU_E_TIMEOUT}; }
+#ifdef S2A_GPU_LAND_TEST
+    if (!c->is_pre && g_readback_bytes && !g_readback_signal) g_readback_signal = signal;
+#endif
+    (void)err; fill_run_to(UINT64_MAX); c->live = 0; g_commits++; g_last_signal = signal; if (!c->is_pre) { g_main_commits++; if (g_ncd < 16) g_cd[g_ncd++] = g_gdraws; } g_pend[g_npend].fn = done; g_pend[g_npend].user = user; g_pend[g_npend].signal = signal; g_pend[g_npend].nts = c->nts; memcpy(g_pend[g_npend].ts, c->ts, sizeof c->ts);
+    g_pend[g_npend].mirror_count = g_mirror_span_count;
+    if (g_mirror_span_count)
+        memcpy(g_pend[g_npend].mirror, g_mirror_spans, g_mirror_span_count * sizeof g_mirror_spans[0]);
+    g_mirror_span_count = 0;
+    g_npend++;
+    return (nvn_gpu_rc){NVN_GPU_OK};
+}
+nvn_gpu_rc nvn_gpu_fence_wait(uint64_t v, uint64_t timeout_ns, nvn_gpu_err *err) {
+    (void)timeout_ns; (void)err;
+    if (g_auto_done && v > g_fdone && g_npend) fake_complete(NVN_GPU_DONE_OK);
+    if (g_after_fence_wait) { g_land_waited_fence = v; g_after_fence_wait(); }
+    return (nvn_gpu_rc){v <= g_fdone ? NVN_GPU_OK : NVN_GPU_E_TIMEOUT};
+}
+uint64_t nvn_gpu_fence_done(void) { return g_fdone; }
 // 贴图 / 视图 / 采样器 / 上传：只记账
 struct nvn_gpu_tex_s { nvn_gpu_tex_desc d; uint64_t access_id; int ord; uint32_t px[4][4]; int views, released; }; struct nvn_gpu_view_s { nvn_gpu_tex of; int has_v; int rid; view_t v; nvn_gpu_buf buf; uint64_t off, bytes; uint32_t format; }; struct nvn_gpu_samp_s { int x; };   // ord：后端贴图的递增序号；px：像素替身（4 个 mip × 4 层各一个 32 位字）；v：建视图时收到的视图记录
 nvn_gpu_tex nvn_gpu_view_texture(nvn_gpu_view v) { return v ? v->of : NULL; }
@@ -259,29 +477,109 @@ void nvn_dirty_stats(uint64_t *f, uint64_t *p) { *f = 0; *p = 0; }
 static uint64_t g_dirty_map = 1; uint64_t nvn_dirty_mapping_generation(void) { return g_dirty_map; }
 static int g_block_unreliable;
 int nvn_dirty_tracking_unreliable(void) { return g_block_unreliable; }
-void nvn_dirty_mp_stats(uint64_t *c, uint64_t *g, uint64_t *n) { *c = 0; *g = 0; *n = 0; }
+static uint64_t g_fake_mp_total, g_fake_mp_probe;
+void nvn_dirty_mp_stats(uint64_t *c, uint64_t *g, uint64_t *n) { *c = g_fake_mp_total; *g = 0; *n = 0; }
+void nvn_dirty_read_probe_stats(struct nvn_dirty_read_probe_stats *out) {
+    *out = (struct nvn_dirty_read_probe_stats){.mp_calls = g_fake_mp_probe};
+}
 void nvn_dirty_span_stats(uint64_t *h, uint64_t *s, uint64_t *n) { *h = 0; *s = 0; *n = 0; }
 void nvn_dirty_slot_stats(int *live, int *used, uint64_t *adds) { *live = 0; *used = 0; *adds = 0; }
 uint64_t nvn_dirty_now(void) { return g_dirty_now; }
 int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp) { (void)addr; (void)len; return g_dirty_written > stamp; }
 
 // 缓冲替身：记每次按 GPU 顺序的写（偏移、长度、首 8 字节）
-struct nvn_gpu_buf_s { uint64_t bytes, access_id; uint8_t *cpu; };
+struct nvn_gpu_buf_s { uint64_t bytes, access_id; uint8_t *cpu, *device; };
+#ifdef S2A_GPU_LAND_TEST
+int nvn_gpu_readback_cmd_enabled(nvn_gpu_cmd c) { return c && !c->is_pre && g_readback_mode != LAND_MIRROR; }
+uint64_t nvn_gpu_readback_record(nvn_gpu_cmd c, nvn_gpu_readback_span *spans, uint32_t count) {
+    if (!nvn_gpu_readback_cmd_enabled(c) || g_readback_signal) return 0;
+    uint64_t used = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        nvn_gpu_readback_span *span = &spans[i];
+        span->readback_offset = UINT64_MAX;
+        if (!span->src) continue;
+        if (!span->src->cpu || !span->bytes || span->offset > span->src->bytes ||
+            span->bytes > span->src->bytes - span->offset || span->bytes > sizeof g_readback_data - used)
+            return 0;
+        span->readback_offset = used;
+        if (g_readback_mode == LAND_STAGED)
+            memcpy(g_readback_data + used, span->src->cpu + span->offset, (size_t)span->bytes);
+        used += span->bytes;
+    }
+    g_readback_requested = used;
+    // Slot allocation can fail after assigning offsets. A zero result discards those offsets.
+    if (g_readback_mode == LAND_NO_SLOT) return 0;
+    return g_readback_bytes = used;
+}
+#endif
 static int g_buf_cpu_auto;   // 1 = 新建的缓冲各带一块自己的 CPU 可见内存（两份池镜像要分得开的用例用）
-static int g_buf_creates, g_buf_releases; static uint64_t g_buf_bytes;
+static int g_buf_creates, g_buf_releases, g_buf_last_mem; static uint64_t g_buf_bytes;
 static struct { uint64_t off, len; uint8_t head[8]; int pre; } g_bw[32]; static int g_nbw;
 #ifdef S2A_GPU_LAND_TEST
 static int g_land_capture;
 static uint8_t g_land_staged[4096], g_land_mask[4096];
 #endif
 static uint64_t g_buf_fail_bytes;   // 非 0：建这个大小的缓冲时失败（池镜像建不出来的用例用）
-nvn_gpu_rc nvn_gpu_buf_create(uint64_t bytes, int mem, const void *init, nvn_gpu_buf *out, nvn_gpu_err *err) { (void)mem; (void)init; (void)err; g_buf_creates++; g_buf_bytes = bytes; if (g_buf_fail_bytes && bytes == g_buf_fail_bytes) { *out = NULL; return (nvn_gpu_rc){NVN_GPU_E_OOM}; } *out = calloc(1, sizeof **out); (*out)->bytes = bytes; if (g_buf_cpu_auto) (*out)->cpu = calloc(1, bytes); return (nvn_gpu_rc){NVN_GPU_OK}; }
+nvn_gpu_rc nvn_gpu_buf_create(uint64_t bytes, int mem, const void *init, nvn_gpu_buf *out, nvn_gpu_err *err) {
+    (void)init; (void)err;
+    g_buf_last_mem = mem;
+    g_buf_creates++;
+    g_buf_bytes = bytes;
+    if (g_buf_fail_bytes && bytes == g_buf_fail_bytes) {
+        *out = NULL;
+        return (nvn_gpu_rc){NVN_GPU_E_OOM};
+    }
+    *out = calloc(1, sizeof **out);
+    (*out)->bytes = bytes;
+    if (g_buf_cpu_auto) (*out)->cpu = calloc(1, bytes);
+    if (g_mirror_fixture && mem == NVN_GPU_MEM_POOL_MIRROR) (*out)->device = calloc(1, bytes);
+    return (nvn_gpu_rc){NVN_GPU_OK};
+}
+
+int nvn_gpu_mirror_visibility_enabled(void) { return g_mirror_fixture; }
+int nvn_gpu_mirror_ordered_land(nvn_gpu_buf b) { return b && b->cpu && !b->device; }
+uint64_t nvn_gpu_mirror_version_atom(nvn_gpu_buf b) {
+    return b && b->device && g_flag_land_upload_versions ? MIRROR_TEST_ATOM : 0;
+}
+static unsigned g_version_copies;
+void nvn_gpu_mirror_copy_span(nvn_gpu_cmd c, nvn_gpu_buf src, nvn_gpu_buf dst, uint64_t off, uint64_t bytes) {
+    const int valid = c && c->live && src != dst &&
+        nvn_gpu_mirror_version_atom(src) && nvn_gpu_mirror_version_atom(dst) &&
+        off <= src->bytes && off <= dst->bytes && bytes <= src->bytes - off && bytes <= dst->bytes - off;
+    CHECK(valid);
+    if (!valid) return;
+    // The fixture has already supplied the preceding segment's GPU bytes.
+    // Its completion callback is withheld independently, as in the Vulkan fixture.
+    memcpy(dst->device + off, src->device + off, (size_t)bytes);
+    g_version_copies++;
+}
+int nvn_gpu_mirror_state(nvn_gpu_buf b) {
+    if (!b || !b->device) return NVN_GPU_MIRROR_COHERENT;
+    return g_mirror_busy ? NVN_GPU_MIRROR_GPU_BUSY : NVN_GPU_MIRROR_CPU_IDLE;
+}
+int nvn_gpu_mirror_flush(nvn_gpu_buf b, uint64_t off, uint64_t bytes) {
+    CHECK(nvn_gpu_mirror_state(b) == NVN_GPU_MIRROR_CPU_IDLE && off <= b->bytes && bytes <= b->bytes - off);
+    if (nvn_gpu_mirror_state(b) != NVN_GPU_MIRROR_CPU_IDLE || off > b->bytes || bytes > b->bytes - off) return 0;
+    memcpy(b->device + off, b->cpu + off, bytes);
+    return 1;
+}
+void nvn_gpu_mirror_visibility_record(nvn_gpu_cmd c, const nvn_gpu_readback_span *spans, uint32_t count) {
+    CHECK(c == &g_fake_cmd && g_mirror_fixture && spans && !g_mirror_span_count);
+    if (!spans) return;
+    for (uint32_t i = 0; i < count; i++) {
+        if (!spans[i].src || !spans[i].src->device) continue;
+        CHECK(g_mirror_span_count < MIRROR_TEST_SPANS);
+        if (g_mirror_span_count == MIRROR_TEST_SPANS) return;
+        g_mirror_spans[g_mirror_span_count++] = spans[i];
+    }
+}
+
 void nvn_gpu_tex_info_get(nvn_gpu_tex t, nvn_gpu_tex_info *out) { memset(out, 0, sizeof *out); (void)t; }   // 调试读回用；用例不开那个开关
 static struct { nvn_gpu_tex s, d; uint32_t sl, sy, dl, dy; NVNcopyRegion sr, dr; } g_ct[8]; static int g_nct;
 void nvn_gpu_copy_tex(nvn_gpu_cmd c, nvn_gpu_tex src, uint32_t slevel, uint32_t slayer, const NVNcopyRegion *sr, nvn_gpu_tex dst, uint32_t dlevel, uint32_t dlayer, const NVNcopyRegion *dr) {
     (void)c; if (g_nct < 8) { g_ct[g_nct].s = src; g_ct[g_nct].d = dst; g_ct[g_nct].sl = slevel; g_ct[g_nct].sy = slayer; g_ct[g_nct].dl = dlevel; g_ct[g_nct].dy = dlayer; g_ct[g_nct].sr = *sr; g_ct[g_nct].dr = *dr; } g_nct++; }
-static struct { nvn_gpu_view s, d; NVNcopyRegion sr, dr; int linear; } g_bl[4]; static int g_nbl;
-void nvn_gpu_blit(nvn_gpu_cmd c, nvn_gpu_view s, const NVNcopyRegion *sr, nvn_gpu_view d, const NVNcopyRegion *dr, int linear) { (void)c; if (g_nbl < 4) { g_bl[g_nbl].s = s; g_bl[g_nbl].d = d; g_bl[g_nbl].sr = *sr; g_bl[g_nbl].dr = *dr; g_bl[g_nbl].linear = linear; } g_nbl++; }
+static struct { nvn_gpu_view s, d; NVNcopyRegion sr, dr; int linear; } g_bl[12]; static int g_nbl;
+void nvn_gpu_blit(nvn_gpu_cmd c, nvn_gpu_view s, const NVNcopyRegion *sr, nvn_gpu_view d, const NVNcopyRegion *dr, int linear) { (void)c; if (g_nbl < 12) { g_bl[g_nbl].s = s; g_bl[g_nbl].d = d; g_bl[g_nbl].sr = *sr; g_bl[g_nbl].dr = *dr; g_bl[g_nbl].linear = linear; } g_nbl++; }
 // 贴图 ↔ 缓冲的拷贝：按发生的先后记一条（to_tex：1 = 缓冲到贴图；at_pass：这时已经开过几个通道 / 结束过几个）
 static struct { int to_tex; nvn_gpu_tex t; uint32_t level, layer; int w, h; uint64_t row, img; int begun, ended; } g_tb[8]; static int g_ntb;
 static int g_npd_now(void); static int g_ends_now(void);
@@ -337,8 +635,18 @@ static uint8_t *g_buf_cpu_fake;   // 用例要「GPU 写过镜像」时把它指
 uint8_t *nvn_gpu_buf_cpu(nvn_gpu_buf b) { return b && b->cpu ? b->cpu : g_buf_cpu_fake; }
 static const void *g_rel_log[64]; static int g_rel_n;   // 放过的缓冲指针（只比对、不解引用）：「放过的句柄又被录制」用例查它（用例开头清零，指针复用只在用例内比）
 static int rel_log_has(const void *p) { for (int i = 0; i < g_rel_n; i++) if (g_rel_log[i] == p) return 1; return 0; }
-void nvn_gpu_buf_release(nvn_gpu_buf b, nvn_gpu_retired_fn retired, void *user) { (void)retired; (void)user; g_buf_releases++; if (g_rel_n < 64) g_rel_log[g_rel_n++] = b; free(b->cpu); free(b); }
+void nvn_gpu_buf_release(nvn_gpu_buf b, nvn_gpu_retired_fn retired, void *user) { (void)retired; (void)user; g_buf_releases++; if (g_rel_n < 64) g_rel_log[g_rel_n++] = b; free(b->device); free(b->cpu); free(b); }
+static int g_check_args, g_prefetch_writes, g_prefetch_writes_at_fill;
+static int g_rot_observe_uploads;
+static uint64_t g_rot_pre_bytes, g_rot_main_bytes;
 void nvn_gpu_buf_write(nvn_gpu_cmd c, nvn_gpu_buf dst, uint64_t off, const void *src, uint64_t bytes) {
+    if (g_check_args && rp_draw_sync_role() == RP_SYNC_PREFETCH) g_prefetch_writes++;
+    if (g_rot_observe_uploads && dst && dst->cpu && (c == &g_fake_cmd || c == &g_fake_pre)) {
+        CHECK(off <= dst->bytes && bytes <= dst->bytes - off);
+        if (off <= dst->bytes && bytes <= dst->bytes - off) memcpy(dst->cpu + off, src, (size_t)bytes);
+        if (c == &g_fake_pre) g_rot_pre_bytes += bytes;
+        else g_rot_main_bytes += bytes;
+    }
     if (g_order_active) {
         if (g_order_n >= 16 || bytes > sizeof g_order_ev[0].data) g_order_overflow++;
         else { int i = g_order_n++; g_order_ev[i].seg = g_order_seg; g_order_ev[i].pre = c->is_pre; g_order_ev[i].draw = 0;
@@ -358,12 +666,24 @@ enum { BLOCK_TEST_PAGES = 256, BLOCK_TEST_ALIGN = 64 * PG };
 static _Alignas(4096) uint8_t g_block_arena[(BLOCK_TEST_PAGES + 64) * PG];
 static uint8_t *g_block_mem;
 static uint64_t g_block_gen[BLOCK_TEST_PAGES], g_block_pages_examined;
-size_t nvn_dirty_page_size(void) { return PG; }
+static size_t g_test_host_page;
+static const uint8_t *g_rot_track_guest;
+static size_t g_rot_track_bytes;
+static uint64_t g_rot_page_gen[2 * (NVN_GPU_MIRROR_INHERIT_MAX + 1)], g_rot_log_head, g_rot_log_id;
+static struct { uintptr_t lo, hi; } g_rot_log[4];
+static unsigned g_rot_gen_queries, g_rot_page_queries;
+static unsigned g_rot_log_reads, g_rot_log_opens;
+static int g_rot_unarmed, g_rot_change_map_on_open;
+size_t nvn_dirty_page_size(void) { return g_test_host_page ? g_test_host_page : PG; }
 // 不受写跟踪的池（用例用 g_pg_tracked=0 设）没有跟踪区间：真实现里也是返回 NULL，靠它判「每次使用都整段同步」。
 static size_t g_span_len = BLOCK_TEST_PAGES * PG;   // 用例收窄：登记的「池」比 g_block_mem 段短，越过池尾的查询没跟踪句柄
 const void *nvn_dirty_span(const void *addr, size_t len) {
     uintptr_t a = (uintptr_t)addr, e = a + len;
-    if (!g_pg_tracked || e < a) return NULL;
+    if (e < a) return NULL;
+    if (g_rot_track_guest && a >= (uintptr_t)g_rot_track_guest &&
+        e <= (uintptr_t)g_rot_track_guest + g_rot_track_bytes)
+        return g_rot_track_guest;
+    if (!g_pg_tracked) return NULL;
     if (g_block_mem && a >= (uintptr_t)g_block_mem && e <= (uintptr_t)g_block_mem + g_span_len) return g_block_mem;
     return a >= (uintptr_t)g_pmem && e <= (uintptr_t)g_pmem + sizeof g_pmem ? g_pmem : NULL;
 }
@@ -379,6 +699,16 @@ long nvn_dirty_written_pages(const void *span, const void *addr, size_t len, uin
     return (long)n;
 }
 long nvn_dirty_page_gens(const void *span, const void *addr, size_t len, uint64_t *gens, size_t n) {
+    if (g_rot_track_guest && span == g_rot_track_guest && g_test_host_page) {
+        const size_t off = (uintptr_t)addr - (uintptr_t)g_rot_track_guest;
+        if (!len || off >= g_rot_track_bytes || len > g_rot_track_bytes - off) return -1;
+        const size_t first = off / g_test_host_page;
+        const size_t count = (off + len - 1) / g_test_host_page - first + 1;
+        if (count > n) return -1;
+        g_rot_gen_queries++;
+        memcpy(gens, g_rot_page_gen + first, count * sizeof *gens);
+        return (long)count;
+    }
     if (!span || !g_pg_tracked || g_block_unreliable) return -1;
     if (span == g_block_mem && g_block_mem) {
         size_t p = (size_t)((const uint8_t *)addr - g_block_mem) / PG, q = (size_t)((const uint8_t *)addr + len - 1 - g_block_mem) / PG;
@@ -425,11 +755,32 @@ static struct auto_log *auto_log(const void *span) {
     return l;
 }
 int nvn_dirty_log_open(const void *span, uint64_t *ident, uint64_t *cursor) {
+    if (g_rot_track_guest && span == g_rot_track_guest) {
+        g_rot_log_opens++;
+        *ident = g_rot_log_id;
+        *cursor = g_rot_log_head;
+        if (g_rot_change_map_on_open) {
+            // Change a mapping between reading the source log and validating
+            // the captured generation, without changing this pool's log.
+            g_dirty_map++;
+            g_rot_change_map_on_open = 0;
+        }
+        return 1;
+    }
     if (fake_log_manual(span)) { if (!fake_log_ok(span)) return 0; *ident = g_log_ident; *cursor = g_log_head; return 1; }
     struct auto_log *l = auto_log(span); if (!l) return 0;
     *ident = l->ident; *cursor = l->head; return 1;
 }
 int nvn_dirty_log_read(const void *span, uint64_t ident, uint64_t *cursor, void (*fn)(void *, uintptr_t, uintptr_t), void *user) {
+    if (g_rot_track_guest && span == g_rot_track_guest) {
+        g_rot_log_reads++;
+        if (ident != g_rot_log_id || *cursor > g_rot_log_head || g_rot_log_head - *cursor > 4) return 0;
+        for (; *cursor < g_rot_log_head; (*cursor)++) {
+            const size_t i = *cursor % 4;
+            fn(user, g_rot_log[i].lo, g_rot_log[i].hi);
+        }
+        return 1;
+    }
     if (fake_log_manual(span)) {
         if (!fake_log_ok(span) || ident != g_log_ident || g_log_head - *cursor > FAKE_LOG_CAP) return 0;
         for (uint64_t i = *cursor; i < g_log_head; i++) fn(user, g_log_ev[i % FAKE_LOG_CAP].a, g_log_ev[i % FAKE_LOG_CAP].b);
@@ -441,6 +792,11 @@ int nvn_dirty_log_read(const void *span, uint64_t ident, uint64_t *cursor, void 
     *cursor = l->head; return 1;
 }
 int nvn_dirty_page_armed(const void *span, const void *addr) {
+    if (g_rot_track_guest && span == g_rot_track_guest) {
+        g_rot_page_queries++;
+        return !g_rot_unarmed && (uintptr_t)addr >= (uintptr_t)g_rot_track_guest &&
+               (uintptr_t)addr - (uintptr_t)g_rot_track_guest < g_rot_track_bytes;
+    }
     if (fake_log_manual(span)) {
         size_t k = (size_t)((const uint8_t *)addr - g_block_mem) / PG;
         return k < BLOCK_TEST_PAGES && !g_log_unarmed[k];
@@ -517,6 +873,16 @@ static struct { nvn_gpu_clear d; int npd, ends; } g_cr[8]; static int g_ncr;   /
 void nvn_gpu_clear_rect(nvn_gpu_cmd c, const nvn_gpu_clear *d) { (void)c; if (g_ncr < 8) { g_cr[g_ncr].d = *d; g_cr[g_ncr].npd = g_npd; g_cr[g_ncr].ends = g_pass_ends; } g_ncr++; }
 static struct { nvn_gpu_draw_tex_desc d; int in_pass, npd; } g_dt[8]; static int g_ndt;   // DrawTexture（#1452）：记描述，以及收到时通道开着没有、已开过几个通道
 void nvn_gpu_draw_tex(nvn_gpu_cmd c, const nvn_gpu_draw_tex_desc *d) { (void)c; if (g_ndt < 8) { g_dt[g_ndt].d = *d; g_dt[g_ndt].in_pass = g_pass_open; g_dt[g_ndt].npd = g_npd; } g_ndt++; }
+static struct { uint32_t op; nvn_gpu_buf xbuf, ind; uint64_t xoff, xbytes, ind_off; int in_pass; } g_mxe_ops[16]; static int g_nmxe_ops;
+void nvn_gpu_mesh_emu_op(nvn_gpu_cmd c, uint32_t op, nvn_gpu_buf exchange, uint64_t xoff, uint64_t xbytes, nvn_gpu_buf ind, uint64_t ind_off) {
+    (void)c;
+    if (g_nmxe_ops < 16) {
+        g_mxe_ops[g_nmxe_ops].op = op; g_mxe_ops[g_nmxe_ops].xbuf = exchange; g_mxe_ops[g_nmxe_ops].xoff = xoff;
+        g_mxe_ops[g_nmxe_ops].xbytes = xbytes; g_mxe_ops[g_nmxe_ops].ind = ind; g_mxe_ops[g_nmxe_ops].ind_off = ind_off;
+        g_mxe_ops[g_nmxe_ops].in_pass = g_pass_open;
+    }
+    g_nmxe_ops++;
+}
 static uint64_t g_tick;   // 游戏时钟替身
 uint64_t s2a_guest_tick(void) { return g_tick; }
 static int g_ts_convert_fail;
@@ -537,7 +903,7 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
 
 // 绘制替身：着色器来源给一份固定布局的程序；后端记下管线描述、绑定和绘制参数
 struct nvn_gpu_shader_s { int x; }; struct nvn_gpu_pipe_s { int x; };
-static struct nvn_gpu_shader_s g_fsh[3]; static struct nvn_gpu_pipe_s g_fpipe;
+static struct nvn_gpu_shader_s g_fsh[5]; static struct nvn_gpu_pipe_s g_fpipe;
 static struct rp_prog g_fprog, g_variant_prog; static struct nvn_gpu_shader_s g_variant_fs; static int g_rt_variant;
 static int g_resolves, g_resolve_rc; static struct rp_shader_req g_last_req;
 static struct rp_prog g_gprog2; static const struct rp_prog *g_gresolve_next;   // 图形出库回退用例：拒收后解析交「现编版」g_gprog2
@@ -555,6 +921,10 @@ static int g_ndisp_now(void) { return g_ndisp; }
 static nvn_gpu_binding g_cb[16]; static uint32_t g_ncb; static int g_cbinds;
 static struct rp_prog g_cprog2; static const struct rp_prog *g_cresolve_next; static int g_lib_reject_calls;
 int rp_shader_resolve_compute(const struct rp_prog **out) { g_cresolves++; *out = g_cresolve_rc ? NULL : (g_cresolve_next ? g_cresolve_next : &g_cprog); return g_cresolve_rc; }
+static struct rp_mesh_prog g_mprog; static int g_mresolves, g_mresolve_rc;
+int rp_shader_resolve_mesh(const struct rp_shader_req *q, const struct rp_mesh_prog **out) {
+    (void)q; g_mresolves++; *out = g_mresolve_rc ? NULL : &g_mprog; return g_mresolve_rc;
+}
 // rp_shader_lib_reject 的替身：出库版标坏并切到「现编版」（计算 g_cprog2 / 图形 g_gprog2）；非出库版（lib_sourced=0）原样报 0
 int rp_shader_lib_reject(const struct rp_prog *p) {
     g_lib_reject_calls++;
@@ -567,7 +937,7 @@ void rp_shader_reset(void) {}
 static int g_pipe_rc; static const char *g_pipe_why;   // 替身建管线的返回码与原文（原文给失败分类用例）
 static int g_pipe_gets, g_set_pipes, g_set_dyns, g_gdraws; static nvn_gpu_pipe_desc g_last_pdesc; static nvn_gpu_dyn g_last_dyn; static nvn_gpu_draw_args g_last_da;
 static struct { uint32_t stream; uint64_t off; } g_vb[4]; static int g_nvb;
-static nvn_gpu_binding g_fb[3][16]; static uint32_t g_nfb[3];
+static nvn_gpu_binding g_fb[5][16]; static uint32_t g_nfb[5];
 static _Alignas(16) uint8_t g_arena[1 << 18]; static uint64_t g_arena_used; static struct nvn_gpu_buf_s g_arena_buf = { .bytes = sizeof g_arena, .cpu = g_arena };
 nvn_gpu_rc nvn_gpu_pipe_get(const nvn_gpu_pipe_desc *d, int mode, nvn_gpu_pipe *out, nvn_gpu_err *err) { (void)mode; g_pipe_gets++; g_last_pdesc = *d; *out = g_pipe_rc ? NULL : &g_fpipe; if (err) { memset(err, 0, sizeof *err); err->rc.code = g_pipe_rc; if (g_pipe_rc && g_pipe_why) snprintf(err->why, sizeof err->why, "%s", g_pipe_why); } return (nvn_gpu_rc){g_pipe_rc}; }
 void nvn_gpu_set_pipe(nvn_gpu_cmd c, nvn_gpu_pipe p) { (void)c; (void)p; g_set_pipes++; }
@@ -577,24 +947,74 @@ static int g_ncopy4;   // 4 字节的缓冲拷贝：间接绘制把 GPU 侧 base
 // 每次 4 字节拷贝的源 / 目标与录它时已发了几笔绘制（核「前移的拷贝排在生产者之后」）；每笔绘制发出时两阶段驱动段绑在哪（核「每笔一个切片、读到自己的记录」）
 static struct { nvn_gpu_buf s, d; uint64_t soff, doff; int at_draw; } g_c4[64]; static int g_nc4;
 static struct { nvn_gpu_buf b[2]; uint64_t off[2]; } g_dd[64]; static int g_ndd, g_dd_on;
+static nvn_gpu_buf_copy g_last_binst_copy;
 static int g_ncopyv, g_ncopy1; static uint32_t g_copyv_stages;   // 多区域拷贝的调用次数、单段 4 字节拷贝次数、多区域拷贝声明的读阶段（并集）
 static int g_hz_bump_at = -1;   // 第几笔绘制发出时把 rp_gpu_wr_gen 加一（替身：主段里录了一次写镜像的传输）
 // 按 GPU 顺序做的缓冲拷贝 / 填充（#1022：改 / 拷游戏内存的命令碰到还没落地的 GPU 写时走它）：g_gx_rec 开着就记下来
 static int g_gx_rec, g_ngx; static struct { char op; nvn_gpu_buf s, d; uint64_t soff, doff, n; uint32_t v; } g_gx[8];
+// For the indirect argument fixture, replay staged writes/fills and reads
+// in submission order using the same event queue as the vertex-read fixture.
+static void (*g_after_direct)(void);
 void nvn_gpu_fill_buf(nvn_gpu_cmd c, nvn_gpu_buf dst, uint64_t off, uint64_t bytes, uint32_t value) { (void)c;
+    if (g_check_args) {
+        g_prefetch_writes_at_fill = g_prefetch_writes;
+        CHECK(g_order_n < 16 && bytes == 4);
+        if (g_order_n < 16 && bytes == 4) {
+            int i = g_order_n++;
+            g_order_ev[i].seg = g_order_seg; g_order_ev[i].pre = c->is_pre; g_order_ev[i].draw = 0;
+            g_order_ev[i].buf = dst; g_order_ev[i].off = off; g_order_ev[i].len = bytes;
+            memcpy(g_order_ev[i].data, &value, 4);
+        }
+    }
     CHECK(g_gx_rec); if (g_ngx < 8) { g_gx[g_ngx].op = 'f'; g_gx[g_ngx].d = dst; g_gx[g_ngx].doff = off; g_gx[g_ngx].n = bytes; g_gx[g_ngx].v = value; g_ngx++; } }
+static size_t g_inherit_test_bytes;
+static unsigned g_inherit_copies;
+static int g_rot_execute_buffer_copy;
 void nvn_gpu_copy_buf(nvn_gpu_cmd c, nvn_gpu_buf src, uint64_t soff, nvn_gpu_buf dst, uint64_t doff, uint64_t bytes) {
+    if (g_rot_execute_buffer_copy) {
+        const int valid = c == &g_fake_cmd && src && dst && src->cpu && dst->cpu &&
+                          soff <= src->bytes && bytes <= src->bytes - soff &&
+                          doff <= dst->bytes && bytes <= dst->bytes - doff &&
+                          (src != dst || soff + bytes <= doff || doff + bytes <= soff);
+        CHECK(valid);
+        if (valid) memcpy(dst->cpu + doff, src->cpu + soff, (size_t)bytes);
+    }
     if (bytes == 4) { (void)c; g_ncopy1++; if (g_nc4 < 64) { g_c4[g_nc4].s = src; g_c4[g_nc4].soff = soff; g_c4[g_nc4].d = dst; g_c4[g_nc4].doff = doff; g_c4[g_nc4].at_draw = g_ndd; g_nc4++; } g_ncopy4++; return; }
+    if (g_inherit_test_bytes && bytes == g_inherit_test_bytes) {
+        CHECK(c && src != dst && src->cpu && dst->cpu && soff == bytes && doff == bytes);
+        memcpy(dst->cpu + doff, src->cpu + soff, (size_t)bytes);
+        g_inherit_copies++;
+        return;
+    }
     if (g_gx_rec) { if (g_ngx < 8) { g_gx[g_ngx].op = 'c'; g_gx[g_ngx].s = src; g_gx[g_ngx].soff = soff; g_gx[g_ngx].d = dst; g_gx[g_ngx].doff = doff; g_gx[g_ngx].n = bytes; g_ngx++; } return; }
     (void)c; (void)src; CHECK(dst == &g_arena_buf && g_buf_cpu_fake && bytes == 12);
     if (dst == &g_arena_buf && g_buf_cpu_fake) memcpy(g_arena + doff, g_buf_cpu_fake + soff, (size_t)bytes);
 }
+int nvn_gpu_mirror_inherit_record(nvn_gpu_cmd c, nvn_gpu_buf src, nvn_gpu_buf dst,
+                                  const nvn_gpu_mirror_range *ranges, unsigned count) {
+    CHECK(c == &g_fake_pre && src != dst);
+    if (c != &g_fake_pre || !src || !dst || src == dst || !src->cpu || !dst->cpu ||
+        !ranges || !count || count > NVN_GPU_MIRROR_INHERIT_MAX) return 0;
+    uint64_t end = 0;
+    for (unsigned i = 0; i < count; i++) {
+        const uint64_t off = ranges[i].off, bytes = ranges[i].bytes;
+        if (!bytes || ((off | bytes) & 3) || off < end ||
+            off > src->bytes || bytes > src->bytes - off ||
+            off > dst->bytes || bytes > dst->bytes - off) return 0;
+        end = off + bytes;
+    }
+    for (unsigned i = 0; i < count; i++)
+        memcpy(dst->cpu + ranges[i].off, src->cpu + ranges[i].off, (size_t)ranges[i].bytes);
+    g_inherit_copies += count;
+    return 1;
+}
 void nvn_gpu_copy_bufs_uniform(nvn_gpu_cmd c, const nvn_gpu_buf_copy *v, uint32_t n, uint32_t stages) { (void)c; g_ncopyv++; g_copyv_stages |= stages;
+    if (n) g_last_binst_copy = v[n - 1];
     for (uint32_t i = 0; i < n; i++) { CHECK(v[i].bytes == 4); if (g_nc4 < 64) { g_c4[g_nc4].s = v[i].src; g_c4[g_nc4].soff = v[i].soff; g_c4[g_nc4].d = v[i].dst; g_c4[g_nc4].doff = v[i].doff; g_c4[g_nc4].at_draw = g_ndd; g_nc4++; } g_ncopy4++; } }
 void nvn_gpu_dispatch(nvn_gpu_cmd c, nvn_gpu_pipe cp, uint32_t x, uint32_t y, uint32_t z, nvn_gpu_buf ind, uint64_t ind_off) { (void)c; g_disp_ind = ind; g_disp_off = ind_off; g_ndisp++; g_disp[0] = x; g_disp[1] = y; g_disp[2] = z; g_disp_pipe = cp; }
 void nvn_gpu_set_dyn(nvn_gpu_cmd c, const nvn_gpu_dyn *d) { (void)c; g_set_dyns++; g_last_dyn = *d; }
 void nvn_gpu_set_vbuf(nvn_gpu_cmd c, uint32_t stream, nvn_gpu_buf b, uint64_t off) { (void)c; if (g_order_active && stream == 0) { g_order_vbuf = b; g_order_voff = off; } if (g_nvb < 4) { g_vb[g_nvb].stream = stream; g_vb[g_nvb].off = off; } g_nvb++; }
-static int g_bind_calls[3];   // 图形两个阶段各发了几次绑定
+static int g_bind_calls[5];   // 图形各阶段各发了几次绑定
 void nvn_gpu_bind(nvn_gpu_cmd c, nvn_gpu_stage st, const nvn_gpu_binding *b, uint32_t n) { (void)c;
     for (uint32_t i = 0; i < n; i++) if (b[i].cls == NVN_GPU_RES_TBUF && b[i].u.view) {
         nvn_gpu_view v = b[i].u.view; g_tbuf_binds[st]++;
@@ -605,12 +1025,22 @@ void nvn_gpu_bind(nvn_gpu_cmd c, nvn_gpu_stage st, const nvn_gpu_binding *b, uin
         nvn_gpu_view v = b[i].u.view; g_itbuf_bound.buf = v->buf; g_itbuf_bound.off = v->off; g_itbuf_bound.bytes = v->bytes; g_itbuf_bound.format = v->format;
     }
     if (st == NVN_GPU_SH_CS) { g_cbinds++; g_ncb = n; memcpy(g_cb, b, (n < 16 ? n : 16) * sizeof *b); return; }
-    CHECK(st >= NVN_GPU_SH_VS && st <= NVN_GPU_SH_GS);
-    if (st < NVN_GPU_SH_VS || st > NVN_GPU_SH_GS) return;
+    CHECK(st >= NVN_GPU_SH_VS && st <= NVN_GPU_SH_TES);
+    if (st < NVN_GPU_SH_VS || st > NVN_GPU_SH_TES) return;
     if (!g_pass_open) g_bind_outside++;
     int i = (int)st; g_bind_calls[i]++; g_nfb[i] = n; memcpy(g_fb[i], b, (n < 16 ? n : 16) * sizeof *b); }
 void nvn_gpu_draw(nvn_gpu_cmd c, const nvn_gpu_draw_args *a) {
-    if (g_order_active) {
+    if (g_check_args) {
+        if (a->ind) {
+            CHECK(g_order_n < 16);
+            if (g_order_n < 16) {
+                int i = g_order_n++;
+                g_order_ev[i].seg = g_order_seg; g_order_ev[i].pre = c->is_pre; g_order_ev[i].draw = 1;
+                g_order_ev[i].buf = a->ind;
+                g_order_ev[i].off = a->ind_off + (a->ibuf ? 16 : 12);
+            }
+        } else if (g_after_direct) g_after_direct();
+    } else if (g_order_active) {
         if (g_order_n >= 16 || !g_order_vbuf) g_order_overflow++;
         else { int i = g_order_n++; g_order_ev[i].seg = g_order_seg; g_order_ev[i].pre = c->is_pre; g_order_ev[i].draw = 1; g_order_ev[i].buf = g_order_vbuf; g_order_ev[i].off = g_order_voff; }
     }
@@ -632,9 +1062,9 @@ void nvn_gpu_draw(nvn_gpu_cmd c, const nvn_gpu_draw_args *a) {
 static uint32_t g_caps_remove;
 static uint32_t g_caps_extra;   // 用例临时打开的能力位（如间接计数多绘）
 static uint32_t g_caps_min_ssbo; static uint64_t g_caps_max_ssbo;   // 用例临时设的 minStorageBufferOffsetAlignment / maxStorageBufferRange（0 = 不报，其余用例的口径）
-static uint32_t g_caps_min_texel, g_caps_max_texel; static uint64_t g_caps_max_ubo;   // g_caps_max_ubo：用例临时设的 maxUniformBufferRange（0 = 不报）   // 用例临时设的 minTexelBufferOffsetAlignment / maxTexelBufferElements（0 = 不报）
+static uint32_t g_caps_min_texel, g_caps_max_texel; static uint64_t g_caps_max_ubo; static uint32_t g_caps_max_patch;   // g_caps_max_ubo / g_caps_max_patch：用例临时设的上限（0 = 不报）
 void nvn_gpu_caps_get(nvn_gpu_caps *out) { memset(out, 0, sizeof *out); out->min_ubo_align = 64; out->caps = (NVN_GPU_CAP_BLIT_SCALED | g_caps_extra) & ~g_caps_remove; out->min_ssbo_align = g_caps_min_ssbo; out->max_ssbo_range = g_caps_max_ssbo;
-    out->min_texel_align = g_caps_min_texel; out->max_texel_elems = g_caps_max_texel; out->max_ubo_range = g_caps_max_ubo; }
+    out->min_texel_align = g_caps_min_texel; out->max_texel_elems = g_caps_max_texel; out->max_ubo_range = g_caps_max_ubo; out->max_patch_size = g_caps_max_patch; }
 static int g_arena697_fail;
 nvn_gpu_rc nvn_gpu_arena_alloc(nvn_gpu_cmd c, uint64_t bytes, uint32_t align, nvn_gpu_slice *out, nvn_gpu_err *err) { (void)c; (void)err;
     if(g_arena697_fail) { memset(out,0,sizeof *out);memset(err,0,sizeof *err);
@@ -644,18 +1074,38 @@ nvn_gpu_rc nvn_gpu_arena_alloc(nvn_gpu_cmd c, uint64_t bytes, uint32_t align, nv
             memcpy(err->why,prefix,strlen(prefix));err->why[sizeof err->why-1]=0; }
         return err->rc; }
     g_arena_used = (g_arena_used + align - 1) / align * align;
-    if (g_arena_used > sizeof g_arena || bytes > sizeof g_arena - g_arena_used) {
+    if (g_arena_used > g_arena_buf.bytes || bytes > g_arena_buf.bytes - g_arena_used) {
         memset(out, 0, sizeof *out);
         if (err) { memset(err, 0, sizeof *err); err->rc.code = NVN_GPU_E_OOM; }
         return (nvn_gpu_rc){NVN_GPU_E_OOM};
     }
-    out->buf = &g_arena_buf; out->off = g_arena_used; out->cpu = g_arena + g_arena_used; out->va = 0; g_arena_used += bytes; return (nvn_gpu_rc){NVN_GPU_OK}; }
+    out->buf = &g_arena_buf; out->off = g_arena_used; out->cpu = (uint8_t *)g_arena_buf.cpu + g_arena_used; out->va = 0; g_arena_used += bytes; return (nvn_gpu_rc){NVN_GPU_OK}; }
 
 static const uint64_t *g_fake_occ; static uint32_t g_fake_nocc;   // 下一次完成时交给回调的各槽样本数
 static void fake_complete(uint32_t status) {
     for (int i = 0; i < g_npend; i++) { nvn_gpu_done d = {0}; d.signal = g_pend[i].signal; d.status = status; d.why = "替身失败";
-        if (status != NVN_GPU_DONE_FAILED) { d.occlusion = g_fake_occ; d.nocclusion = g_fake_nocc; d.timestamps = g_pend[i].ts; d.ntimestamps = g_pend[i].nts; }
-        g_pend[i].fn(g_pend[i].user, &d); if (status != NVN_GPU_DONE_FAILED) g_fdone = g_pend[i].signal; }
+        if (d.status != NVN_GPU_DONE_FAILED && g_pend[i].mirror_count) {
+            if (g_mirror_inv_fail) d.status = NVN_GPU_DONE_FAILED;
+            else for (uint32_t j = 0; j < g_pend[i].mirror_count; j++) {
+                const nvn_gpu_readback_span *span = &g_pend[i].mirror[j];
+                nvn_gpu_buf b = span->src;
+                const uint64_t lo = span->offset & ~(uint64_t)(MIRROR_TEST_ATOM - 1);
+                uint64_t hi = (span->offset + span->bytes + MIRROR_TEST_ATOM - 1) & ~(uint64_t)(MIRROR_TEST_ATOM - 1);
+                if (hi > b->bytes) hi = b->bytes;
+                memcpy(b->cpu + lo, b->device + lo, hi - lo);
+            }
+        }
+        if (d.status != NVN_GPU_DONE_FAILED) { d.occlusion = g_fake_occ; d.nocclusion = g_fake_nocc; d.timestamps = g_pend[i].ts; d.ntimestamps = g_pend[i].nts; }
+#ifdef S2A_GPU_LAND_TEST
+        if (d.signal == g_readback_signal) {
+            if (d.status != NVN_GPU_DONE_FAILED) {
+                d.readback = g_readback_data;
+                d.readback_bytes = g_readback_bytes;
+            }
+            g_readback_bytes = g_readback_signal = 0;
+        }
+#endif
+        g_pend[i].fn(g_pend[i].user, &d); if (d.status != NVN_GPU_DONE_FAILED) g_fdone = g_pend[i].signal; }
     g_npend = 0; g_fake_occ = NULL; g_fake_nocc = 0;
 }
 
@@ -891,6 +1341,18 @@ static void t_program_bind_stages(void) {
     CHECK(rp_S.bser[2] == 0 && rp_S.bser[3] == 0 && rp_S.bser[4] == 0);   // 修前：0x1f 全绑 → 这里红
     CHECK(rp_shader_graphics_stages() == 3u);
     CHECK(rp_shader_stage_key(0, NULL) == 1 && rp_shader_stage_key(1, NULL) == 1 && rp_shader_stage_key(2, NULL) == 0);
+    // 同一着色器序号，用新模式重绑 FS 须使管线失效；单绑 VS 不能改片元模式。
+    CHECK(rp_S.sample_shading == NVN_SAMPLE_MODE_DEFAULT);
+    id->sample_shading = NVN_SAMPLE_MODE_FORCE_ON;
+    rp_pso_dirty = 0;
+    nvn_be_exec(a.b);
+    CHECK(rp_S.sample_shading == NVN_SAMPLE_MODE_FORCE_ON && rp_pso_dirty);
+    id->stages = 1; id->sample_shading = NVN_SAMPLE_MODE_FORCE_OFF;
+    nvn_be_exec(a.b);
+    CHECK(rp_S.sample_shading == NVN_SAMPLE_MODE_FORCE_ON);
+    id->stages = 2;
+    nvn_be_exec(a.b);
+    CHECK(rp_S.sample_shading == NVN_SAMPLE_MODE_FORCE_OFF);
     // 2) 只有 FS 的程序用 0x1f 绑：顶点阶段保留上一次（不能被顶掉）。
     memset(g_snap_stage, 0xff, sizeof g_snap_stage); g_snap_stage[0] = 1;
     { uint8_t k[6][8]; memset(k, 0, sizeof k); memcpy(k[0], keyA[1], 8); memcpy(g_snap_keys, k, sizeof k); }
@@ -1164,7 +1626,7 @@ static void res_fresh(void) { rp_res_reset(); memset(g_tmem, 0, sizeof g_tmem); 
 
 // 线性单级二维 CPU 贴图只重传脏行（upload_linear_dirty）：一行 4096 字节 = 一页。第一次整张传；第 10、11、40 页脏 → 两段（y 10 共 2 行、y 40 共 1 行），
 //   内容取新写的；脏页过半 → 整张；位图不可用（-1）→ 整张。
-static void t_tex_linear_dirty_rows(void) {
+static void t_tex_linear_dirty_rows(int versioned) {
     nvn_be_sub_begin();
     res_fresh();
     g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
@@ -1172,6 +1634,12 @@ static void t_tex_linear_dirty_rows(void) {
     tex_t t = mk_tex(7101, 0, NVN_FORMAT_R8, 4096, 64, 1, NVN_TEXTURE_FLAGS_LINEAR);
     t.mem = g_block_mem; g_tp.size = sizeof g_tmem;
     CHECK(t.L.size == 4096u * 64u);
+    if (versioned) {
+        g_flag_land_lazy_uma = g_flag_land_diag = 1;
+        g_land_replay_read_last[0] = 0;
+        nvn_be_pool_add(g_block_mem, t.L.size);
+        rp_buf_land_invalidate_note(0);
+    }
     for (uint32_t y = 0; y < 64; y++) memset(g_block_mem + (size_t)y * 4096, (int)(y + 1), 4096);
     nvn_be_tex_init(&t);
     uint64_t first0, repeat0, first, repeat;
@@ -1197,8 +1665,16 @@ static void t_tex_linear_dirty_rows(void) {
     g_block_gen[5] = g_dirty_written;
     CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL && g_nup == 1 && g_up[0].h == 64);
     nvn_be_tex_release(&t);
+    if (versioned) {
+        rp_buf_land_diag_log(1);
+        CHECK(strstr(g_land_replay_read_last, "reader=replay reads=5 bytes=798720 waited=0"));
+        nvn_be_pool_del(g_block_mem);
+        g_flag_land_lazy_uma = g_flag_land_diag = 0;
+    }
     g_block_mem = NULL;
     nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+    if (versioned) nvn_be_shutdown_session();
 }
 
 // 结论 A：贴图初始化和登记都不建图；只有被用到的那一个建。
@@ -2856,6 +3332,173 @@ static void put_set_rt(stream *s, const tex_t *color, const tex_t *depth) {   //
 }
 static void pass_fresh(void) { nvn_be_shutdown_session(); res_fresh(); nvn_unimpl_reset(); g_npd = g_pass_ends = g_ncr = 0; g_barrier_bits = 0; g_barrier_at = -1; g_nbar = 0; }
 
+static void t_land_cached_mirror(void) {
+    pass_fresh();
+    g_mirror_fixture = g_buf_cpu_auto = 1;
+    memset(g_pmem, 0x11, sizeof g_pmem);
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    nvn_be_sub_begin();
+    const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+    nvn_gpu_buf mirror = NULL;
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, 64, &mirror, NULL));
+    CHECK(g_buf_last_mem == NVN_GPU_MEM_POOL_MIRROR && mirror && mirror->device);
+    if (!mirror || !mirror->device) goto out;
+    CHECK(mirror->device[1] == 0x11 && mirror->device[63] == 0x11);   // CPU 写已 flush 给 GPU
+
+    const uint64_t ptr = 0x1234567890abcdefull;
+    uint64_t actual = 0;
+    memcpy(g_pmem + 16, &ptr, sizeof ptr);
+    CHECK(rp_buf_read_pointer(mirror, 16, base + 16, &actual) && actual == ptr);
+
+    CHECK(rp_post_gpu_write(base + 1, 1));
+    CHECK(rp_post_gpu_write(base + 16, sizeof ptr));
+    mirror->device[1] = 0xa7;
+    memset(mirror->device + 16, 0x22, sizeof ptr);
+    CHECK(!rp_buf_read_pointer(mirror, 16, base + 16, &actual));    // 本提交 GPU 指针不可提前读
+    g_pmem[63] = 0xb8;      // 同一 64B 原子，未登记的邻字节必须保留
+    const uint64_t f = nvn_be_sub_commit();
+    CHECK(!rp_fence_done(f) && g_pmem[1] == 0x11);
+    nvn_be_sub_begin();
+    g_auto_done = 1;
+    g_mirror_landing_fence = f;
+    CHECK(rp_buf_read_pointer(mirror, 16, base + 16, &actual) && actual == 0x2222222222222222ull);
+    g_auto_done = 0;
+    g_mirror_landing_fence = 0;
+    CHECK(rp_fence_done(f) && g_pmem[1] == 0xa7 && g_pmem[63] == 0xb8);
+
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, 64, &mirror, NULL));
+    CHECK(rp_post_gpu_write(base + 1, 1));
+    mirror->device[1] = 0xc9;
+    g_mirror_inv_fail = 1;
+    const uint64_t failed = nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+    // 回放层会把已失败的段视为已结束；后端成功时间线和游戏内存均不得前进。
+    CHECK(g_fdone < failed && g_pmem[1] == 0xa7);
+    goto cleanup;
+out:
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+cleanup:
+    nvn_be_pool_del(g_pmem);
+    g_mirror_fixture = g_buf_cpu_auto = g_mirror_inv_fail = 0;
+    pass_fresh();
+}
+
+static void t_land_upload_versions(int enabled, int dirtylog) {
+    pass_fresh();
+    g_flag_land_upload_versions = enabled;
+    g_mirror_fixture = g_buf_cpu_auto = 1;
+    g_flag_buf_dirtylog = dirtylog;
+    const uint64_t log_reads = g_alog_reads;
+    g_pg_gen[0] = g_dirty_now = 100;
+    g_version_copies = 0;
+    memset(g_pmem, 0x11, sizeof g_pmem);
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+    nvn_gpu_buf old = NULL, next = NULL, alias = NULL;
+
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, 64, &old, NULL) && old && old->device);
+    CHECK(rp_post_gpu_write(base, 4));
+    memset(old->device, 0xa7, 4);
+    const uint64_t first = nvn_be_sub_commit();
+    CHECK(!rp_fence_done(first) && g_pmem[0] == 0x11);
+    CHECK(g_npend == 1 && g_pend[0].mirror_count == 1 && g_pend[0].mirror[0].src == old);
+
+    // The upload of an untouched mirror page cannot touch the pending atom on page 0.
+    nvn_be_sub_begin();
+    nvn_gpu_buf disjoint = NULL;
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + PG, 4, &disjoint, NULL) && disjoint == old);
+    // A clean read within the pending atom must also preserve the selected generation.
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + 32, 4, &alias, NULL) && alias == old);
+    CHECK(nvn_be_sub_commit() > first && !rp_fence_done(first));
+
+    nvn_be_sub_begin();
+    memset(g_pmem + 32, 0xb8, 4);
+    g_pg_gen[0] = ++g_dirty_now;
+    rp_write_note(base + 32, 4);
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + 32, 4, &next, NULL) && next);
+    // The page upload overlaps the atom still owned by the preceding segment.
+    printf("缓存镜像段轮转：开关 %d，首个栅栏未完成 %d，是否沿用上一代 %d\n",
+           enabled, !rp_fence_done(first), next == old);
+    CHECK(enabled ? next != old : next == old);
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + PG, 4, &disjoint, NULL) && disjoint == next);
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, 64, &alias, NULL) && alias == next);
+    if (enabled) {
+        CHECK(g_version_copies == 1 && next->device[0] == 0xa7 && next->device[3] == 0xa7);
+        CHECK(rp_post_gpu_write(base + 1, 3));
+        memset(next->device + 1, 0xc9, 3);
+        CHECK(old->device[1] == 0xa7);
+    }
+    const uint64_t second = nvn_be_sub_commit();
+    CHECK(second > first && !rp_fence_done(first) && !rp_fence_done(second));
+    uint64_t last = second;
+    if (enabled) {
+        nvn_be_sub_begin();
+        g_mirror_busy = 1;
+        nvn_gpu_buf busy = NULL;
+        CHECK(rp_buf_resolve(&g_fake_cmd, base + 32, 4, &busy, NULL) && busy == next);
+        g_mirror_busy = 0;
+        last = nvn_be_sub_commit();
+        CHECK(!rp_fence_done(first) && !rp_fence_done(last));
+    }
+    fake_complete(NVN_GPU_DONE_OK);
+    CHECK(rp_fence_done(last) && g_pmem[0] == 0xa7 && g_pmem[32] == 0xb8);
+    if (enabled) {
+        CHECK(g_pmem[1] == 0xc9 && g_pmem[3] == 0xc9);
+        nvn_be_sub_begin();
+        CHECK(rp_buf_resolve(&g_fake_cmd, base + 32, 4, &alias, NULL) && alias == next);
+        CHECK(rp_post_gpu_write(base + 32, 4));
+        memset(next->device + 32, 0xd4, 4);
+        const uint64_t producer = nvn_be_sub_commit();
+        nvn_be_sub_begin();
+        g_pmem[48] = 0xda;
+        g_pg_gen[0] = ++g_dirty_now;
+        rp_write_note(base + 48, 1);
+        CHECK(rp_buf_resolve(&g_fake_cmd, base + 32, 4, &alias, NULL) && alias == old);
+        CHECK(alias && alias->device && alias->device[32] == 0xd4);
+        CHECK(!rp_fence_done(producer) && g_pmem[32] == 0xb8);
+        last = nvn_be_sub_commit();
+        fake_complete(NVN_GPU_DONE_OK);
+        CHECK(rp_fence_done(last) && g_pmem[32] == 0xd4);
+    }
+
+    nvn_be_pool_del(g_pmem);
+    CHECK((g_alog_reads != log_reads) == dirtylog);
+    g_flag_land_upload_versions = g_mirror_fixture = g_buf_cpu_auto = 0;
+    g_flag_buf_dirtylog = g_dirtylog_dflt;
+    pass_fresh();
+}
+
+static void t_pass_discard_records(void) {
+    for (int enabled = 0; enabled < 2; enabled++) {
+        pass_fresh();
+        g_flag_pass_discard = enabled;
+        uint64_t perf[RP_PERF_N];
+        rp_perf_take(perf);
+        nvn_unimpl_reset();
+        stream list = {0};
+        p_discard_color *color = put(&list, OP_DISCARD_COLOR, sizeof *color);
+        color->slot = 7;
+        put(&list, OP_DISCARD_DS, 0);
+        put(&list, OP_DISCARD_COLOR, 0);  // payload too short
+        p_discard_color *invalid = put(&list, OP_DISCARD_COLOR, sizeof *invalid);
+        invalid->slot = -1;
+        put(&list, OP_DISCARD_DS, sizeof(uint64_t));  // DS has no payload
+        end(&list);
+        submit1(&list);
+        fake_complete(NVN_GPU_DONE_OK);
+        rp_perf_take(perf);
+        CHECK(perf[RP_PERF_DC_HINT_COLOR] == (uint64_t)enabled);
+        CHECK(perf[RP_PERF_DC_HINT_DS] == (uint64_t)enabled);
+        CHECK(nvn_unimpl_kinds() == 3);
+        CHECK(g_npd == 0);  // Bare hints do not create a render pass.
+    }
+    g_flag_pass_discard = 0;
+    nvn_unimpl_reset();
+    pass_fresh();
+}
+
 static void t_pass_clear_fold(void) {   // 整屏清除不单独编码：折进通道的 load；没有绘制时提交末为它开一个只清除的通道
     pass_fresh();
     tex_t a = mk_tex(61, 0, NVN_FORMAT_RGBA8, 64, 32, 1, 0), z = mk_tex(62, 0x4000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 32, 1, 0);
@@ -3169,12 +3812,387 @@ static void t_report_position(void) {
 // 最小的可画环境：一个不带属性、不带绑定的程序，一张 64x36 的颜色目标
 static tex_t g_qrt;
 static void q_env(stream *s) {
-    memset(&g_fprog, 0, sizeof g_fprog); for (int st = 0; st < RP_PROG_STAGES; ++st) for (int i = 0; i < RP_PROG_ENT_MAX; ++i) g_fprog.ent[st][i].src_reg2 = UINT16_MAX; g_fprog.sh[0] = &g_fsh[0]; g_fprog.sh[1] = &g_fsh[1]; g_fprog.color_out_mask = 0xffffffffu;
+    memset(&g_fprog, 0, sizeof g_fprog); for (int st = 0; st < RP_PROG_INLINE_STAGES; ++st) for (int i = 0; i < RP_PROG_ENT_MAX; ++i) g_fprog.ent[st][i].src_reg2 = UINT16_MAX; g_fprog.sh[0] = &g_fsh[0]; g_fprog.sh[1] = &g_fsh[1]; g_fprog.color_out_mask = 0xffffffffu;
     g_qrt = mk_tex(91, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
     put_set_rt(s, &g_qrt, NULL);
     p_viewports *vp = put(s, OP_VIEWPORTS, sizeof *vp); vp->n = 1; vp->v[0][2] = 64; vp->v[0][3] = 36;
 }
 static void q_draw(stream *s) { p_draw *d = put(s, OP_DRAW, sizeof *d); d->prim = 4; d->count = 3; d->instances = 1; }
+
+void nvn_gpu_cmd_reject(nvn_gpu_cmd cmd, const char *reason) { (void)cmd; (void)reason; CHECK(0); }
+
+static void t_pass_discard_binding_scope(void) {
+    enum { VTX_GAP, VTX_OVERLAP, UBO_GAP, UBO_OVERLAP, LIST_END, DISABLED,
+           VTX_ALIAS, SUBMIT_END, COND_ACTIVE, PARK_OFF, SSBO_GAP, SSBO_OVERLAP,
+           TEX_GAP, TEX_OVERLAP, TEX_OTHER_RT, NCASE };
+    const int rejects[NCASE] = {
+        [VTX_OVERLAP] = RP_PERF_DC_VTX_STREAM, [UBO_OVERLAP] = RP_PERF_DC_GUEST_BIND,
+        [DISABLED] = RP_PERF_DC_VTX_STREAM, [VTX_ALIAS] = RP_PERF_DC_VTX_STREAM,
+        [COND_ACTIVE] = RP_PERF_DC_COND_QUERY, [PARK_OFF] = RP_PERF_DC_PARK,
+        [SSBO_OVERLAP] = RP_PERF_DC_GUEST_BIND, [TEX_OVERLAP] = RP_PERF_DC_GUEST_BIND,
+        [TEX_OTHER_RT] = RP_PERF_DC_GUEST_BIND,
+    };
+    for (int shape = 0; shape < NCASE; shape++) {
+        pass_fresh();
+        g_flag_pass_discard = 1;
+        g_flag_pass_discard_scope = shape != DISABLED;
+        g_flag_clear_park = shape != PARK_OFF;
+        g_resolve_rc = 0;
+        nvn_be_pool_add(g_tmem, sizeof g_tmem);
+        memset(g_tmem, 0xff, 65536);
+        stream list = {0}, next = {0};
+        q_env(&list);
+        const uint64_t base = (uintptr_t)g_tmem;
+        const int storage = shape == SSBO_GAP || shape == SSBO_OVERLAP;
+        const int overlap = shape == VTX_OVERLAP || shape == UBO_OVERLAP || shape == SSBO_OVERLAP;
+        const uint64_t addr = overlap ? base + 16 : base + g_qrt.L.size;
+        tex_t sampled = {0};
+        if (shape == VTX_ALIAS) CHECK(rp_buf_alias_set(addr, 64, base + 16));
+        if (shape == TEX_GAP || shape == TEX_OVERLAP || shape == TEX_OTHER_RT) {
+            const uint32_t w = shape == TEX_OTHER_RT ? 64 : 16, h = shape == TEX_OTHER_RT ? 36 : 16;
+            sampled = mk_tex(92, shape == TEX_OVERLAP ? 16 : 32768, NVN_FORMAT_RGBA8, w, h, 1, 0);
+            const samp_par sampler = {0};
+            nvn_be_reg_tex(7, &sampled, NULL);
+            nvn_be_reg_samp(3, &sampler);
+            g_fprog.nent[1] = 1;
+            g_fprog.ent[1][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_TEX_SAMP, .src_kind = NVN_RB_TEX,
+                .count = 1, .src_reg = 5, .src_reg2 = UINT16_MAX};
+            p_bind_handles *bind = put(&list, OP_BIND_TEX, sizeof *bind);
+            bind->stage = 1; bind->first = 5; bind->n = 1; bind->h[0] = 7 | 3 << 20;
+            if (shape == TEX_OTHER_RT) {
+                const p_set_rt rt = {.n = 2, .color = {&g_qrt, &sampled}};
+                set_rt_put(put(&list, OP_SET_RT, set_rt_size(&rt)), &rt);
+            }
+        } else if (shape == UBO_GAP || shape == UBO_OVERLAP || storage) {
+            g_fprog.nent[1] = 1;
+            g_fprog.ent[1][0] = (nvn_gpu_layout_ent){.cls = storage ? NVN_GPU_RES_SSBO : NVN_GPU_RES_UBO,
+                .src_kind = storage ? NVN_RB_SBUFP : NVN_RB_CBUF, .access = NVN_GPU_ACC_R};
+            p_bind_buf *ub = put(&list, storage ? OP_BIND_SSBO : OP_BIND_UBO, sizeof *ub);
+            *ub = (p_bind_buf){.stage = 1, .addr = addr, .size = 64};
+        } else {
+            g_fprog.attr_mask = 1;
+            p_bind_vattr *va = put(&list, OP_BIND_VATTR, sizeof *va);
+            va->n = 1;
+            const va_st attr = {.fmt = NVN_FORMAT_RGBA32F, .stream = 0};
+            memcpy(&va->st[0], &attr, sizeof va->st[0]);
+            p_bind_vstream *vs = put(&list, OP_BIND_VSTREAM, sizeof *vs);
+            vs->n = 1;
+            vs->st[0].stride = 16;
+            p_bind_vbuf_single *vb = put(&list, OP_BIND_VBUF, sizeof *vb);
+            *vb = (p_bind_vbuf_single){.addr = addr - 0x1000, .size = 64};
+        }
+        const uint64_t counters[3] = {1, 0, 1};
+        if (shape == COND_ACTIVE) {
+            p_render_cond *cond = put(&list, OP_RENDER_COND, sizeof *cond);
+            *cond = (p_render_cond){.mode = 0, .addr = (uintptr_t)counters};
+        }
+        q_draw(&list);
+        const int boundary = shape == LIST_END || shape == SUBMIT_END;
+        p_clear_color *clear = put(boundary ? &next : &list, OP_CLEAR_COLOR, sizeof *clear);
+        *clear = (p_clear_color){.mask = 15, .rgba = {1,0,0,1}};
+        end(&list);
+        end(&next);
+
+        const int before = g_gdraws;
+        uint64_t perf[RP_PERF_N];
+        rp_perf_take(perf);
+        nvn_be_sub_begin();
+        nvn_be_exec(list.b);
+        if (shape == LIST_END) nvn_be_exec(next.b);
+        nvn_be_sub_commit();
+        fake_complete(NVN_GPU_DONE_OK);
+        if (shape == SUBMIT_END) { submit1(&next); fake_complete(NVN_GPU_DONE_OK); }
+        rp_perf_take(perf);
+        CHECK(g_gdraws == before + 1 && nvn_unimpl_kinds() == 0);
+        CHECK(g_pd[0].color[0].load == NVN_GPU_LOAD_LOAD);
+        if (shape != PARK_OFF) CHECK(g_npd == 2 && g_pd[1].color[0].load == NVN_GPU_LOAD_CLEAR);
+        const int discard = shape == VTX_GAP || shape == UBO_GAP || shape == SSBO_GAP || shape == TEX_GAP;
+        printf("pdc binding scope case=%d terminal=%u expected=%d\n", shape, g_pd[0].terminal_discard, discard);
+        CHECK(g_pd[0].terminal_discard == discard);
+        CHECK(g_pd[0].color[0].store == (discard ? NVN_GPU_STORE_DISCARD_PROVEN : NVN_GPU_STORE_STORE));
+        CHECK(perf[RP_PERF_DC_SCOPE] == (uint64_t)(rejects[shape] != 0));
+        if (rejects[shape]) CHECK(perf[rejects[shape]] == 1);
+        if (boundary) CHECK(perf[RP_PERF_DC_NEXT] == 1);
+        if (shape == VTX_ALIAS) CHECK(rp_buf_alias_set(addr, 64, 0));
+        nvn_be_pool_del(g_tmem);
+    }
+    g_flag_pass_discard = g_flag_pass_discard_scope = 0;
+    g_flag_clear_park = 1;
+    pass_fresh();
+}
+
+static void t_pass_discard_indexed(void) {
+    enum { U16, U32, OVERLAP, ALIAS, SCOPE_OFF, LIST_END, RESTART, STRIP, FAN, POINTS, LINES, LINE_STRIP, LOOP, STRIP_SCOPE_OFF, STRIP_NO_NEXT, STRIP_OVERLAP, NCASE };
+    const int rejects[NCASE] = {
+        [OVERLAP] = RP_PERF_DC_FIRST_INDEX_SPAN, [ALIAS] = RP_PERF_DC_FIRST_INDEX_SPAN,
+        [SCOPE_OFF] = RP_PERF_DC_FIRST_INDEXED, [RESTART] = RP_PERF_DC_FIRST_INDEX_FORMAT,
+        [LOOP] = RP_PERF_DC_FIRST_TOPOLOGY, [STRIP_SCOPE_OFF] = RP_PERF_DC_FIRST_TOPOLOGY,
+        [STRIP_OVERLAP] = RP_PERF_DC_FIRST_INDEX_SPAN,
+    };
+    const int topology[NCASE] = {
+        [STRIP] = NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP, [FAN] = NVN_DRAW_PRIMITIVE_TRIANGLE_FAN,
+        [LINES] = NVN_DRAW_PRIMITIVE_LINES, [LINE_STRIP] = NVN_DRAW_PRIMITIVE_LINE_STRIP,
+        [LOOP] = NVN_DRAW_PRIMITIVE_LINE_LOOP, [STRIP_SCOPE_OFF] = NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP,
+        [STRIP_NO_NEXT] = NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP, [STRIP_OVERLAP] = NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP,
+    };
+    for (int shape = 0; shape < NCASE; shape++) {
+        pass_fresh();
+        g_flag_pass_discard = 1;
+        g_flag_pass_discard_scope = shape != SCOPE_OFF && shape != STRIP_SCOPE_OFF;
+        g_resolve_rc = 0;
+        nvn_be_pool_add(g_tmem, sizeof g_tmem);
+        memset(g_tmem, 0xff, 65536);
+        stream list = {0}, next = {0};
+        q_env(&list);
+        const uint64_t base = (uintptr_t)g_tmem;
+        const uint64_t addr = base + (shape == OVERLAP || shape == STRIP_OVERLAP ? 16 : g_qrt.L.size);
+        if (shape == ALIAS) CHECK(rp_buf_alias_set(addr, 16, base + 16));
+
+        if (shape == RESTART) {
+            p_prim_restart *r = put(&list, OP_PRIM_RESTART, sizeof *r);
+            *r = (p_prim_restart){.on = 1, .index = 0xffff};
+        }
+        const int prim = shape >= STRIP ? topology[shape] : NVN_DRAW_PRIMITIVE_TRIANGLES;
+        if (shape == FAN || shape == POINTS) {
+            p_draw *d = put(&list, OP_DRAW, sizeof *d);
+            *d = (p_draw){.prim = prim, .count = 3, .instances = 1};
+        } else if (shape == U32) {
+            const uint32_t indices[] = {0, 1, 2};
+            memcpy((void *)(uintptr_t)addr, indices, sizeof indices);
+            const p_draw_idx d = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .itype = 2,
+                                  .count = 3, .instances = 2, .ibuf = addr};
+            const size_t size = offsetof(p_draw_idx, ind);
+            memcpy(put(&list, OP_DRAW_IDX, size), &d, size);
+        } else {
+            const uint16_t indices[] = {0, 1, 2};
+            memcpy((void *)(uintptr_t)addr, indices, sizeof indices);
+            if (shape == ALIAS) memcpy(g_tmem + 16, indices, sizeof indices);
+            p_draw_idx_single *d = put(&list, OP_DRAW_IDX, sizeof *d);
+            *d = (p_draw_idx_single){.prim = prim, .itype = 1,
+                                     .count = 3, .ibuf = addr};
+        }
+        p_clear_color *clear = put(shape == LIST_END || shape == STRIP_NO_NEXT ? &next : &list, OP_CLEAR_COLOR, sizeof *clear);
+        *clear = (p_clear_color){.mask = 15, .rgba = {1,0,0,1}};
+        end(&list);
+        end(&next);
+        const int before = g_gdraws;
+        uint64_t perf[RP_PERF_N];
+        rp_perf_take(perf);
+        nvn_be_sub_begin();
+        nvn_be_exec(list.b);
+        if (shape == LIST_END || shape == STRIP_NO_NEXT) nvn_be_exec(next.b);
+        nvn_be_sub_commit();
+        fake_complete(NVN_GPU_DONE_OK);
+        rp_perf_take(perf);
+
+        const int discard = shape == U16 || shape == U32 || (shape >= STRIP && shape <= LINE_STRIP);
+        printf("pdc indexed case=%d terminal=%u expected=%d\n", shape, g_pd[0].terminal_discard, discard);
+        CHECK(g_gdraws == before + 1 && nvn_unimpl_kinds() == 0);
+        CHECK(g_npd == 2 && g_pd[0].color[0].load == NVN_GPU_LOAD_LOAD && g_pd[1].color[0].load == NVN_GPU_LOAD_CLEAR);
+        CHECK(g_pd[0].terminal_discard == discard);
+        CHECK(g_pd[0].color[0].store == (discard ? NVN_GPU_STORE_DISCARD_PROVEN : NVN_GPU_STORE_STORE));
+        const int reject = rejects[shape];
+        CHECK(perf[RP_PERF_DC_SCOPE] == (uint64_t)(reject != 0));
+        CHECK(perf[RP_PERF_DC_FIRST_ENCODE] == (uint64_t)(reject != 0));
+        if (reject) CHECK(perf[reject] == 1);
+        CHECK(perf[RP_PERF_DC_NEXT] == (uint64_t)(shape == LIST_END || shape == STRIP_NO_NEXT));
+        if (shape >= STRIP) CHECK(perf[RP_PERF_DC_PRIM_0 + prim] == 1);
+        if (shape == ALIAS) CHECK(rp_buf_alias_set(addr, 16, 0));
+        nvn_be_pool_del(g_tmem);
+    }
+    g_flag_pass_discard = g_flag_pass_discard_scope = 0;
+    pass_fresh();
+}
+
+static void t_pass_discard_next_reasons(void) {
+    for (int reason = RP_PERF_DC_NEXT_BIND_PROGRAM; reason <= RP_PERF_DC_NEXT_OTHER; reason++) {
+        pass_fresh();
+        g_flag_pass_discard = 1;
+        g_resolve_rc = 0;
+        nvn_be_pool_add(g_tmem, sizeof g_tmem);
+        memset(g_tmem, 0xff, 65536);
+
+        stream draw = {0}, caller = {0}, next = {0};
+        q_env(&draw);
+        q_draw(&draw);
+        const uint64_t draw_handle = (uintptr_t)draw.b, next_handle = (uintptr_t)next.b;
+        stream *clear_list = &draw;
+        uint64_t handles[] = {draw_handle, next_handle};
+        int handle_count = 1;
+        switch (reason) {
+        case RP_PERF_DC_NEXT_BIND_PROGRAM: put(&draw, OP_BIND_PROGRAM, sizeof(p_bind_program)); break;
+        case RP_PERF_DC_NEXT_VIEWPORT: put(&draw, OP_VIEWPORTS, sizeof(p_viewports)); break;
+        case RP_PERF_DC_NEXT_SCISSOR: {
+            p_scissor *sc = put(&draw, OP_SCISSOR, sizeof *sc);
+            *sc = (p_scissor){0, 0, 64, 36};
+            break;
+        }
+        case RP_PERF_DC_NEXT_SET_RT: put_set_rt(&draw, &g_qrt, NULL); break;
+        case RP_PERF_DC_NEXT_DRAW: q_draw(&draw); break;
+        case RP_PERF_DC_NEXT_END_HANDLE:
+            clear_list = &next;
+            handle_count = 2;
+            break;
+        case RP_PERF_DC_NEXT_END_SUBMIT: clear_list = NULL; break;
+        case RP_PERF_DC_NEXT_END_CALL:
+            memcpy(put(&caller, OP_CALL, 8), &draw_handle, 8);
+            handles[0] = (uintptr_t)caller.b;
+            handle_count = 2;  // A nested return takes precedence over a later top-level handle.
+            clear_list = &caller;
+            break;
+        case RP_PERF_DC_NEXT_JUMP_CALL:
+            memcpy(put(&draw, OP_JUMP, 8), &next_handle, 8);
+            clear_list = &next;
+            break;
+        case RP_PERF_DC_NEXT_SYNC_XFER: put(&draw, OP_BARRIER, sizeof(uint32_t)); break;
+        case RP_PERF_DC_NEXT_BAD_CLEAR:
+            // Oversized clear with a zero mask. The executor can read the whole
+            // payload and the planner must keep rejecting the wrong record size.
+            put(&draw, OP_CLEAR_COLOR, sizeof(p_clear_color) + 8);
+            break;
+        case RP_PERF_DC_NEXT_OTHER:
+            put(&draw, OP_DISCARD_COLOR, sizeof(p_discard_color));
+            put(&draw, OP_DEPTH_RANGE, sizeof(p_depth_range));
+            break;
+        }
+        if (clear_list) {
+            p_clear_color *clear = put(clear_list, OP_CLEAR_COLOR, sizeof *clear);
+            *clear = (p_clear_color){.mask = 15, .rgba = {1,0,0,1}};
+        }
+        end(&draw);
+        end(&caller);
+        end(&next);
+
+        uint64_t perf[RP_PERF_N];
+        rp_perf_take(perf);
+        const int before = g_gdraws;
+        nvn_be_submit(NULL, handles, handle_count);
+        fake_complete(NVN_GPU_DONE_OK);
+        rp_perf_take(perf);
+        CHECK(g_gdraws == before + 1 + (reason == RP_PERF_DC_NEXT_DRAW));
+        CHECK(nvn_unimpl_kinds() == 0);
+        CHECK(g_npd == 1 + (clear_list != NULL) && !g_pd[0].terminal_discard);
+        CHECK(g_pd[0].color[0].load == NVN_GPU_LOAD_LOAD && g_pd[0].color[0].store == NVN_GPU_STORE_STORE);
+        CHECK(perf[RP_PERF_DC_NEXT] == 1 && perf[reason] == 1);
+        nvn_be_pool_del(g_tmem);
+    }
+    g_flag_pass_discard = 0;
+    pass_fresh();
+}
+
+static void t_pass_discard_scan(void) {
+    enum { FULL, PARTIAL, ALIAS, FENCE, TRUNCATED, DISABLED, DIAG, DIAG_BARRIER, BOTH, INVALIDATE, LIMIT, SHADER_WRITE, NCASE };
+    for (int shape = 0; shape < NCASE; shape++) {
+        pass_fresh();
+        g_flag_pass_discard = g_flag_pass_discard_scope = 1;
+        const int diag_only = shape == DIAG || shape == DIAG_BARRIER;
+        const int should_discard = shape == FULL || shape == BOTH;
+        g_flag_pass_discard_scan = shape != DISABLED && !diag_only;
+        g_flag_pass_discard_next_diag = shape != DISABLED && shape != FULL;
+        g_resolve_rc = 0;
+        nvn_be_pool_add(g_tmem, sizeof g_tmem);
+        memset(g_tmem, 0xff, 65536);
+        stream list = {0};
+        q_env(&list);
+        if (shape == ALIAS || shape == SHADER_WRITE) {
+            const int writes_storage = shape == SHADER_WRITE;
+            g_fprog.nent[1] = 1;
+            g_fprog.ent[1][0] = (nvn_gpu_layout_ent){
+                .cls = writes_storage ? NVN_GPU_RES_SSBO : NVN_GPU_RES_UBO,
+                .src_kind = writes_storage ? NVN_RB_SBUFP : NVN_RB_CBUF,
+                .count = 1, .access = writes_storage ? NVN_GPU_ACC_W : NVN_GPU_ACC_R};
+            p_bind_buf *ub = put(&list, writes_storage ? OP_BIND_SSBO : OP_BIND_UBO, sizeof *ub);
+            *ub = (p_bind_buf){.stage = 1, .addr = (uintptr_t)g_tmem + (writes_storage ? g_qrt.L.size : 16), .size = 64};
+        }
+        q_draw(&list);
+        const unsigned states = shape == DIAG_BARRIER ? 0 : shape == LIMIT ? 8 : 1;
+        for (unsigned i = 0; i < states; i++) put(&list, OP_DEPTH_RANGE, sizeof(p_depth_range));
+        if (shape == FENCE) put(&list, OP_FENCE_SYNC, sizeof(uint64_t));
+        uint32_t *barrier = put(&list, OP_BARRIER, sizeof *barrier);
+        *barrier = NVN_BARRIER_ORDER_FRAGMENTS_BIT |
+            (shape == INVALIDATE ? NVN_BARRIER_INVALIDATE_TEXTURE_BIT : 0);
+        const size_t clear_offset = list.n;
+        p_clear_color *clear = put(&list, OP_CLEAR_COLOR, sizeof *clear);
+        *clear = (p_clear_color){.mask = shape == PARTIAL ? 1 : 15, .rgba = {1,0,0,1}};
+        end(&list);
+        g_pdc_record = list.b;
+        g_pdc_record_size = shape == TRUNCATED ? clear_offset + sizeof(op_hdr) : list.n;
+        uint64_t perf[RP_PERF_N];
+        rp_perf_take(perf);
+        const unsigned before_copy = g_pdc_record_copies;
+        const int before = g_gdraws;
+        submit1(&list);
+        fake_complete(NVN_GPU_DONE_OK);
+        rp_perf_take(perf);
+        printf("pdc bounded scan case=%d terminal=%u expected=%d\n", shape, g_pd[0].terminal_discard, should_discard);
+        CHECK(g_gdraws == before + 1 && nvn_unimpl_kinds() == 0);
+        CHECK(g_pd[0].terminal_discard == should_discard);
+        CHECK(g_pd[0].color[0].store == (should_discard ? NVN_GPU_STORE_DISCARD_PROVEN : NVN_GPU_STORE_STORE));
+        CHECK(g_pdc_record_copies == before_copy + (shape != DISABLED));
+        const int reason = shape == DIAG_BARRIER ? OP_BARRIER : OP_DEPTH_RANGE;
+        CHECK(perf[RP_PERF_DC_SCAN_OP_0 + reason] == (uint64_t)g_flag_pass_discard_next_diag);
+        if (shape == DIAG_BARRIER) {
+            CHECK(perf[RP_PERF_DC_SCAN_BAR_BIT_0 + 1] == 1 && perf[RP_PERF_DC_SCAN_BAR_ORDER] == 1);
+            CHECK(perf[RP_PERF_DC_SCAN_DIST_0 + 1] == 1);
+        }
+        if (shape == DIAG || shape == DIAG_BARRIER || shape == BOTH) CHECK(perf[RP_PERF_DC_SCAN_COLOR] == 1);
+        if (shape == INVALIDATE) CHECK(perf[RP_PERF_DC_SCAN_STOP_BARRIER] == 1);
+        if (shape == LIMIT) CHECK(perf[RP_PERF_DC_SCAN_STOP_LIMIT] == 1);
+        if (shape == TRUNCATED) CHECK(perf[RP_PERF_DC_SCAN_STOP_RECORD] == 1);
+        if (shape == ALIAS) CHECK(perf[RP_PERF_DC_GUEST_BIND] == 1);
+        if (shape == SHADER_WRITE) CHECK(perf[RP_PERF_DC_SCAN_STOP_OPENER] == 1);
+        g_pdc_record = NULL;
+        nvn_be_pool_del(g_tmem);
+    }
+    g_flag_pass_discard = g_flag_pass_discard_scope = 0;
+    g_flag_pass_discard_scan = g_flag_pass_discard_next_diag = 0;
+    pass_fresh();
+}
+
+static unsigned g_scan_limit, g_scan_draws;
+static unsigned g_scan_prims[4];
+static int g_scan_start_draws, g_scan_untouched;
+
+unsigned rp_shader_lookahead_budget(void) { return g_scan_limit; }
+
+int rp_shader_lookahead(const struct rp_state *state, const struct rp_shader_req *q, const p_set_rt *targets) {
+    CHECK(targets->color[0] && targets->color[0]->serial == g_qrt.serial);
+    if (g_scan_draws < 4) g_scan_prims[g_scan_draws] = q->prim;
+    g_scan_draws++;
+    g_scan_untouched &= state != &rp_S && g_gdraws == g_scan_start_draws;
+    CHECK(q->rt_count == 1 && q->rt_format[0] == NVN_FORMAT_RGBA8);
+    return 1;
+}
+
+static void t_submit_compile_lookahead(void) {
+    pass_fresh();
+    g_resolve_rc = 0;
+    stream s = {0}; q_env(&s);
+    g_scan_limit = 4;
+    g_scan_draws = 0;
+    g_scan_start_draws = g_gdraws;
+    g_scan_untouched = 1;
+    q_draw(&s);
+    p_draw *line = put(&s, OP_DRAW, sizeof *line);
+    line->prim = 1; line->count = 2;
+    *(uint32_t *)put(&s, OP_BARRIER, sizeof(uint32_t)) = NVN_BARRIER_ORDER_PRIMITIVES_BIT;
+    q_draw(&s);
+    uint64_t counters[4] = {0};
+    p_render_cond *dynamic = put(&s, OP_RENDER_COND, sizeof *dynamic);
+    *dynamic = (p_render_cond){.mode = 0, .addr = (uintptr_t)counters};
+    q_draw(&s);
+    end(&s);
+    submit1(&s);
+    fake_complete(NVN_GPU_DONE_OK);
+    // The conditional draw is a candidate. Only real replay evaluates its counters.
+    CHECK(g_scan_draws == 4 && g_scan_prims[0] == 4 && g_scan_prims[1] == 1 &&
+          g_scan_prims[2] == 4 && g_scan_prims[3] == 4);
+    CHECK(g_scan_untouched);
+    CHECK(g_gdraws == g_scan_start_draws + 4);
+    g_scan_limit = 0;
+    pass_fresh();
+}
+
 
 // #1581 H：合成输入，只验替身后端调用轨迹，不代表 GPU 像素/真机通过。
 static void t_pass_shared_extent(void) {
@@ -3376,7 +4394,50 @@ static void t_pipeline_dirty_changes(void) {
     CHECK(g_pipe_gets == gets + 1 && g_last_pdesc.rast_discard == 0); gets = g_pipe_gets;
     stream old_patch = {0}; p = put(&old_patch, OP_SET_PATCH_SIZE, sizeof *p); p->size = 3; dirty_strip(&old_patch, base); dirty_exec(&old_patch);
     CHECK(g_pipe_gets == gets + 1 && g_last_pdesc.patch_size == 3);
+    prog_t prog = {.magic = MAGIC('P','R','O','G'), .serial = 6301};
+    const unsigned modes[] = {NVN_SAMPLE_MODE_FORCE_ON, NVN_SAMPLE_MODE_FORCE_OFF, NVN_SAMPLE_MODE_FORCE_OFF};
+    for (unsigned i = 0; i < sizeof modes / sizeof *modes; ++i) {
+        stream next = {0};
+        p_bind_program_id *bind = put(&next, OP_BIND_PROGRAM, sizeof *bind);
+        bind->prog = &prog; bind->serial = prog.serial; bind->stages = (1u << NVN_GPU_SH_FS);
+        bind->sample_shading = modes[i];
+        gets = g_pipe_gets;
+        dirty_strip(&next, base); dirty_exec(&next);
+        CHECK(g_last_pdesc.sample_shading == modes[i] && g_pipe_gets == gets + (i < 2));
+    }
+    CHECK(g_last_pdesc.disabled_samples == 0);   // 未输入掩码时保留全部样本
+    const uint16_t masks[] = {0, 5, 5, UINT16_MAX};
+    for (unsigned i = 0; i < sizeof masks / sizeof *masks; ++i) {
+        stream next = {0};
+        p_sample_mask *mask = put(&next, OP_SAMPLE_MASK, sizeof *mask);
+        mask->mask = masks[i];
+        gets = g_pipe_gets;
+        dirty_strip(&next, base); dirty_exec(&next);
+        uint16_t disabled = (uint16_t)~masks[i];
+        CHECK(g_last_pdesc.disabled_samples == disabled && g_pipe_gets == gets + (i != 2));
+    }
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); nvn_be_pool_del(g_pmem); g_pg_tracked = 1; pass_fresh();
+}
+static void t_depth_bounds_draw(void) {
+    pass_fresh(); g_resolve_rc = 0;
+    tex_t depth = mk_tex(793, 0x10000, NVN_FORMAT_DEPTH32F, 64, 36, 1, 0);
+    nvn_be_sub_begin();
+    stream first = {0}; q_env(&first); put_set_rt(&first, &g_qrt, &depth);
+    q_draw(&first); dirty_exec(&first);
+    CHECK(g_last_pdesc.dfmt == NVN_FORMAT_DEPTH32F && !g_last_pdesc.depth_bounds_enable);
+    const p_depth_bounds states[] = {{1,0.25f,0.75f}, {1,0.5f,0.5f}, {0,0,1}};
+    for (unsigned i = 0; i < sizeof states / sizeof *states; ++i) {
+        int gets = g_pipe_gets, draws = g_gdraws;
+        stream next = {0};
+        p_bind_state *b = put(&next, OP_BIND_STATE, sizeof *b);
+        b->kind = NVN_BIND_DEPTH_BOUNDS;
+        memcpy(b->bytes, &states[i], sizeof states[i]);
+        q_draw(&next); dirty_exec(&next);
+        CHECK(g_gdraws == draws + 1 && g_last_pdesc.depth_bounds_enable == states[i].enable);
+        CHECK(g_last_dyn.depth_bounds_min == states[i].min && g_last_dyn.depth_bounds_max == states[i].max);
+        CHECK(g_pipe_gets == gets + (i != 1));   // 相同启用状态换区间时仅更新动态值
+    }
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); pass_fresh();
 }
 static void t_target_format_variant(void) {
     pass_fresh(); g_resolve_rc = 0; nvn_be_sub_begin();
@@ -3807,24 +4868,38 @@ static void t_gs_dirty_and_topology(void) {
       pr = put(&u, OP_PRIM_RESTART, sizeof *pr); pr->on = 0;
       end(&u); submit1(&u); fake_complete(NVN_GPU_DONE_OK);
       CHECK(g_gdraws == 6 && g_last_da.prim == 4 && g_last_da.itype == 2 && g_last_da.base_vertex == 4 && g_last_pdesc.prim_restart == 0);
-      { const uint32_t e[9] = {10, 11, 12, 20, 21, 22, 22, 21, 23}; CHECK(g_last_da.count == 9 && !memcmp(g_arena + g_last_da.ioff, e, sizeof e)); }
-      // 间接的三角带：参数在 GPU 上、CPU 展开不了，按原生三角带交给 GS（不再整笔跳）
-      memset(g_pmem + 3 * PG + 2560, 0, 16);
-      stream v = {0}; p_draw *ts = put(&v, OP_DRAW, sizeof *ts); ts->prim = 5; ts->ind = base + 3 * PG + 2560;
-      end(&v); submit1(&v); fake_complete(NVN_GPU_DONE_OK);
-      CHECK(g_gdraws == 7 && g_last_da.prim == 5 && g_last_pdesc.prim == 5); }
-    // 三角扇：原生交给 GS
+      { const uint32_t e[9] = {10, 11, 12, 20, 21, 22, 22, 21, 23}; CHECK(g_last_da.count == 9 && !memcmp(g_arena + g_last_da.ioff, e, sizeof e)); } }
+    // 三角扇规范化为两三角形，GS 输入 0 始终是扇心。
     { stream u = {0}; p_draw *ts = put(&u, OP_DRAW, sizeof *ts); ts->prim = 6; ts->count = 4; ts->instances = 1;
       end(&u); submit1(&u); fake_complete(NVN_GPU_DONE_OK);
-      CHECK(g_gdraws == 8 && g_last_da.prim == 6 && g_last_pdesc.prim == 6); }
-    // 邻接三角形（0xC）：设备开了 geometryShader 时原生交给后端（后端映射 *_WITH_ADJACENCY）；没开时具名跳过（Vulkan 不许）
+      const uint32_t expected[6] = {0, 1, 2, 0, 2, 3};
+      CHECK(g_gdraws == 7 && g_last_da.prim == 4 && g_last_pdesc.prim == 4);
+      CHECK(g_last_da.count == 6 && !memcmp(g_arena + g_last_da.ioff, expected, sizeof expected)); }
+    // 邻接三角形按启用的 geometryShader 能力准入。
     { stream u = {0}; p_draw *ts = put(&u, OP_DRAW, sizeof *ts); ts->prim = 0xC; ts->count = 6; ts->instances = 1;
       end(&u); submit1(&u); fake_complete(NVN_GPU_DONE_OK);
-      CHECK(g_gdraws == 8 && nvn_unimpl_count("draw", "adjacency_without_geometry_feature") == 1);
+      CHECK(g_gdraws == 7 && nvn_unimpl_count("draw", "adjacency_without_geometry_feature") == 1);
       g_caps_extra = NVN_GPU_CAP_GEOMETRY;
       submit1(&u); fake_complete(NVN_GPU_DONE_OK);
       g_caps_extra = 0;
-      CHECK(g_gdraws == 9 && g_last_da.prim == 0xC && g_last_pdesc.prim == 0xC && nvn_unimpl_count("draw", "adjacency_without_geometry_feature") == 1); }
+      CHECK(g_gdraws == 8 && g_last_da.prim == 0xC && g_last_pdesc.prim == 0xC && nvn_unimpl_count("draw", "adjacency_without_geometry_feature") == 1); }
+    // #696：间接参数留在 GPU，三角带和扇沿用原生输入装配，绘制不得跳过。
+    const uint64_t ind_addr = (uintptr_t)g_pmem + 3 * PG + 2560;
+    const uint32_t commands[4] = {4, 1, 7, 0};
+    memcpy(g_pmem + 3 * PG + 2560, commands, sizeof commands);
+    for (int prim = 5; prim <= 6; prim++) {
+        stream u = {0};
+        p_draw *d = put(&u, OP_DRAW, sizeof *d); d->prim = prim; d->ind = ind_addr;
+        g_scan_limit = 1;
+        g_scan_draws = 0;
+        g_scan_start_draws = g_gdraws;
+        g_scan_untouched = 1;
+        end(&u); submit1(&u); fake_complete(NVN_GPU_DONE_OK);
+        g_scan_limit = 0;
+        CHECK(g_scan_draws == 1 && g_scan_prims[0] == (uint32_t)prim && g_scan_untouched);
+        CHECK(g_gdraws == prim + 4 && g_last_da.ind && !g_last_da.ibuf &&
+              g_last_da.prim == (uint32_t)prim && g_last_pdesc.prim == (uint32_t)prim);
+    }
     CHECK(nvn_unimpl_count("draw", "geometry_topology_unimplemented") == 0);
     g_snap_prog = NULL; pass_fresh();
 }
@@ -3853,6 +4928,79 @@ static void t_gs_bind(void) {
         CHECK(g_fb[st][0].u.b.len == 64 && g_arena[g_fb[st][0].u.b.off] == expected);
     } else CHECK(0);
     g_snap_prog = NULL; pass_fresh();
+}
+// 曲面细分（TCS / TES / PATCHES）：缺能力、缺配对阶段、非 PATCHES 拓扑、patch_size 超设备上限各具名跳过；
+// 能力齐备时 PATCHES + OP_SET_PATCH_SIZE + TCS/TES UBO 绑定与脏位重解析全部打通。
+static void t_tessellation(void) {
+    pass_fresh(); g_gdraws = g_resolves = g_resolve_rc = 0; g_arena_used = 0; nvn_unimpl_reset();
+    memset(g_bind_calls, 0, sizeof g_bind_calls); memset(g_nfb, 0, sizeof g_nfb);
+    memset(g_pmem, 0, sizeof g_pmem); nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+    memset(g_pmem + PG, 0x55, 64); memset(g_pmem + PG + 64, 0x66, 64); memset(g_pmem + PG + 128, 0x77, 64);
+
+    prog_t pt = {0}; pt.magic = MAGIC('P','R','O','G'); pt.serial = 998; pt.nstage = 4;
+    g_snap_prog = &pt; g_snap_ok = 0x1bu; memset(g_snap_keys, 0, sizeof g_snap_keys); memset(g_snap_stage, 0xff, sizeof g_snap_stage);
+    static const uint8_t st4[4] = {0, 1, 3, 4};
+    for (int i = 0; i < 4; i++) { g_snap_stage[i] = st4[i]; g_snap_keys[i][0] = (uint8_t)(st4[i] + 1); }
+
+    // 1) 缺 NVN_GPU_CAP_TESSELLATION：具名跳过 patches_without_tessellation_feature
+    g_caps_extra = 0; g_caps_max_patch = 0;
+    { stream s = {0}; q_env(&s);
+      p_bind_program_id *id = put(&s, OP_BIND_PROGRAM, sizeof *id); id->prog = &pt; id->serial = pt.serial; id->stages = 0x1f;
+      p_draw *d = put(&s, OP_DRAW, sizeof *d); d->prim = NVN_DRAW_PRIMITIVE_PATCHES; d->count = 3; d->instances = 1;
+      end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK); }
+    CHECK(g_gdraws == 0 && nvn_unimpl_count("draw", "patches_without_tessellation_feature") == 1);
+
+    // 2) 开能力 + 配对 TCS/TES + OP_SET_PATCH_SIZE=4 + TCS/TES UBO 绑定与脏位
+    g_caps_extra = NVN_GPU_CAP_TESSELLATION; g_caps_max_patch = 32;
+    g_fprog.sh[NVN_GPU_SH_TCS] = &g_fsh[NVN_GPU_SH_TCS];
+    g_fprog.sh[NVN_GPU_SH_TES] = &g_fsh[NVN_GPU_SH_TES];
+    struct rp_tess_layout tess_layout[RP_PROG_STAGES - RP_PROG_INLINE_STAGES] = {0};
+    g_fprog.tess = tess_layout;
+    for (int st = NVN_GPU_SH_TCS; st <= NVN_GPU_SH_TES; st++) {
+        g_fprog.nent[st] = 1;
+        tess_layout[st - RP_PROG_INLINE_STAGES].ent[0].cls = NVN_GPU_RES_UBO;
+        tess_layout[st - RP_PROG_INLINE_STAGES].ent[0].src_kind = NVN_RB_CBUF;
+    }
+    { stream s = {0};
+      p_set_patch_size *ps = put(&s, OP_SET_PATCH_SIZE, sizeof *ps); ps->size = 4;
+      p_bind_buf *ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = NVN_GPU_SH_TCS; ub->index = 0; ub->addr = base + PG; ub->size = 64;
+      ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = NVN_GPU_SH_TES; ub->index = 0; ub->addr = base + PG + 64; ub->size = 64;
+      p_draw *d = put(&s, OP_DRAW, sizeof *d); d->prim = NVN_DRAW_PRIMITIVE_PATCHES; d->count = 4; d->instances = 1;
+      // 仅改 TCS UBO 必须标脏并触发重新解析与重绑
+      ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = NVN_GPU_SH_TCS; ub->index = 0; ub->addr = base + PG + 128; ub->size = 64;
+      d = put(&s, OP_DRAW, sizeof *d); d->prim = NVN_DRAW_PRIMITIVE_PATCHES; d->count = 4; d->instances = 1;
+      end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK); }
+    CHECK(g_gdraws == 2 && g_resolves == 2);
+    CHECK(g_last_da.prim == NVN_DRAW_PRIMITIVE_PATCHES && g_last_pdesc.prim == NVN_DRAW_PRIMITIVE_PATCHES && g_last_pdesc.patch_size == 4);
+    CHECK(g_last_pdesc.st[NVN_GPU_SH_TCS].sh == &g_fsh[NVN_GPU_SH_TCS] && g_last_pdesc.st[NVN_GPU_SH_TES].sh == &g_fsh[NVN_GPU_SH_TES]);
+    CHECK(g_bind_calls[NVN_GPU_SH_TCS] == 2 && g_bind_calls[NVN_GPU_SH_TES] == 1);
+    CHECK(g_nfb[NVN_GPU_SH_TCS] == 1 && g_arena[g_fb[NVN_GPU_SH_TCS][0].u.b.off] == 0x77);
+    CHECK(g_nfb[NVN_GPU_SH_TES] == 1 && g_arena[g_fb[NVN_GPU_SH_TES][0].u.b.off] == 0x66);
+
+    // 3) 非法组合均具名跳过：a) 绑着 TCS/TES 却画 TRIANGLES；b) patch_size 超上限；c) 只绑 TCS 缺 TES
+    { stream s = {0};
+      p_draw *d = put(&s, OP_DRAW, sizeof *d); d->prim = NVN_DRAW_PRIMITIVE_TRIANGLES; d->count = 3; d->instances = 1;
+      end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK); }
+    CHECK(g_gdraws == 2 && nvn_unimpl_count("draw", "tessellation_without_patches_topology") == 1);
+
+    g_caps_max_patch = 3;
+    { stream s = {0};
+      p_draw *d = put(&s, OP_DRAW, sizeof *d); d->prim = NVN_DRAW_PRIMITIVE_PATCHES; d->count = 4; d->instances = 1;
+      end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK); }
+    CHECK(g_gdraws == 2 && nvn_unimpl_count("draw", "patch_size_exceeds_device_limit") == 1);
+    g_caps_max_patch = 32;
+
+    prog_t pt1 = {0}; pt1.magic = MAGIC('P','R','O','G'); pt1.serial = 999; pt1.nstage = 3;
+    g_snap_prog = &pt1; g_snap_ok = 0xbu; memset(g_snap_stage, 0xff, sizeof g_snap_stage);
+    g_snap_stage[0] = 0; g_snap_stage[1] = 1; g_snap_stage[2] = 3;
+    { stream s = {0};
+      p_bind_program_id *id = put(&s, OP_BIND_PROGRAM, sizeof *id); id->prog = &pt1; id->serial = pt1.serial; id->stages = 0x1f;
+      p_draw *d = put(&s, OP_DRAW, sizeof *d); d->prim = NVN_DRAW_PRIMITIVE_PATCHES; d->count = 4; d->instances = 1;
+      end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK); }
+    CHECK(g_gdraws == 2 && nvn_unimpl_count("draw", "incomplete_tessellation_stages") == 1);
+
+    g_caps_extra = 0; g_caps_max_patch = 0; g_snap_prog = NULL; pass_fresh();
 }
 // 常量缓冲暂存交后端异步填（rp_draw.c alloc_fill）：替身挂起填充、到等 / 代拷 / 提交才拷。
 // 第一笔绑 A（512 字节，全 0x11）→ OP_UPDATE_UB 改 A 头 8 字节为 0xB2：改之前第一笔的填充必须已做完，所以第一片拷到的是 0x11；
@@ -5169,6 +6317,7 @@ static void *pool_del_thread(void *p) {
 }
 static int g_land_copies; static uint64_t g_land_copied;   // 落地拷贝统计：次数 / 累计字节（同段合并用例核对「合并后只拷一遍」）
 void rp_test_land_copy(void *dst, const void *src, size_t len) {
+    if (g_mirror_landing_fence) CHECK(!rp_fence_done(g_mirror_landing_fence));
     g_land_copies++; g_land_copied += len;
     if (!g_land_pause) { memcpy(dst, src, len); return; }
     size_t half = len / 2; memcpy(dst, src, half);
@@ -5361,13 +6510,16 @@ static void t_gpu_land_merge(void) {
     CHECK(rp_buf_gpu_write_note_prefix(base + 144, 32, 4, &key, &m) == partial && m);
     CHECK(rp_test_gw_get(key, 0, &o, &l) == 1 && o == 144 && l == 64);
     struct rp_gpu_write_ref ref = {.pool_key=key, .id=partial, .index=0};
-    nvn_gpu_readback_span staged = {0};
-    rp_buf_gpu_write_snapshot(&ref, 1, &staged);
-    CHECK(staged.src == b && staged.offset == 144 && staged.bytes == 24);
+    nvn_gpu_readback_span staged[RP_GPU_WRITE_COPY_MAX] = {0};
+    rp_buf_gpu_write_snapshot(&ref, 1, staged);
+    CHECK(staged[0].src == b && staged[0].offset == 144 && staged[0].bytes == 4);
+    CHECK(staged[1].src == b && staged[1].offset == 160 && staged[1].bytes == 8);
+    CHECK(!staged[2].src);
     memset(b->cpu + 144, 0xcd, 64);
     g_land_copied = 0;
     rp_buf_gpu_write_land(key, partial, 1);
-    CHECK(g_land_copied == 24 && g_pmem[167] == 0xcd && g_pmem[168] == 0x11);
+    CHECK(g_land_copied == 12 && g_pmem[147] == 0xcd && g_pmem[148] == 0x11 &&
+          g_pmem[159] == 0x11 && g_pmem[160] == 0xcd && g_pmem[167] == 0xcd && g_pmem[168] == 0x11);
     // ④ 负对照 a：不同提交的登记不并（上一次提交的登记还没落地——显卡还在做——这一次的相接也不能并进去）
     uint64_t ia = rp_buf_gpu_write_note2(base + 200, 16, &key, &m); CHECK(ia && m == 0);
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); nvn_be_sub_begin();
@@ -5426,6 +6578,1785 @@ static void t_gpu_land_merge(void) {
     CHECK(rp_test_gw_live() == 0);
     printf("GPU 落地合并：三笔重叠登记并成一条后落地 1 次 / 40 字节；开关关 3 次 / 56 字节\n");   // 读数行：期望 → 真结果见上面的 CHECK
     nvn_be_pool_del(g_pmem); g_pg_tracked = 1; g_buf_cpu_auto = 0; pass_fresh();
+}
+static void check_disjoint_land_copy(int mode, int enabled, int cached) {
+    enum { KIB = 1024, POOL_BYTES = 96 * KIB };
+    pass_fresh();
+    g_buf_cpu_auto = 1;
+    g_mirror_fixture = cached;
+    g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+    uint8_t *guest = g_block_mem;
+    const uint64_t base = (uint64_t)(uintptr_t)guest;
+    extern void rp_test_gw_merge_reload(void);
+    g_flag_land_disjoint_copy = enabled;
+    rp_test_gw_merge_reload();
+    g_readback_mode = mode;
+    g_readback_requested = 0;
+    memset(guest, 0x11, POOL_BYTES);
+    nvn_be_pool_add(guest, POOL_BYTES);
+    nvn_be_sub_begin();
+    nvn_gpu_buf mirror = NULL;
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, POOL_BYTES, &mirror, NULL) && mirror && mirror->cpu);
+    if (mirror && mirror->cpu) {
+        CHECK(!!mirror->device == cached);
+        uint8_t *gpu = cached && mirror->device ? mirror->device : mirror->cpu;
+        // 客体在提交前改了间隙，两笔 GPU 写都不碰它。
+        memset(gpu, 0x11, POOL_BYTES);
+        memset(guest + 4 * KIB, 0x77, 28 * KIB);
+        memset(gpu, 0xC3, 4 * KIB);
+        memset(gpu + 32 * KIB, 0xD4, 4 * KIB);
+        CHECK(rp_post_gpu_write_prefix(base, 64 * KIB, 4 * KIB));
+        CHECK(rp_post_gpu_write_prefix(base + 32 * KIB, 64 * KIB, 4 * KIB));
+        CHECK(rp_buf_gpu_pending(base + 12 * KIB, 1));
+        CHECK(rp_buf_gpu_pending(base + 95 * KIB, 1));
+    }
+    g_land_copied = 0;
+    const uint64_t fence = nvn_be_sub_commit();
+    CHECK(nvn_be_wait(fence, 0) == 0);
+    CHECK(g_land_copied == 0 && rp_buf_gpu_pending(base + 12 * KIB, 1));
+    const unsigned want_bytes = (enabled ? 8 : 36) * KIB;
+    if (mode != LAND_MIRROR) CHECK(g_readback_requested == want_bytes);
+    if (mode == LAND_STAGED && mirror && mirror->cpu) {
+        // 后续 GPU 写先于 CPU 回调可见时，暂存必须仍保存本段结束时的内容。
+        memset(mirror->cpu, 0xEE, 4 * KIB);
+        memset(mirror->cpu + 32 * KIB, 0xEE, 4 * KIB);
+    }
+    g_auto_done = 1;
+    CHECK(nvn_be_wait(fence, 1000000000ull) == 1);
+    g_auto_done = 0;
+    unsigned wrong = 0;
+    for (unsigned i = 0; i < POOL_BYTES; i++) {
+        uint8_t expected = 0x11;
+        if (i < 4 * KIB) expected = 0xC3;
+        else if (i < 32 * KIB && enabled) expected = 0x77;
+        else if (i >= 32 * KIB && i < 36 * KIB) expected = 0xD4;
+        wrong += guest[i] != expected;
+    }
+    printf("GPU 分离回写：开关 %d，路径 %d，缓存 %d，实拷 %llu 字节，客体不同 %u 字节\n",
+           enabled, mode, cached, (unsigned long long)g_land_copied, wrong);
+    if (g_flag_land_diag && rp_buf_land_diag_log) rp_buf_land_diag_log(1);
+    CHECK(g_land_copied == want_bytes);
+    CHECK(wrong == 0);
+    CHECK(!rp_buf_gpu_pending(base, POOL_BYTES));
+    memset(guest, 0x99, 4 * KIB);
+    nvn_be_sub_begin();
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+    for (unsigned i = 0; i < 4 * KIB; i++) wrong += guest[i] != 0x99;
+    CHECK(wrong == 0);
+    nvn_be_pool_del(guest);
+    g_block_mem = NULL;
+    g_buf_cpu_auto = 0;
+    g_mirror_fixture = 0;
+    g_readback_mode = LAND_MIRROR;
+    g_flag_land_disjoint_copy = 1;
+    rp_test_gw_merge_reload();
+    pass_fresh();
+}
+int rp_buf_guest_snapshot(uint64_t, void *, size_t, enum rp_land_reader) __attribute__((weak));
+static void t_land_snapshot(void) {
+    enum { POOL_BYTES = 16384 };
+    unsigned char *guest = mmap(NULL, POOL_BYTES, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(guest != MAP_FAILED);
+    CHECK(rp_buf_guest_snapshot != NULL);
+    if (guest == MAP_FAILED) return;
+    if (!rp_buf_guest_snapshot) { munmap(guest, POOL_BYTES); return; }
+
+    for (size_t logical_page = 4096; logical_page <= POOL_BYTES; logical_page *= 4) {
+        const size_t at = logical_page / 2;
+        const uint64_t base = (uintptr_t)guest;
+        unsigned char owned[32];
+        memset(guest, 0x44, POOL_BYTES);
+        pass_fresh();
+        g_buf_cpu_auto = 1;
+        nvn_be_pool_add(guest, POOL_BYTES);
+        nvn_be_sub_begin();
+        nvn_gpu_buf mirror = NULL;
+        CHECK(rp_buf_resolve(&g_fake_cmd, base, POOL_BYTES, &mirror, NULL) && mirror && mirror->cpu);
+        CHECK(rp_buf_guest_snapshot(base, owned, sizeof owned, RP_LAND_READ_HOST) == ENOSYS);
+        if (!mirror || !mirror->cpu) { nvn_be_pool_del(guest); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); break; }
+
+        memset(mirror->cpu + at, 0x98, 16);
+        CHECK(rp_post_gpu_write_prefix(base + at, 16, 16));
+        memset(owned, 0, sizeof owned);
+        CHECK(rp_buf_guest_snapshot(base + at - 16, owned, sizeof owned, RP_LAND_READ_HOST) == EAGAIN);
+        CHECK(owned[0] == 0 && guest[at] == 0x44);
+        memset(guest + at - 16, 0x76, 16);
+        nvn_be_sub_commit();
+        CHECK(rp_buf_guest_snapshot(base + at - 16, owned, sizeof owned, RP_LAND_READ_REPLAY) == EAGAIN);
+        CHECK(guest[at] == 0x44);
+        g_auto_done = 1;
+        CHECK(rp_buf_guest_snapshot(base + at - 16, owned, sizeof owned, RP_LAND_READ_HOST) == 0);
+        g_auto_done = 0;
+        for (size_t i = 0; i < sizeof owned; i++) {
+            const unsigned expected = i < 16 ? 0x76 : 0x98;
+            CHECK(owned[i] == expected && guest[at - 16 + i] == expected);
+        }
+
+        // The syscall reads an owned snapshot, so a subsequent pool release cannot alter its input.
+        nvn_be_pool_del(guest);
+        CHECK(rp_buf_guest_snapshot(base + at, owned + 16, 16, RP_LAND_READ_HOST) == ENOSYS);
+        memset(guest, 0x17, POOL_BYTES);
+        int fds[2];
+        const int pipe_rc = pipe(fds);
+        CHECK(pipe_rc == 0);
+        if (!pipe_rc) {
+            unsigned char received[32] = {0};
+            ssize_t sent = write(fds[1], owned, sizeof owned);
+            close(fds[1]);
+            CHECK(sent == sizeof owned);
+            CHECK(read(fds[0], received, sizeof received) == sizeof received);
+            CHECK(!memcmp(received, owned, sizeof received));
+            close(fds[0]);
+        }
+
+        nvn_be_pool_add(guest, POOL_BYTES);
+        CHECK(rp_buf_guest_snapshot(base + at, owned, 16, RP_LAND_READ_HOST) == 0);
+        CHECK(owned[0] == 0x17);
+        nvn_be_sub_begin();
+        CHECK(rp_post_gpu_write_prefix(base + at, 16, 16));
+        nvn_be_sub_commit();
+        fake_complete(NVN_GPU_DONE_FAILED);
+        CHECK(rp_buf_guest_snapshot(base + at, owned, 16, RP_LAND_READ_HOST) == EIO);
+        nvn_be_pool_del(guest);
+        nvn_be_pool_add(guest, POOL_BYTES);
+        CHECK(rp_buf_guest_snapshot(base + at, owned, 16, RP_LAND_READ_HOST) == 0);
+        CHECK(owned[0] == 0x17);
+        nvn_be_pool_del(guest);
+        g_buf_cpu_auto = 0;
+        pass_fresh();
+    }
+    CHECK(munmap(guest, POOL_BYTES) == 0);
+}
+
+enum { LAND_ALIAS_BYTES = 16384 };
+static int g_land_alias_fd;
+static uint8_t *g_land_alias, *g_land_replacement;
+
+static void land_alias_rebind(void) {
+    g_after_fence_wait = NULL;
+    uint8_t *mapping = mmap(g_land_alias, LAND_ALIAS_BYTES, PROT_READ | PROT_WRITE,
+                            MAP_SHARED | MAP_FIXED, g_land_alias_fd, LAND_ALIAS_BYTES);
+    CHECK(mapping == g_land_alias);
+    if (mapping == g_land_alias)
+        CHECK(rp_buf_alias_set((uintptr_t)mapping, LAND_ALIAS_BYTES, (uintptr_t)g_land_replacement));
+}
+
+static void t_land_snapshot_alias(void) {
+    if (!rp_buf_guest_snapshot) return;
+    const char *dir = getenv("TMPDIR");
+    char name[4096];
+    const int n = snprintf(name, sizeof name, "%s/s2a-land-alias.XXXXXX", dir && *dir ? dir : ".");
+    CHECK(n > 0 && (size_t)n < sizeof name);
+    if (n <= 0 || (size_t)n >= sizeof name) return;
+    const int fd = mkstemp(name);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    unlink(name);
+    const int sized = ftruncate(fd, 2 * LAND_ALIAS_BYTES);
+    CHECK(sized == 0);
+    if (sized) { close(fd); return; }
+    uint8_t *backings = mmap(NULL, 2 * LAND_ALIAS_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    uint8_t *alias = mmap(NULL, LAND_ALIAS_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(backings != MAP_FAILED && alias != MAP_FAILED);
+    if (backings == MAP_FAILED || alias == MAP_FAILED) goto cleanup;
+
+    pass_fresh();
+    g_buf_cpu_auto = 1;
+    g_land_alias_fd = fd;
+    g_land_alias = alias;
+    g_land_replacement = backings + LAND_ALIAS_BYTES;
+    memset(backings, 0x19, LAND_ALIAS_BYTES);
+    memset(g_land_replacement, 0x22, LAND_ALIAS_BYTES);
+    nvn_be_pool_add(backings, LAND_ALIAS_BYTES);
+    nvn_be_pool_add(g_land_replacement, LAND_ALIAS_BYTES);
+    CHECK(rp_buf_alias_set((uintptr_t)alias, LAND_ALIAS_BYTES, (uintptr_t)backings));
+    nvn_be_sub_begin();
+    nvn_gpu_buf mirror = NULL;
+    unsigned char owned[4] = {0};
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)alias, LAND_ALIAS_BYTES, &mirror, NULL));
+    if (mirror && mirror->cpu) memset(mirror->cpu, 0x58, sizeof owned);
+    CHECK(rp_post_gpu_write_prefix((uintptr_t)alias, sizeof owned, sizeof owned));
+    CHECK(rp_buf_guest_snapshot((uintptr_t)alias, owned, sizeof owned, RP_LAND_READ_HOST) == EAGAIN);
+    CHECK(alias[0] == 0x19 && owned[0] == 0);
+    const uint64_t producer = nvn_be_sub_commit();
+    // An unrelated later segment must not replace the producer's software fence.
+    nvn_be_sub_begin();
+    const uint64_t unrelated = nvn_be_sub_commit();
+    CHECK(unrelated > producer);
+    g_auto_done = 1;
+    g_after_fence_wait = land_alias_rebind;
+    CHECK(rp_buf_guest_snapshot((uintptr_t)alias, owned, sizeof owned, RP_LAND_READ_HOST) == EAGAIN);
+    CHECK(g_land_waited_fence == producer);
+    CHECK(backings[0] == 0x58 && alias[0] == 0x22 && owned[0] == 0);
+    g_after_fence_wait = NULL;
+    g_auto_done = 0;
+    CHECK(rp_buf_guest_snapshot((uintptr_t)alias, owned, sizeof owned, RP_LAND_READ_HOST) == 0);
+    CHECK(owned[0] == 0x22);
+    CHECK(mprotect(alias, LAND_ALIAS_BYTES, PROT_NONE) == 0);
+    CHECK(rp_buf_guest_snapshot((uintptr_t)alias, owned, sizeof owned, RP_LAND_READ_HOST) == EFAULT);
+    CHECK(mprotect(alias, LAND_ALIAS_BYTES, PROT_READ | PROT_WRITE) == 0);
+    nvn_be_pool_del(backings);
+    CHECK(rp_buf_guest_snapshot((uintptr_t)alias, owned, sizeof owned, RP_LAND_READ_HOST) == 0);
+    nvn_be_pool_del(g_land_replacement);
+    CHECK(rp_buf_guest_snapshot((uintptr_t)alias, owned, sizeof owned, RP_LAND_READ_HOST) == ENOSYS);
+    g_buf_cpu_auto = 0;
+    pass_fresh();
+
+cleanup:
+    if (backings != MAP_FAILED) munmap(backings, 2 * LAND_ALIAS_BYTES);
+    if (alias != MAP_FAILED) munmap(alias, LAND_ALIAS_BYTES);
+    close(fd);
+}
+
+// The prototype must protect intercepted reads independently of the accounting flag.
+static void t_land_lazy_uma_guard(void) {
+    enum { POOL_BYTES = 16384, GPU_OFFSET = 8192 };
+    unsigned char *guest = mmap(NULL, POOL_BYTES, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(guest != MAP_FAILED);
+    if (guest == MAP_FAILED || !rp_buf_guest_snapshot) return;
+
+    pass_fresh();
+    g_flag_land_lazy_uma = 1;
+    g_buf_cpu_auto = 1;
+    memset(guest, 0x44, POOL_BYTES);
+    nvn_be_pool_add(guest, POOL_BYTES);
+    nvn_be_sub_begin();
+    const uint64_t base = (uintptr_t)guest;
+    nvn_gpu_buf mirror = NULL;
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, POOL_BYTES, &mirror, NULL) && mirror && mirror->cpu);
+    if (mirror && mirror->cpu) {
+        memset(mirror->cpu + GPU_OFFSET, 0x98, 16);
+        CHECK(rp_post_gpu_write_prefix(base + GPU_OFFSET, 16, 16));
+    }
+    nvn_be_sub_commit();
+
+    unsigned char unrelated[16] = {0}, overlap[16] = {0};
+    g_auto_done = 1;
+    const int unrelated_rc = rp_buf_guest_snapshot(base, unrelated, sizeof unrelated, RP_LAND_READ_HOST);
+    CHECK(unrelated_rc == 0 && unrelated[0] == 0x44);
+    CHECK(guest[GPU_OFFSET] == 0x44);   // Reading elsewhere did not finish this producer.
+    const int overlap_rc = rp_buf_guest_snapshot(base + GPU_OFFSET, overlap, sizeof overlap, RP_LAND_READ_HOST);
+    CHECK(overlap_rc == 0 && overlap[0] == 0x98 && overlap[15] == 0x98);
+    if (overlap_rc) fake_complete(NVN_GPU_DONE_OK);
+    g_auto_done = 0;
+    nvn_be_pool_del(guest);
+    g_buf_cpu_auto = 0;
+    g_flag_land_lazy_uma = 0;
+    pass_fresh();
+    CHECK(munmap(guest, POOL_BYTES) == 0);
+}
+
+static void t_land_replay_version(void) {
+    enum { WRITE = 128, PREFIX = 16, WINDOW = 64 };
+    const uint64_t base = (uintptr_t)g_pmem;
+    pass_fresh();
+    g_flag_land_lazy_uma = 1;
+    g_buf_cpu_auto = 1;
+    memset(g_pmem, 0x44, sizeof g_pmem);
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    nvn_be_sub_begin();
+    const uint64_t signal = rp_sub_fence();
+    nvn_gpu_buf mirror = NULL;
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, sizeof g_pmem, &mirror, NULL) && mirror && mirror->cpu);
+    if (mirror && mirror->cpu) {
+        memset(mirror->cpu + WRITE, 0x98, PREFIX);
+        CHECK(rp_post_gpu_write_prefix(base + WRITE, WINDOW, PREFIX));
+    }
+    nvn_be_sub_commit();
+
+    uint8_t owned[PREFIX] = {0};
+    uint64_t version = 0;
+    const int pending = rp_buf_replay_snapshot(base + WRITE, owned, sizeof owned, 0, &version);
+    CHECK(pending == EAGAIN && version == 0 && g_pmem[WRITE] == 0x44);
+    fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_pmem[WRITE] == 0x98);
+    rp_buf_frame_flip();
+    nvn_be_sub_begin();
+    const int result = rp_buf_replay_snapshot(base + WRITE, owned, sizeof owned, 1, &version);
+    CHECK(result == 0 && version == signal && owned[0] == 0x98 && owned[PREFIX - 1] == 0x98);
+    CHECK(rp_buf_replay_snapshot(base + WRITE + PREFIX, owned, sizeof owned, 1, &version) == 0 &&
+          version == 0 && owned[0] == 0x44);
+    memset(g_pmem + WRITE, 0xb3, PREFIX);
+    CHECK(rp_buf_replay_snapshot(base + WRITE, owned, sizeof owned, 1, &version) == 0 &&
+          version == 0 && owned[0] == 0xb3 && owned[PREFIX - 1] == 0xb3);
+
+    // A smaller second GPU copy supersedes the old span. Its untouched tail
+    // remains readable via eager publication but is no longer a proven version.
+    memset(g_pmem + WRITE, 0x98, PREFIX);
+    const uint64_t next = rp_sub_fence();
+    nvn_gpu_buf replacement = NULL;
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, sizeof g_pmem, &replacement, NULL) &&
+          replacement && replacement->cpu && replacement != mirror);
+    if (replacement && replacement->cpu) {
+        memset(replacement->cpu + WRITE, 0x65, PREFIX / 2);
+        CHECK(rp_post_gpu_write_prefix(base + WRITE, WINDOW, PREFIX / 2));
+    }
+    nvn_be_sub_commit();
+    g_auto_done = 1;
+    const int newer = rp_buf_replay_snapshot(base + WRITE, owned, PREFIX / 2, 1, &version);
+    CHECK(newer == 0 && version == next && owned[0] == 0x65 && owned[PREFIX / 2 - 1] == 0x65);
+    if (newer) fake_complete(NVN_GPU_DONE_OK);
+    g_auto_done = 0;
+    CHECK(rp_buf_replay_snapshot(base + WRITE + PREFIX / 2, owned, PREFIX / 2, 1, &version) == 0 &&
+          version == 0 && owned[0] == 0x98);
+
+    nvn_be_pool_del(g_pmem);
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    CHECK(rp_buf_replay_snapshot(base + WRITE, owned, PREFIX / 2, 1, &version) == 0 &&
+          version == 0 && owned[0] == 0x65);
+    nvn_be_pool_del(g_pmem);
+    g_buf_cpu_auto = 0;
+    g_flag_land_lazy_uma = 0;
+    pass_fresh();
+}
+
+static void t_land_pool_accounting(void) {
+    const uint64_t base = (uintptr_t)g_pmem;
+    const unsigned flags[] = {
+        NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED,
+        NVN_MEMORY_POOL_FLAGS_CPU_CACHED, 0,
+        NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS, NVN_MEMORY_POOL_FLAGS_CPU_CACHED,
+    };
+    pass_fresh();
+    g_flag_land_diag = 1;
+    g_buf_cpu_auto = 1;
+    g_land_pool_n = 0;
+    g_land_diag_lines = 0;
+    g_land_invalidate_last[0] = 0;
+    // These calls occur before the first GPU write.
+    rp_buf_land_invalidate_note(64);
+    rp_buf_land_invalidate_note(256);
+    rp_buf_land_invalidate_note(0);
+    for (unsigned i = 0; i < sizeof flags / sizeof flags[0]; i++) {
+        if (flags[i])
+            nvn_be_pool_add_flags(g_pmem, i == 5 ? PG : sizeof g_pmem,
+                                  flags[i] | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+        else
+            nvn_be_pool_add(g_pmem, i == 5 ? PG : sizeof g_pmem);
+        // Same bytes can name two pools with different flags.
+        if (i == 4) nvn_be_pool_add_flags(g_pmem + PG, PG, NVN_MEMORY_POOL_FLAGS_CPU_CACHED);
+        if (i == 5) nvn_be_pool_cover(g_pmem, PG, sizeof g_pmem);
+        memset(g_pmem, 0x31, sizeof g_pmem);
+        nvn_be_sub_begin();
+        nvn_gpu_buf mirror = NULL;
+        uint64_t off = 0;
+        CHECK(rp_buf_resolve(&g_fake_cmd, base + PG, 16, &mirror, &off) && mirror && mirror->cpu);
+        if (mirror && mirror->cpu) {
+            memset(mirror->cpu + off, 0x72, 16);
+            CHECK(rp_post_gpu_write_tagged(base + PG, 16, 16, 16, 16, 1, 1, RP_LAND_SSBO, NVN_GPU_SH_CS + 1));
+        }
+        nvn_be_sub_commit();
+        fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_pmem[PG] == 0x72 && g_pmem[PG + 15] == 0x72);
+        if (i == 4) nvn_be_pool_del(g_pmem + PG);
+        nvn_be_pool_del(g_pmem);
+    }
+    if (rp_buf_land_diag_log) rp_buf_land_diag_log(1);
+    CHECK(g_land_diag_lines == 1 && strstr(g_land_diag_last, "entries=6 expected_bytes=96 staged_bytes=0 mirror_bytes=96"));
+    CHECK(g_land_pool_n == 4);
+    const char *const expected[] = {
+        "pool_flags=UNKNOWN entries=3 expected_bytes=48 staged_bytes=0 mirror_bytes=48",
+        "pool_flags=NO_ACCESS entries=1 expected_bytes=16 staged_bytes=0 mirror_bytes=16",
+        "pool_flags=UNCACHED entries=1 expected_bytes=16 staged_bytes=0 mirror_bytes=16",
+        "pool_flags=CACHED entries=1 expected_bytes=16 staged_bytes=0 mirror_bytes=16",
+    };
+    for (unsigned i = 0; i < sizeof expected / sizeof expected[0]; i++) {
+        unsigned found = 0;
+        for (unsigned j = 0; j < g_land_pool_n; j++) {
+            if (strstr(g_land_pool_lines[j], "origin=ssbo stage=cs") &&
+                strstr(g_land_pool_lines[j], expected[i])) found++;
+        }
+        CHECK(found == 1);
+    }
+    CHECK(strstr(g_land_invalidate_last, "calls=3 requested_bytes=320"));
+    g_buf_cpu_auto = 0;
+    g_flag_land_diag = 0;
+    pass_fresh();
+    g_land_pool_n = 0;
+    g_land_invalidate_last[0] = 0;
+    rp_buf_land_invalidate_note(32);
+    if (rp_buf_land_diag_log) rp_buf_land_diag_log(1);
+    CHECK(g_land_pool_n == 0 && g_land_invalidate_last[0] == 0);
+    pass_fresh();
+}
+
+static int g_probe_arm_calls;
+static uint64_t g_probe_arm_fence;
+size_t rp_platform_land_probe_arm(const void *address, size_t size) {
+    g_probe_arm_calls++;
+    CHECK(address == g_pmem + PG && size == PG);
+    CHECK(g_pmem[PG] == 0x9a && g_pmem[2 * PG - 1] == 0x9a);
+    CHECK(!rp_fence_done(g_probe_arm_fence));  // after memcpy and before completing the segment
+    return size / PG;
+}
+
+static void t_land_probe_completion(void) {
+    const uint64_t base = (uintptr_t)g_pmem;
+    const struct {
+        int probe, mixed, partial;
+        unsigned pool_flags, done, calls;
+    } cases[] = {
+        {1, 0, 0, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED, NVN_GPU_DONE_OK, 1},
+        {0, 0, 0, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED, NVN_GPU_DONE_OK, 0},
+        {1, 1, 0, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED, NVN_GPU_DONE_OK, 0},
+        {1, 0, 1, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED, NVN_GPU_DONE_OK, 0},
+        {1, 0, 0, NVN_MEMORY_POOL_FLAGS_CPU_CACHED, NVN_GPU_DONE_OK, 0},
+        {1, 0, 0, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED, NVN_GPU_DONE_FAULT, 0},
+        {1, 0, 0, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED, NVN_GPU_DONE_FAILED, 0},
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        pass_fresh();
+        g_flag_land_read_probe = cases[i].probe;
+        g_buf_cpu_auto = 1;
+        g_probe_arm_calls = 0;
+        g_land_probe_line[0] = 0;
+        memset(g_pmem, 0x48, sizeof g_pmem);
+        nvn_be_pool_add_flags(g_pmem, sizeof g_pmem, cases[i].pool_flags | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+        nvn_be_sub_begin();
+        g_probe_arm_fence = rp_sub_fence();
+        nvn_gpu_buf mirror = NULL;
+        CHECK(rp_buf_resolve(&g_fake_cmd, base, sizeof g_pmem, &mirror, NULL) && mirror && mirror->cpu);
+        if (mirror && mirror->cpu) {
+            memset(mirror->cpu + 1, 0x9a, 2 * PG);
+            const unsigned n = cases[i].partial ? 64 : PG;
+            CHECK(rp_post_gpu_write_tagged(base + 1, n, n, n, n, 1, 1, RP_LAND_SSBO, NVN_GPU_SH_CS + 1));
+            if (!cases[i].partial)
+                CHECK(rp_post_gpu_write_tagged(base + 1 + PG, PG, PG, PG, PG, 1, 1,
+                                               cases[i].mixed ? RP_LAND_CLEAR : RP_LAND_SSBO,
+                                               cases[i].mixed ? 0u : NVN_GPU_SH_CS + 1u));
+        }
+        nvn_be_sub_commit();
+        fake_complete(cases[i].done);
+        CHECK((unsigned)g_probe_arm_calls == cases[i].calls);
+        CHECK(g_pmem[0] == 0x48 &&
+              g_pmem[1] == (cases[i].done == NVN_GPU_DONE_FAILED ? 0x48 : 0x9a) &&
+              g_pmem[2 * PG + 1] == 0x48);
+        rp_buf_land_diag_log(1);
+        if (i == 0) CHECK(strstr(g_land_probe_line, "spans=1 copied_bytes=8192 candidate_pages=1 armed_pages=1"));
+        if (i == 1) CHECK(!g_land_probe_line[0]);
+        if (i > 1) CHECK(strstr(g_land_probe_line, "candidate_pages=0 armed_pages=0"));
+        nvn_be_pool_del(g_pmem);
+    }
+    g_flag_land_read_probe = 0;
+    g_buf_cpu_auto = 0;
+    pass_fresh();
+}
+
+static struct nvn_dirty_deferred_source *g_defer_pending;
+static uint8_t *g_defer_guest, *g_defer_alias;
+static unsigned g_defer_installs, g_defer_flushes, g_defer_releases, g_defer_replacements;
+static uint64_t g_defer_fence;
+
+size_t rp_platform_land_defer_install(struct nvn_dirty_deferred_source *source) {
+    if (!g_defer_guest) return 0;
+    CHECK(source->destination == g_defer_guest + g_test_host_page && source->length == g_test_host_page);
+    CHECK(source->version == g_defer_fence && !rp_fence_done(source->version));
+    CHECK(source->remaining == 0);
+    if (source->destination != g_defer_guest + g_test_host_page || source->length != g_test_host_page)
+        return 0;
+    if (g_defer_pending) {
+        if (!source->replace_verified || source->replace_source != g_defer_pending ||
+            source->version <= g_defer_pending->version) return 0;
+        g_defer_pending->remaining = 0;
+        source->replaced_pages = 1;
+        g_defer_replacements++;
+    } else if (mprotect((void *)source->destination, source->length, PROT_NONE)) {
+        return 0;
+    }
+    source->alias = g_defer_alias + g_test_host_page;
+    source->remaining = 1;
+    g_defer_installs++;
+    g_defer_pending = source;
+    return 1;
+}
+
+size_t nvn_dirty_land_defer_remaining(const struct nvn_dirty_deferred_source *source) {
+    return source->remaining;
+}
+
+int nvn_dirty_land_defer_owns_page(const struct nvn_dirty_deferred_source *source, uintptr_t addr) {
+    const uintptr_t lo = (uintptr_t)source->destination;
+    return source == g_defer_pending && addr >= lo && addr - lo < source->length;
+}
+
+int nvn_dirty_land_defer_flush(struct nvn_dirty_deferred_source *source, enum nvn_defer_materialize reason) {
+    (void)reason;
+    CHECK(source == g_defer_pending && source->remaining == 1);
+    if (source != g_defer_pending || source->remaining != 1) return 0;
+    memcpy(source->alias, source->completed_bytes, source->length);
+    if (mprotect((void *)source->destination, source->length, PROT_READ | PROT_WRITE)) return 0;
+    source->remaining = 0;
+    g_defer_pending = NULL;
+    g_defer_flushes++;
+    return 1;
+}
+
+int nvn_dirty_land_defer_flush_range(struct nvn_dirty_deferred_source *source, uintptr_t addr, size_t len,
+                                    enum nvn_defer_materialize reason) {
+    const uintptr_t lo = (uintptr_t)source->destination;
+    if (!source->remaining || addr + len <= lo || lo + source->length <= addr) return 1;
+    // This fixture retains exactly one host page, even for a byte overlap.
+    return nvn_dirty_land_defer_flush(source, reason);
+}
+
+void rp_platform_land_defer_release(struct nvn_dirty_deferred_source *source) {
+    CHECK(!source->remaining && source != g_defer_pending);
+    g_defer_releases++;
+}
+
+void nvn_dirty_read_probe_access_begin(struct nvn_dirty_probe_access *access, const void *address, size_t size, int write) {
+    (void)write;
+    const uintptr_t lo = (uintptr_t)address;
+    *access = (struct nvn_dirty_probe_access){.lo = lo, .hi = lo + size};
+    if (g_defer_pending) {
+        const uintptr_t target = (uintptr_t)g_defer_pending->destination;
+        if (lo < target + g_defer_pending->length && target < lo + size)
+            CHECK(nvn_dirty_land_defer_flush(g_defer_pending, write ? NVN_DEFER_HOST_WRITE : NVN_DEFER_HOST_READ));
+    }
+}
+
+void nvn_dirty_read_probe_access_end(struct nvn_dirty_probe_access *access) {
+    access->hi = 0;
+}
+
+static nvn_gpu_buf t_land_defer_inherit_submit(uint64_t base, size_t page, nvn_gpu_buf first,
+                                               uint8_t old_byte, uint8_t new_byte, int enabled,
+                                               int early_reader, int failed, int indirect, int keep_published) {
+    g_inherit_test_bytes = page;
+    g_inherit_copies = g_defer_replacements = 0;
+    memset(&g_cprog, 0, sizeof g_cprog);
+    g_cprog.is_compute = 1;
+    g_cprog.sh[0] = &g_fsh[0];
+    g_cprog.nent[0] = 1;
+    g_cprog.ent[0][0] = (nvn_gpu_layout_ent){
+        .cls = NVN_GPU_RES_SSBO, .src_kind = NVN_RB_SBUFP, .access = NVN_GPU_ACC_RW
+    };
+    stream s = {0};
+    p_bind_buf *binding = put(&s, OP_BIND_SSBO, sizeof *binding);
+    *binding = (p_bind_buf){.stage = 5, .addr = base + page, .size = page};
+    p_dispatch *dispatch = put(&s, OP_DISPATCH, sizeof *dispatch);
+    dispatch->x = dispatch->y = dispatch->z = 1;
+    if (indirect) dispatch->ind = base + 3 * page;
+    end(&s);
+    g_defer_fence = rp_sub_fence();
+
+    const int dispatches = g_ndisp;
+    submit1(&s);
+    CHECK(g_ndisp == dispatches + 1 && g_ncb == 1 && g_cb[0].u.b.len == page);
+    nvn_gpu_buf second = g_cb[0].u.b.buf;
+    const uint64_t off = g_cb[0].u.b.off;
+    CHECK(second && second->cpu && off == page);
+    if (!second || !second->cpu || off != page) { fake_complete(NVN_GPU_DONE_FAILED); g_inherit_test_bytes = 0; return NULL; }
+    CHECK((second != first) == enabled);
+    if (indirect) CHECK(g_disp_ind == second && g_disp_off == 3 * page);
+    CHECK(g_inherit_copies == (unsigned)enabled);
+    CHECK(second->cpu[off] == old_byte && second->cpu[off + 1] == 0xb5);
+    CHECK(g_defer_flushes == (unsigned)!enabled);
+    CHECK(g_defer_alias[page] == (enabled ? 0x52 : old_byte));
+
+    // F2 may execute only a subset of the writes covered by its descriptor.
+    second->cpu[off] = new_byte;
+    if (enabled) CHECK(first->cpu[page] == old_byte && first->cpu[page + 1] == 0xb5);
+    if (early_reader) {
+        struct nvn_dirty_probe_access access;
+        nvn_dirty_read_probe_access_begin(&access, g_defer_guest + page, 2, 0);
+        const volatile uint8_t *p = g_defer_guest + page;
+        CHECK(p[0] == old_byte && p[1] == 0xb5);
+        nvn_dirty_read_probe_access_end(&access);
+    }
+
+    const unsigned flushes_at_completion = g_defer_flushes;
+    fake_complete(failed ? NVN_GPU_DONE_FAILED : NVN_GPU_DONE_OK);
+    CHECK(g_defer_replacements == (unsigned)(enabled && !early_reader && !failed));
+    CHECK(g_defer_flushes == flushes_at_completion);
+    if (enabled && !early_reader) CHECK(g_defer_pending && g_defer_alias[page] == 0x52);
+    if (!keep_published) {
+        struct nvn_dirty_probe_access access;
+        nvn_dirty_read_probe_access_begin(&access, g_defer_guest + page, 2, 0);
+        const volatile uint8_t *p = g_defer_guest + page;
+        CHECK(p[0] == (failed ? old_byte : new_byte) && p[1] == 0xb5);
+        nvn_dirty_read_probe_access_end(&access);
+    }
+    g_inherit_test_bytes = 0;
+    return second;
+}
+
+static void fake_complete_first(int n);
+
+static nvn_gpu_shader g_rot_bound_shader;
+uint64_t nvn_gpu_shader_write_end(nvn_gpu_shader sh, unsigned index, unsigned set, unsigned binding, uint32_t x) {
+    return g_rot_bound_shader && sh == g_rot_bound_shader && !index && !set && !binding ? (uint64_t)x * 4 : 0;
+}
+
+static void put_rot_dispatch(stream *s, uint64_t addr, size_t size, unsigned groups_x) {
+    p_bind_buf *b = put(s, OP_BIND_SSBO, sizeof *b);
+    *b = (p_bind_buf){.stage = 5, .addr = addr, .size = size};
+    p_dispatch *d = put(s, OP_DISPATCH, sizeof *d);
+    *d = (p_dispatch){.x = (int)groups_x, .y = 1, .z = 1};
+    end(s);
+}
+
+static uint64_t record_rot_field(const char *line, const char *field) {
+    char key[64];
+    snprintf(key, sizeof key, " %s=", field);
+    const char *value = strstr(line, key);
+    return value ? strtoull(value + strlen(key), NULL, 10) : UINT64_MAX;
+}
+
+static void check_record_range_reason(const char *reason) {
+    static const char *const keys[] = {
+        "invalid_span", "unaligned_subpage", "pending_gt16", "spans_gt16",
+        "freshness_untracked", "freshness_no_ready", "freshness_gap", "freshness_uncovered",
+        "epoch_mismatch", "pending_gt32", "spans_gt32",
+    };
+    uint64_t sum = 0;
+    for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+        const uint64_t value = record_rot_field(g_record_range_line, keys[i]);
+        CHECK(value == (uint64_t)(reason && !strcmp(reason, keys[i])));
+        sum += value;
+    }
+    const uint64_t edge = record_rot_field(g_record_subpage_line, "edge_proof");
+    CHECK(edge == (unsigned)(reason && !strcmp(reason, "edge_proof")));
+    sum += edge;
+    CHECK(record_rot_field(g_record_rot_line, "range") == sum && sum == (unsigned)(reason != NULL));
+}
+
+static void check_record_other_reason(const char *reason) {
+    static const char *const keys[] = {
+        "provider", "prior_fail", "landing", "source_stamp", "noncoherent",
+        "writer_origin", "writer_stage", "pool_class", "budget_alloc_backend",
+    };
+    uint64_t sum = 0;
+    for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+        const uint64_t value = record_rot_field(g_record_other_line, keys[i]);
+        CHECK(value == (uint64_t)(reason && !strcmp(reason, keys[i])));
+        sum += value;
+    }
+    CHECK(record_rot_field(g_record_rot_line, "other") == sum && sum == (unsigned)(reason != NULL));
+}
+
+static void t_land_defer_record_rot(uint8_t *guest, uint8_t *alias, size_t page) {
+    enum { OFF, SUCCESS, EARLY_READ, FAIL_F2, PARTIAL_PAGE, SUBPAGE, SUBPAGE_DIRTY, SUBPAGE_FAIL, SUBPAGE_LATER_WRITE,
+           BOTH_BUSY, DIRTY_OUTSIDE, DIRTY_INSIDE, ALIAS_REMAPPED,
+           FIRST_VTX, FIRST_GFX_SSBO, FIRST_CBUF, FIRST_WRITE, PRE_FAIL };
+    const size_t bytes = 4 * page;
+    const uint64_t base = (uintptr_t)guest;
+    const int previous_log = g_flag_buf_dirtylog;
+    for (int mode = OFF; mode <= PRE_FAIL; mode++) {
+        pass_fresh();
+        g_flag_buf_dirtylog = 1;
+        g_rot_log_id++;
+        g_rot_log_head = 0;
+        memset(g_rot_page_gen, 0, sizeof g_rot_page_gen);
+        const int graphics_first = FIRST_VTX <= mode && mode <= FIRST_CBUF;
+        const int rotate = mode != OFF && mode != PARTIAL_PAGE && mode != SUBPAGE_DIRTY && mode != DIRTY_INSIDE &&
+                           mode != ALIAS_REMAPPED && mode != PRE_FAIL;
+        const int subpage = mode >= SUBPAGE && mode <= SUBPAGE_LATER_WRITE;
+        const int partial = mode == PARTIAL_PAGE || subpage;
+        const int defer_f1 = rotate && !partial;
+        g_flag_land_defer_cs = g_flag_rot_land_bound = 1;
+        g_flag_land_record_rot = mode != OFF;
+        g_flag_land_record_rot_subpage = subpage;
+        g_rot_observe_uploads = subpage;
+        g_test_host_page = page;
+        g_rot_track_guest = guest;
+        g_rot_track_bytes = bytes;
+        g_defer_guest = guest;
+        g_defer_alias = alias;
+        g_defer_installs = g_defer_flushes = g_defer_releases = g_defer_replacements = 0;
+        g_inherit_copies = 0;
+        g_inherit_test_bytes = page;
+        g_buf_cpu_auto = 1;
+        memset(guest, 0x52, bytes);
+        nvn_be_pool_add_flags(guest, bytes, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+        memset(&g_cprog, 0, sizeof g_cprog);
+        g_cprog.is_compute = 1;
+        g_cprog.sh[0] = &g_fsh[0];
+        g_rot_bound_shader = g_cprog.sh[0];
+        g_cprog.nent[0] = 1;
+        g_cprog.ent[0][0] = (nvn_gpu_layout_ent){
+            .cls = NVN_GPU_RES_SSBO, .src_kind = NVN_RB_SBUFP, .access = NVN_GPU_ACC_RW,
+        };
+
+        if (mode == PRE_FAIL) {
+            // Prime the unrelated render target so its first upload does not
+            // create a prefix before the injected failure in F2.
+            nvn_be_pool_add(g_tmem, sizeof g_tmem);
+            stream warm = {0};
+            q_env(&warm);
+            q_draw(&warm);
+            end(&warm);
+            submit1(&warm);
+            fake_complete(NVN_GPU_DONE_OK);
+        }
+        stream first = {0}, second = {0};
+        // F1 writes one host page even though the descriptor includes two more.
+        const unsigned groups = (unsigned)(page / 4) - partial;
+        put_rot_dispatch(&first, base + page, 3 * page, groups);
+        // The subpage successor owns only its first word, so a rejected
+        // rotation still exercises the old exact eager path for both writers.
+        put_rot_dispatch(&second, base + page, subpage ? 4 : page, 1);
+        g_defer_fence = rp_sub_fence();
+        submit1(&first);
+        CHECK(!rp_fence_done(g_defer_fence));
+        nvn_gpu_buf a = g_cb[0].u.b.buf;
+        CHECK(a && a->cpu && g_cb[0].u.b.off == page);
+        if (!a || !a->cpu) abort();
+        memset(a->cpu + page, 0xa4, groups * 4);
+        a->cpu[page + 1] = 0xb5;
+        if (mode == DIRTY_OUTSIDE || mode == DIRTY_INSIDE || mode == SUBPAGE_DIRTY) {
+            // Host write preparation invalidates only its own page. The
+            // overlapping case can be abandoned after unprotect, before a store.
+            const size_t dirty_page = mode == DIRTY_OUTSIDE ? 3 : 1;
+            g_rot_log[0].lo = base + dirty_page * page;
+            g_rot_log[0].hi = base + (dirty_page + 1) * page;
+            g_rot_log_head = 1;
+            g_rot_page_gen[dirty_page] = ++g_dirty_now;
+            if (mode == DIRTY_OUTSIDE) guest[3 * page] = 0x63;
+            if (mode == SUBPAGE_DIRTY) guest[2 * page - 1] = 0x63;
+        }
+        if (mode == ALIAS_REMAPPED) {
+            // A temporary alias can modify the physical bytes without a
+            // write-protect fault on the canonical mapping.
+            CHECK(rp_buf_alias_set((uintptr_t)alias + page, page, base + page));
+            CHECK(rp_buf_alias_set((uintptr_t)alias + page, page, 0));
+        }
+
+        g_rot_gen_queries = g_rot_page_queries = 0;
+        g_rot_pre_bytes = g_rot_main_bytes = 0;
+        nvn_be_sub_begin();
+        nvn_gpu_buf graphics_slot = NULL;
+        if (graphics_first) {
+            const int initial_draws = g_gdraws;
+            nvn_be_pool_add(g_tmem, sizeof g_tmem);
+            stream graphics = {0};
+            q_env(&graphics);
+            if (mode == FIRST_VTX) {
+                // First loan is disjoint from the sealed F1 page, in the same canonical pool.
+                g_fprog.attr_mask = 1;
+                p_bind_vattr *va = put(&graphics, OP_BIND_VATTR, sizeof *va);
+                va->n = 1;
+                const va_st attr = {.fmt = NVN_FORMAT_RGBA32F, .stream = 0};
+                memcpy(&va->st[0], &attr, sizeof va->st[0]);
+                p_bind_vstream *vs = put(&graphics, OP_BIND_VSTREAM, sizeof *vs);
+                vs->n = 1;
+                vs->st[0].stride = 16;
+                p_bind_vbuf_single *vb = put(&graphics, OP_BIND_VBUF, sizeof *vb);
+                *vb = (p_bind_vbuf_single){.addr = base + 2 * page - 0x1000, .size = 64};
+            } else {
+                const int storage = mode == FIRST_GFX_SSBO;
+                g_fprog.nent[1] = 1;
+                g_fprog.ent[1][0] = (nvn_gpu_layout_ent){
+                    .cls = storage ? NVN_GPU_RES_SSBO : NVN_GPU_RES_UBO,
+                    .src_kind = storage ? NVN_RB_SBUFP : NVN_RB_CBUF, .access = NVN_GPU_ACC_R,
+                };
+                p_bind_buf *binding = put(&graphics, storage ? OP_BIND_SSBO : OP_BIND_UBO, sizeof *binding);
+                *binding = (p_bind_buf){.stage = 1, .addr = base + page, .size = 64};
+            }
+            q_draw(&graphics);
+            end(&graphics);
+            g_order_active = mode == FIRST_VTX;
+            g_order_vbuf = NULL;
+            nvn_be_exec(graphics.b);
+            g_order_active = 0;
+            graphics_slot = mode == FIRST_VTX ? g_order_vbuf : g_fb[1][0].u.b.buf;
+            CHECK(g_gdraws == initial_draws + 1 && graphics_slot && graphics_slot != &g_arena_buf);
+            CHECK(graphics_slot != a);
+            // A disjoint VTX page may have undergone ordinary new-slot synchronization.
+            g_rot_page_queries = 0;
+        } else if (mode == FIRST_WRITE) {
+            CHECK(rp_post_gpu_write_tagged(base + page, page, page, page, page, 1, 1,
+                                           RP_LAND_SSBO, NVN_GPU_SH_CS + 1));
+            CHECK(g_inherit_copies == 1);
+        } else if (mode == PRE_FAIL) {
+            stream graphics = {0};
+            q_draw(&graphics);
+            end(&graphics);
+            nvn_be_exec(graphics.b);
+            CHECK(rp_pass_is_open() && !g_fake_pre.live);
+            const int ended = g_pass_ends;
+            g_pre_fail_once = 1;
+            nvn_gpu_buf existing = NULL;
+            CHECK(rp_buf_resolve_readonly(&g_fake_cmd, base + page, 16, &existing, NULL) && existing == a);
+            CHECK(!g_pre_fail_once && g_pass_ends == ended && rp_pass_is_open());
+            g_pre_fail_once = 0;
+        }
+        if (mode == SUBPAGE_LATER_WRITE) {
+            nvn_gpu_buf early = NULL;
+            CHECK(rp_buf_resolve_readonly(&g_fake_cmd, base + page, page, &early, NULL) && early != a);
+            if (early && early != a) CHECK(early->cpu[2 * page - 1] == 0x52);
+            guest[2 * page - 1] = 0x63;
+            g_rot_log[0].lo = base + page;
+            g_rot_log[0].hi = base + 2 * page;
+            g_rot_log_head = 1;
+            g_rot_page_gen[1] = ++g_dirty_now;
+        }
+        g_cprog.sh[0] = &g_fsh[1];
+        nvn_be_exec(second.b);
+        nvn_gpu_buf b = g_cb[0].u.b.buf;
+        CHECK(b && b->cpu);
+        if (!b || !b->cpu) abort();
+        CHECK(!rp_fence_done(g_defer_fence));
+        CHECK((b != a) == rotate);
+        if (graphics_slot) CHECK(b == graphics_slot);
+        CHECK(g_inherit_copies == (unsigned)rotate);
+        if (defer_f1) {
+            CHECK(g_rot_gen_queries == 0);
+            CHECK(g_rot_page_queries == 0);
+        }
+        const uint8_t tail = mode == DIRTY_OUTSIDE ? 0x63 : 0x52;
+        CHECK(b->cpu[page] == 0xa4 && b->cpu[page + 1] == 0xb5);
+        const uint8_t edge = mode == SUBPAGE_LATER_WRITE || mode == SUBPAGE_DIRTY ? 0x63 : 0x52;
+        if (subpage && rotate) {
+            CHECK(b != a && b->cpu[2 * page - 1] == edge);
+            CHECK(g_rot_pre_bytes == 4);
+            CHECK(g_rot_main_bytes == (mode == SUBPAGE_LATER_WRITE ? 4u : 0u));
+        }
+        CHECK(alias[page] == 0x52 && alias[2 * page] == 0x52 && alias[3 * page] == tail);
+        // Execute the partial F2 write only on a private destination while F1's callback is pending.
+        if (b != a) b->cpu[page] = 0x8e;
+        fake_complete_first(1);   // F2's recording window is still open.
+        CHECK(rp_fence_done(g_defer_fence));
+        CHECK((g_defer_pending != NULL) == defer_f1);
+        CHECK(alias[page] == (defer_f1 ? 0x52 : 0xa4));
+        if (subpage) CHECK(alias[2 * page - 1] == edge);
+        if (mode == EARLY_READ) {
+            struct nvn_dirty_probe_access first_read;
+            nvn_dirty_read_probe_access_begin(&first_read, guest + page, 2, 0);
+            const volatile uint8_t *p = guest + page;
+            CHECK(p[0] == 0xa4 && p[1] == 0xb5);
+            nvn_dirty_read_probe_access_end(&first_read);
+        }
+        if (b == a) b->cpu[page] = 0x8e;
+        g_defer_fence = rp_sub_fence();
+        nvn_be_sub_commit();
+
+        if (mode == BOTH_BUSY) {
+            CHECK(!rp_fence_done(g_defer_fence));
+            nvn_be_sub_begin();
+            nvn_be_exec(second.b);
+            CHECK(g_cb[0].u.b.buf == b && g_cb[0].u.b.buf != a);
+            CHECK(g_inherit_copies == 1 && a->cpu[page] == 0xa4);
+            nvn_be_sub_commit();
+        }
+        const int failure = mode == FAIL_F2 || mode == SUBPAGE_FAIL || mode == BOTH_BUSY;
+        fake_complete(failure ? NVN_GPU_DONE_FAILED : NVN_GPU_DONE_OK);
+        CHECK(g_defer_replacements == (unsigned)(defer_f1 && !failure && mode != EARLY_READ));
+        struct nvn_dirty_probe_access read;
+        nvn_dirty_read_probe_access_begin(&read, guest + page, 2, 0);
+        const volatile uint8_t *p = guest + page;
+        CHECK(p[0] == (failure ? 0xa4 : 0x8e) && p[1] == 0xb5);
+        nvn_dirty_read_probe_access_end(&read);
+        CHECK(alias[2 * page] == 0x52 && alias[3 * page] == tail);
+        if (subpage) CHECK(alias[2 * page - 1] == edge);
+
+        g_record_rot_line[0] = g_record_first_line[0] = g_record_range_line[0] = 0;
+        g_record_other_line[0] = g_record_subpage_line[0] = 0;
+        rp_buf_land_diag_log(1);
+        if (mode == OFF) {
+            CHECK(!g_record_rot_line[0] && !g_record_first_line[0] && !g_record_range_line[0] &&
+                  !g_record_other_line[0] && !g_record_subpage_line[0]);
+        } else {
+            unsigned long long admitted = 0, busy = 0, already = 0, multiple = 0, range = 0, other = 0;
+            unsigned long long inherited = 0, eager = 0, mp = 0, replaced = 0;
+            CHECK(sscanf(g_record_rot_line,
+                         "frames=1 rot_admit=%llu two_slot_busy=%llu already_bound=%llu multi_backing=%llu "
+                         "range=%llu other=%llu gpu_inherit_bytes=%llu eager_writeback_bytes=%llu "
+                         "mprotect_calls=%llu replace_pages=%llu",
+                         &admitted, &busy, &already, &multiple, &range, &other, &inherited, &eager, &mp,
+                         &replaced) == 10);
+            CHECK(admitted == (unsigned)rotate && inherited == (rotate ? groups * 4 : 0));
+            CHECK(busy == (mode == BOTH_BUSY) &&
+                  range == (mode == PARTIAL_PAGE || mode == DIRTY_INSIDE || mode == ALIAS_REMAPPED || mode == SUBPAGE_DIRTY));
+            check_record_range_reason(mode == PARTIAL_PAGE ? "unaligned_subpage" :
+                                      (mode == DIRTY_INSIDE || mode == ALIAS_REMAPPED || mode == SUBPAGE_DIRTY) ?
+                                      "freshness_uncovered" : NULL);
+            check_record_other_reason(NULL);
+            CHECK(record_rot_field(g_record_subpage_line, "unaligned_tail") == (unsigned)partial);
+            CHECK(record_rot_field(g_record_subpage_line, "subpage_admit") == (unsigned)(subpage && rotate));
+            if (graphics_first)
+                printf("first graphics bind mode=%d rot_admit=%llu already_bound=%llu\n", mode, admitted, already);
+            CHECK(!already && !multiple && !other);
+            CHECK(record_rot_field(g_record_rot_line, "cross_submit") == (uint64_t)(1 + (mode == BOTH_BUSY)));
+            CHECK(record_rot_field(g_record_rot_line, "same_submit_overlap") == (unsigned)(mode == FIRST_WRITE));
+            CHECK(record_rot_field(g_record_rot_line, "pre_unavailable") == (unsigned)(mode == PRE_FAIL));
+            static const char *const first_keys[] = {
+                "vtx_disjoint", "gfx_ssbo_overlap", "cbuf_overlap", "write_reg_overlap", "other_overlap",
+            };
+            if (mode >= FIRST_VTX)
+                CHECK(record_rot_field(g_record_first_line, first_keys[mode - FIRST_VTX]) == 1);
+            else if (mode == SUBPAGE_LATER_WRITE)
+                CHECK(record_rot_field(g_record_first_line, "other_overlap") == 1);
+            else
+                CHECK(record_rot_field(g_record_first_line, "cs_overlap") == (uint64_t)(1 + (mode == BOTH_BUSY)));
+            CHECK(replaced == g_defer_replacements);
+            if (mode == SUCCESS) CHECK(eager == 0);
+            if (mode == PARTIAL_PAGE) CHECK(eager >= page - 4);
+        }
+        if (graphics_first || mode == PRE_FAIL) nvn_be_pool_del(g_tmem);
+        nvn_be_pool_del(guest);
+        CHECK(!g_defer_pending && g_defer_installs == g_defer_releases);
+        g_test_host_page = 0;
+        g_defer_guest = g_defer_alias = NULL;
+        g_inherit_test_bytes = 0;
+        g_flag_land_record_rot = g_flag_land_defer_cs = g_flag_rot_land_bound = g_buf_cpu_auto = 0;
+        g_flag_land_record_rot_subpage = 0;
+        g_rot_observe_uploads = 0;
+        g_rot_bound_shader = NULL;
+        g_rot_track_guest = NULL;
+        g_rot_track_bytes = 0;
+        pass_fresh();
+    }
+    g_flag_buf_dirtylog = previous_log;
+}
+
+static void t_land_defer_record_subpage_edges(uint8_t *guest, uint8_t *alias, size_t page) {
+    enum { INTERIOR, CPU_POINTER, LANDED, POOL_EDGE, FOUR_BYTES, ORIGIN_OFF, ORIGIN, MIXED, STAGE };
+    const int previous_log = g_flag_buf_dirtylog;
+    const int previous_merge = g_flag_land_merge;
+    extern void rp_test_gw_merge_reload(void);
+    for (int mode = INTERIOR; mode <= STAGE; mode++) {
+        pass_fresh();
+        g_flag_buf_dirtylog = g_flag_land_defer_cs = g_flag_land_record_rot = 1;
+        g_flag_land_record_rot_subpage = g_buf_cpu_auto = 1;
+        g_flag_land_record_rot_reject_diag = mode == ORIGIN || mode == MIXED || mode == STAGE;
+        g_flag_land_record_rot_mixed_copy = mode == MIXED;
+        g_flag_land_merge = 1;
+        rp_test_gw_merge_reload();
+        g_test_host_page = page;
+        g_rot_track_guest = guest;
+        g_rot_track_bytes = 4 * page;
+        g_rot_log_head = 0;
+        g_rot_log_id++;
+        g_inherit_copies = 0;
+        g_defer_installs = g_defer_releases = 0;
+        g_defer_guest = mode == INTERIOR ? guest : NULL;
+        g_defer_alias = alias;
+        g_rot_observe_uploads = 1;
+        memset(g_rot_page_gen, 0, sizeof g_rot_page_gen);
+        memset(guest, 0x52, 4 * page);
+        uint8_t *pool = guest + (mode == POOL_EDGE ? 4 : 0);
+        const size_t bytes = 4 * page - (size_t)(pool - guest);
+        const uint64_t base = (uintptr_t)pool;
+        const size_t off = mode == INTERIOR ? page - 4 : mode == POOL_EDGE ? 0 :
+                           mode == FOUR_BYTES ? page + 1 : page + 4;
+        const size_t length = mode == INTERIOR ? page + 8 : mode == MIXED ? 24 : 8;
+        const uint64_t pointer = UINT64_C(0x0001020304050608);
+        nvn_be_pool_add_flags(pool, bytes, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+
+        nvn_be_sub_begin();
+        nvn_gpu_buf a = NULL, b = NULL;
+        CHECK(rp_buf_resolve(&g_fake_cmd, base, bytes, &a, NULL));
+        if (!a || !a->cpu) abort();
+        if (mode == MIXED) {
+            // The bridging clear absorbs two registrations. A later VS
+            // write merges into that already MIXED entry.
+            CHECK(rp_post_gpu_write_tagged(base + off, 8, 8, 8, 8, 1, 1, RP_LAND_SSBO, NVN_GPU_SH_CS + 1));
+            CHECK(rp_post_gpu_write_tagged(base + off + 16, 8, 8, 8, 8, 1, 1, RP_LAND_COPY, 0));
+            CHECK(rp_post_gpu_write_tagged(base + off + 8, 8, 8, 8, 8, 1, 1, RP_LAND_CLEAR, 0));
+            CHECK(rp_post_gpu_write_tagged(base + off, 8, 8, 8, 8, 1, 1, RP_LAND_SSBO, NVN_GPU_SH_VS + 1));
+        } else {
+            CHECK(rp_post_gpu_write_tagged(base + off, length, length, length, length, 1, 1,
+                                           mode == ORIGIN || mode == ORIGIN_OFF ? RP_LAND_UBOP : RP_LAND_SSBO,
+                                           mode == STAGE ? NVN_GPU_SH_VS + 1 : NVN_GPU_SH_CS + 1));
+        }
+        memset(a->cpu + off, 0xa4, length);
+        if (mode == ORIGIN || mode == ORIGIN_OFF) {
+            CHECK(rp_post_gpu_write_tagged(base + off + 32, 8, 8, 8, 8, 1, 1, RP_LAND_IMAGE_BUFFER, NVN_GPU_SH_FS + 1));
+            memset(a->cpu + off + 32, 0x9b, 8);
+        }
+        if (mode == CPU_POINTER) memcpy(a->cpu + off, &pointer, sizeof pointer);
+        g_defer_fence = rp_sub_fence();
+        nvn_be_sub_commit();
+        if (mode == LANDED) fake_complete_first(1);
+
+        nvn_be_sub_begin();
+        CHECK(rp_buf_resolve_readonly(&g_fake_cmd, base + off, length, &b, NULL));
+        const int rotated = mode == INTERIOR || mode == CPU_POINTER;
+        CHECK(b && (b != a) == rotated && g_inherit_copies == (unsigned)rotated);
+        CHECK(rp_fence_done(g_defer_fence) == (mode == LANDED));
+        if (mode == INTERIOR && b) {
+            CHECK(b->cpu[off - 1] == 0x52 && b->cpu[off + length] == 0x52);
+            CHECK(b->cpu[off] == 0xa4 && b->cpu[off + length - 1] == 0xa4);
+        }
+        if (mode == CPU_POINTER && b) {
+            const int previous_auto_done = g_auto_done;
+            uint64_t value = 0;
+            g_auto_done = 1;
+            CHECK(rp_buf_read_pointer(b, off, base + off, &value) && value == pointer);
+            g_auto_done = previous_auto_done;
+            CHECK(rp_fence_done(g_defer_fence));
+        } else if (mode != LANDED) {
+            fake_complete_first(1);
+        }
+        const size_t alias_off = (size_t)(pool - guest) + off;
+        CHECK(!memcmp(alias + alias_off, a->cpu + off, mode == INTERIOR ? 4 : length));
+        CHECK(alias[alias_off - 1] == 0x52 && alias[alias_off + length] == 0x52);
+        if (mode == ORIGIN || mode == ORIGIN_OFF) CHECK(alias[alias_off + 32] == 0x9b);
+        if (mode == INTERIOR) {
+            CHECK(g_defer_pending && g_defer_installs == 1 && alias[page] == 0x52);
+            CHECK(alias[2 * page] == 0xa4 && alias[2 * page + 3] == 0xa4);
+            struct nvn_dirty_probe_access read;
+            nvn_dirty_read_probe_access_begin(&read, guest + page, page, 0);
+            CHECK(!memcmp(alias + page, a->cpu + page, page));
+            nvn_dirty_read_probe_access_end(&read);
+        }
+        nvn_be_sub_commit();
+        fake_complete(NVN_GPU_DONE_OK);
+        g_record_writer_line[0] = g_record_writer_sum[0] = 0;
+        g_record_mixed_line[0] = g_record_mixed_members[0] = 0;
+        rp_buf_land_diag_log(1);
+        check_record_range_reason(mode == POOL_EDGE ? "edge_proof" : mode == FOUR_BYTES ? "unaligned_subpage" : NULL);
+        const int writer_origin = mode == ORIGIN || mode == ORIGIN_OFF || mode == MIXED;
+        check_record_other_reason(writer_origin ? "writer_origin" : mode == STAGE ? "writer_stage" : NULL);
+        if (mode == ORIGIN)
+            CHECK(!strcmp(g_record_writer_line, "frames=1 origin=ubop stage=cs count=1"));
+        else if (mode == MIXED)
+            CHECK(!strcmp(g_record_writer_line, "frames=1 origin=mixed stage=none count=1"));
+        else
+            CHECK(!g_record_writer_line[0]);
+        if (mode == MIXED) {
+            CHECK(!strcmp(g_record_mixed_line, "frames=1 mask=0x0002040000002100 count=1"));
+            CHECK(!strcmp(g_record_mixed_members, "frames=1 origin=ssbo stage=vs count=1\n"
+                                                 "frames=1 origin=ssbo stage=cs count=1\n"
+                                                 "frames=1 origin=copy stage=none count=1\n"
+                                                 "frames=1 origin=clear stage=none count=1\n"));
+        } else {
+            CHECK(!g_record_mixed_line[0] && !g_record_mixed_members[0]);
+        }
+        if (g_flag_land_record_rot_reject_diag) {
+            CHECK(record_rot_field(g_record_writer_sum, "bucketed") == (unsigned)writer_origin);
+            CHECK(record_rot_field(g_record_writer_sum, "writer_origin") ==
+                  record_rot_field(g_record_other_line, "writer_origin"));
+        } else {
+            CHECK(!g_record_writer_sum[0]);
+        }
+        CHECK(record_rot_field(g_record_rot_line, "rot_admit") == (unsigned)rotated);
+        CHECK(record_rot_field(g_record_rot_line, "cross_submit") == (unsigned)(mode != LANDED));
+        CHECK(record_rot_field(g_record_subpage_line, "unaligned_4b") == (unsigned)(mode == FOUR_BYTES));
+        if (mode == INTERIOR) {
+            CHECK(record_rot_field(g_record_subpage_line, "unaligned_inner_bytes") == page);
+            CHECK(record_rot_field(g_record_subpage_line, "unaligned_edge_bytes") == 8);
+            CHECK(record_rot_field(g_record_subpage_line, "complement_bytes") == 2 * (page - 4));
+        }
+        if (g_flag_land_record_rot_reject_diag) {
+            g_record_writer_line[0] = g_record_mixed_line[0] = g_record_mixed_members[0] = 0;
+            rp_buf_land_diag_log(2);
+            CHECK(record_rot_field(g_record_writer_sum, "bucketed") == 0);
+            CHECK(!g_record_writer_line[0] && !g_record_mixed_line[0] && !g_record_mixed_members[0]);
+        }
+        nvn_be_pool_del(pool);
+        CHECK(!g_defer_pending && g_defer_installs == g_defer_releases);
+        g_flag_land_defer_cs = g_flag_land_record_rot = g_flag_land_record_rot_subpage = 0;
+        g_flag_land_record_rot_reject_diag = 0;
+        g_flag_land_record_rot_mixed_copy = 0;
+        g_buf_cpu_auto = g_rot_observe_uploads = 0;
+        g_test_host_page = g_rot_track_bytes = 0;
+        g_rot_track_guest = NULL;
+        g_defer_guest = g_defer_alias = NULL;
+        pass_fresh();
+    }
+    g_flag_buf_dirtylog = previous_log;
+    g_flag_land_merge = previous_merge;
+    rp_test_gw_merge_reload();
+}
+
+static void t_land_defer_record_mixed_copy(uint8_t *guest, uint8_t *alias, size_t page) {
+    enum { CONTIGUOUS, GAP, WHOLE, FAIL_F2 };
+    const int previous_log = g_flag_buf_dirtylog, previous_merge = g_flag_land_merge;
+    extern void rp_test_gw_merge_reload(void);
+    for (int mode = CONTIGUOUS; mode <= FAIL_F2; mode++) for (unsigned enabled = 0; enabled <= 1; enabled++) {
+        if (mode == FAIL_F2 && !enabled) continue;
+        pass_fresh();
+        g_flag_buf_dirtylog = g_flag_land_defer_cs = g_flag_rot_land_bound = g_flag_land_merge = 1;
+        g_flag_land_record_rot = g_flag_land_record_rot_subpage = g_buf_cpu_auto = 1;
+        g_flag_land_record_rot_mixed_copy = enabled;
+        rp_test_gw_merge_reload();
+        g_test_host_page = page;
+        g_rot_track_guest = guest;
+        g_rot_track_bytes = 4 * page;
+        g_rot_log_head = 0;
+        g_rot_log_id++;
+        g_inherit_copies = g_defer_installs = 0;
+        g_rot_observe_uploads = 1;
+        g_defer_guest = guest;
+        g_defer_alias = alias;
+        memset(guest, 0x52, 4 * page);
+        memset(g_rot_page_gen, 0, sizeof g_rot_page_gen);
+        const uint64_t base = (uintptr_t)guest;
+        nvn_be_pool_add_flags(guest, 4 * page, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+        memset(&g_cprog, 0, sizeof g_cprog);
+        g_cprog.is_compute = 1;
+        g_rot_bound_shader = g_cprog.sh[0] = &g_fsh[0];
+        g_cprog.nent[0] = 1;
+        g_cprog.ent[0][0] = (nvn_gpu_layout_ent){
+            .cls = NVN_GPU_RES_SSBO, .src_kind = NVN_RB_SBUFP, .access = NVN_GPU_ACC_RW,
+        };
+
+        const size_t begin = page, shader_bytes = mode == WHOLE ? page - 4 : 16;
+        const size_t copy_off = begin + shader_bytes + (mode == GAP ? 16 : 0);
+        const size_t sentinel = mode == GAP ? begin + 20 : mode == WHOLE ? 2 * page + 128 : page + 128;
+        const size_t resolve_bytes = mode == WHOLE ? 2 * page : page;
+        const size_t sentinel_page = sentinel / page;
+        nvn_be_sub_begin();
+        stream shader = {0}, copy = {0};
+        put_rot_dispatch(&shader, base + begin, shader_bytes + 48, (unsigned)(shader_bytes / 4));
+        nvn_be_exec(shader.b);
+        nvn_gpu_buf a = g_cb[0].u.b.buf;
+        CHECK(a && a->cpu && g_cb[0].u.b.off == begin);
+        if (!a || !a->cpu) abort();
+        memset(a->cpu + begin, 0xa4, shader_bytes);
+        a->cpu[begin] = 0xb5;
+        const uint64_t words[] = {base + begin, base + copy_off, 4};
+        memcpy(put(&copy, OP_COPY_B2B, sizeof words), words, sizeof words);
+        end(&copy);
+        const int copies_before = g_ncopy1;
+        g_nc4 = 0;
+        g_rot_execute_buffer_copy = 1;
+        nvn_be_exec(copy.b);
+        g_rot_execute_buffer_copy = 0;
+        CHECK(g_ncopy1 == copies_before + 1 && g_nc4 == 1);
+        CHECK(g_c4[0].s == a && g_c4[0].d == a && g_c4[0].soff == begin && g_c4[0].doff == copy_off);
+        CHECK(a->cpu[copy_off] == 0xb5 && alias[copy_off] == 0x52 && alias[sentinel] == 0x52);
+        g_defer_fence = rp_sub_fence();
+        nvn_be_sub_commit();
+
+        nvn_be_sub_begin();
+        nvn_gpu_buf b = NULL;
+        CHECK(rp_buf_resolve_readonly(&g_fake_cmd, base + page, resolve_bytes, &b, NULL));
+        if (!b || !b->cpu) abort();
+        const int rotate = enabled && mode != GAP;
+        CHECK((b != a) == rotate);
+        CHECK(g_inherit_copies == (unsigned)rotate);
+        CHECK(!rp_fence_done(g_defer_fence));
+        CHECK(b->cpu[begin] == 0xb5 && b->cpu[copy_off] == 0xb5 && b->cpu[sentinel] == 0x52);
+        CHECK(alias[copy_off] == 0x52 && alias[sentinel] == 0x52);
+        if (mode == GAP) {
+            // A legacy widened eager copy still covers the hole. Check the
+            // later CPU write after that copy has retired in both arms.
+            fake_complete_first(1);
+            CHECK(alias[sentinel] == 0x52);
+        }
+        guest[sentinel] = 0x63;
+        g_rot_log[0].lo = base + sentinel_page * page;
+        g_rot_log[0].hi = base + (sentinel_page + 1) * page;
+        g_rot_log_head = 1;
+        g_rot_page_gen[sentinel_page] = ++g_dirty_now;
+        nvn_gpu_buf current = NULL;
+        CHECK(rp_buf_resolve_readonly(&g_fake_cmd, base + page, resolve_bytes, &current, NULL) && current == b);
+        CHECK(b->cpu[sentinel] == 0x63 && b->cpu[copy_off] == 0xb5);
+        if (mode != GAP) fake_complete_first(1);
+        CHECK(rp_fence_done(g_defer_fence) && !g_defer_pending && g_defer_installs == 0);
+        CHECK(alias[begin] == 0xb5 && alias[copy_off] == 0xb5 && alias[sentinel] == 0x63);
+        if (mode == FAIL_F2 && b != a) {
+            CHECK(rp_post_gpu_write_tagged(base + begin, 4, 4, 4, 4, 1, 1, RP_LAND_SSBO, NVN_GPU_SH_CS + 1));
+            b->cpu[begin] = 0x8e;
+        }
+        nvn_be_sub_commit();
+        fake_complete(mode == FAIL_F2 ? NVN_GPU_DONE_FAILED : NVN_GPU_DONE_OK);
+        CHECK(alias[begin] == 0xb5 && alias[sentinel] == 0x63);
+        g_record_mixed_copy_line[0] = 0;
+        rp_buf_land_diag_log(1);
+        CHECK(record_rot_field(g_record_rot_line, "cross_submit") == 1);
+        CHECK(record_rot_field(g_record_rot_line, "rot_admit") == (unsigned)rotate);
+        if (enabled) {
+            CHECK(record_rot_field(g_record_mixed_copy_line, "admit") == (unsigned)rotate);
+            CHECK(record_rot_field(g_record_mixed_copy_line, "range_unproved") == (unsigned)(mode == GAP));
+        } else {
+            CHECK(!g_record_mixed_copy_line[0]);
+        }
+        nvn_be_pool_del(guest);
+        pass_fresh();
+    }
+    g_flag_buf_dirtylog = previous_log;
+    g_flag_land_merge = previous_merge;
+    rp_test_gw_merge_reload();
+    g_flag_land_defer_cs = g_flag_rot_land_bound = g_flag_land_record_rot = 0;
+    g_flag_land_record_rot_subpage = g_flag_land_record_rot_mixed_copy = g_buf_cpu_auto = 0;
+    g_rot_observe_uploads = 0;
+    g_test_host_page = g_rot_track_bytes = 0;
+    g_rot_track_guest = g_defer_guest = g_defer_alias = NULL;
+}
+
+static void t_land_defer_record_cap32(size_t page) {
+    static const struct {
+        unsigned writes;
+        int wide, crosses_page;
+        const char *reject;
+    } cases[] = {
+        {18, 0, 0, "pending_gt16"}, {17, 1, 0, NULL}, {18, 1, 0, NULL},
+        {32, 1, 0, NULL}, {33, 1, 0, "pending_gt32"}, {32, 1, 1, NULL},
+    };
+    const int previous_log = g_flag_buf_dirtylog, previous_merge = g_flag_land_merge;
+    extern void rp_test_gw_merge_reload(void);
+    for (unsigned arm = 0; arm < sizeof cases / sizeof cases[0]; arm++) {
+        const unsigned writes = cases[arm].writes;
+        const int crosses = cases[arm].crosses_page, rotate = !cases[arm].reject;
+        const size_t shader_bytes = crosses ? 256 : 16;
+        const size_t stride = (crosses ? 2 : 1) * page;
+        const size_t start = crosses ? page - shader_bytes : page;
+        const size_t bytes = stride * writes + 2 * page;
+        uint8_t *guest = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        CHECK(guest != MAP_FAILED);
+        if (guest == MAP_FAILED) continue;
+        const uint64_t base = (uintptr_t)guest;
+        pass_fresh();
+        g_flag_buf_dirtylog = g_flag_land_defer_cs = g_flag_rot_land_bound = g_flag_land_merge = 1;
+        g_flag_land_record_rot = g_flag_land_record_rot_mixed_copy = g_flag_land_record_rot_subpage = 1;
+        g_flag_land_record_rot_cap32 = cases[arm].wide;
+        rp_test_gw_merge_reload();
+        g_buf_cpu_auto = g_rot_observe_uploads = 1;
+        g_test_host_page = page;
+        g_rot_track_guest = guest;
+        g_rot_track_bytes = bytes;
+        g_rot_log_head = 0;
+        g_rot_log_id++;
+        g_inherit_copies = 0;
+        memset(guest, 0x52, bytes);
+        memset(g_rot_page_gen, 0, sizeof g_rot_page_gen);
+        nvn_be_pool_add_flags(guest, bytes, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+        memset(&g_cprog, 0, sizeof g_cprog);
+        g_cprog.is_compute = 1;
+        g_rot_bound_shader = g_cprog.sh[0] = &g_fsh[0];
+        g_cprog.nent[0] = 1;
+        g_cprog.ent[0][0] = (nvn_gpu_layout_ent){
+            .cls = NVN_GPU_RES_SSBO, .src_kind = NVN_RB_SBUFP, .access = NVN_GPU_ACC_RW,
+        };
+        nvn_be_sub_begin();
+        nvn_gpu_buf a = NULL, b = NULL;
+        CHECK(rp_buf_resolve(&g_fake_cmd, base, bytes, &a, NULL));
+        if (!a || !a->cpu) abort();
+        g_nc4 = 0;
+        for (unsigned i = 0; i < writes; i++) {
+            const size_t off = start + i * stride;
+            stream shader = {0}, copy = {0};
+            put_rot_dispatch(&shader, base + off, shader_bytes + 48, (unsigned)(shader_bytes / 4));
+            nvn_be_exec(shader.b);
+            CHECK(g_cb[0].u.b.buf == a);
+            memset(a->cpu + off, 0x80 + i, shader_bytes);
+            const uint64_t words[] = {base + off, base + off + shader_bytes, 4};
+            memcpy(put(&copy, OP_COPY_B2B, sizeof words), words, sizeof words);
+            end(&copy);
+            g_rot_execute_buffer_copy = 1;
+            nvn_be_exec(copy.b);
+            g_rot_execute_buffer_copy = 0;
+            CHECK(g_nc4 == (int)i + 1 && g_c4[i].s == a && g_c4[i].d == a);
+        }
+        const uint64_t fence = rp_sub_fence();
+        nvn_be_sub_commit();
+        nvn_be_sub_begin();
+        CHECK(rp_buf_resolve_readonly(&g_fake_cmd, base + start, shader_bytes + 4, &b, NULL));
+        if (!b || !b->cpu) abort();
+        CHECK((b != a) == rotate);
+        CHECK(g_inherit_copies == (rotate ? writes : 0));
+        CHECK(!rp_fence_done(fence));
+        for (unsigned i = 0; i < writes; i++) {
+            const size_t off = start + i * stride, end = off + shader_bytes + 4;
+            CHECK(b->cpu[off] == 0x80 + i && b->cpu[end - 1] == 0x80 + i);
+            CHECK(b->cpu[end] == 0x52);
+            if (crosses) CHECK(b->cpu[off - 1] == 0x52 && b->cpu[(i + 1) * stride - 1] == 0x52);
+            CHECK(guest[off] == 0x52);
+        }
+        fake_complete_first(1);
+        CHECK(rp_fence_done(fence));
+        for (unsigned i = 0; i < writes; i++) {
+            const size_t end = start + i * stride + shader_bytes + 4;
+            CHECK(guest[end - 1] == 0x80 + i && guest[end] == 0x52);
+        }
+        nvn_be_sub_commit();
+        fake_complete(NVN_GPU_DONE_OK);
+        rp_buf_land_diag_log(1);
+        CHECK(record_rot_field(g_record_rot_line, "rot_admit") == (unsigned)rotate);
+        check_record_range_reason(cases[arm].reject);
+        if (rotate) {
+            CHECK(record_rot_field(g_record_range_line, "max_pending_writes") == writes);
+            CHECK(record_rot_field(g_record_range_line, "max_spans") == writes);
+            CHECK(record_rot_field(g_record_subpage_line, "complement_bytes") ==
+                  writes * (stride - shader_bytes - 4));
+        }
+        nvn_be_pool_del(guest);
+        pass_fresh();
+        munmap(guest, bytes);
+    }
+    g_flag_buf_dirtylog = previous_log;
+    g_flag_land_merge = previous_merge;
+    rp_test_gw_merge_reload();
+    g_flag_land_defer_cs = g_flag_rot_land_bound = g_flag_land_record_rot = 0;
+    g_flag_land_record_rot_mixed_copy = g_flag_land_record_rot_subpage = g_flag_land_record_rot_cap32 = 0;
+    g_buf_cpu_auto = g_rot_observe_uploads = 0;
+    g_test_host_page = g_rot_track_bytes = 0;
+    g_rot_track_guest = NULL;
+}
+
+static void t_land_defer_record_ranges(size_t page) {
+    enum { FIVE, FULL, COALESCE, PENDING_OVER_OFF, PENDING_OVER, CAP_17, CAP_32, CAP_33, CAP_EDGE, CAP_IN, CAP_BAD,
+           SPANS_OVER, WIDE_SPANS_OVER, NO_TRACK, NO_READY, GAP, EPOCH, READY_MERGE, READY_SPLIT, READY_EMPTY, READY_MISS, READY_OFF, READY_MAP_RESET, READY_LOG_RESET };
+    static const struct {
+        unsigned writes, copies, max_pending, max_spans;
+        const char *reject;
+    } cases[] = {
+        [FIVE] = {5, 5, 5, 5, NULL},
+        [FULL] = {16, 16, 16, 16, NULL},
+        [COALESCE] = {5, 1, 5, 1, NULL},
+        [PENDING_OVER_OFF] = {17, 0, 17, 0, "pending_gt16"},
+        [PENDING_OVER] = {17, 0, 17, 0, "pending_gt16"},
+        [CAP_17] = {17, 0, 17, 0, "pending_gt16"},
+        [CAP_32] = {32, 0, 17, 0, "pending_gt16"},
+        [CAP_33] = {33, 0, 17, 0, "pending_gt16"},
+        [CAP_EDGE] = {17, 0, 17, 0, "pending_gt16"},
+        [CAP_IN] = {17, 0, 17, 0, "pending_gt16"},
+        [CAP_BAD] = {18, 0, 17, 0, "pending_gt16"},
+        [SPANS_OVER] = {17, 0, 16, 17, "spans_gt16"},
+        [WIDE_SPANS_OVER] = {33, 0, 32, 33, "spans_gt32"},
+        [NO_TRACK] = {1, 0, 1, 1, "freshness_untracked"},
+        [NO_READY] = {1, 0, 1, 1, "freshness_no_ready"},
+        [GAP] = {1, 0, 1, 1, "freshness_gap"},
+        [EPOCH] = {1, 0, 1, 1, "epoch_mismatch"},
+        [READY_MERGE] = {1, 0, 1, 1, "freshness_uncovered"},
+        [READY_SPLIT] = {1, 0, 1, 1, "freshness_uncovered"},
+        [READY_EMPTY] = {1, 0, 1, 1, "freshness_uncovered"},
+        [READY_MISS] = {1, 0, 1, 1, "freshness_uncovered"},
+        [READY_OFF] = {1, 0, 1, 1, "freshness_uncovered"},
+        [READY_MAP_RESET] = {1, 0, 1, 1, "freshness_no_ready"},
+        [READY_LOG_RESET] = {1, 0, 1, 1, "freshness_no_ready"},
+    };
+    const int previous_log = g_flag_buf_dirtylog;
+    const int previous_merge = g_flag_land_merge;
+    extern void rp_test_gw_merge_reload(void);
+    unsigned normal_reads = 0, normal_opens = 0;
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const unsigned count = cases[i].writes;
+        const int cap_contiguous = CAP_17 <= i && i <= CAP_BAD;
+        const unsigned stride = i == COALESCE || cap_contiguous ? 1 : 2;
+        const size_t bytes = (i >= READY_MERGE ? 12 : stride * (count - 1) + 2) * page;
+        const size_t target = i == READY_SPLIT ? 2 * page : 0;
+        uint8_t *guest = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        CHECK(guest != MAP_FAILED);
+        if (guest == MAP_FAILED) continue;
+        pass_fresh();
+        g_flag_buf_dirtylog = g_flag_land_defer_cs = g_flag_land_record_rot = g_buf_cpu_auto = 1;
+        g_flag_land_record_rot_reject_diag = PENDING_OVER <= i && i <= CAP_BAD;
+        g_flag_land_record_rot_cap32 = i == WIDE_SPANS_OVER;
+        g_flag_land_record_rot_ready_diag = i == NO_READY || (i >= READY_MERGE && i != READY_OFF);
+        g_flag_land_record_rot_subpage = i == CAP_EDGE || i == CAP_IN;
+        g_flag_land_merge = i != COALESCE && !cap_contiguous;
+        rp_test_gw_merge_reload();
+        g_test_host_page = page;
+        g_rot_track_guest = i == NO_TRACK ? NULL : guest;
+        g_rot_track_bytes = bytes;
+        g_rot_unarmed = i == NO_READY;
+        g_rot_log_head = 0;
+        g_rot_log_id++;
+        g_inherit_copies = 0;
+        memset(g_rot_page_gen, 0, sizeof g_rot_page_gen);
+        memset(guest, 0x52, bytes);
+        uint8_t *pool = guest + (i == CAP_EDGE ? 4 : 0);
+        const size_t pool_bytes = bytes - (size_t)(pool - guest);
+        const uint64_t base = (uintptr_t)pool;
+        nvn_be_pool_add_flags(pool, pool_bytes, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+
+        nvn_be_sub_begin();
+        nvn_gpu_buf source = NULL;
+        if (i == READY_MERGE || i == READY_SPLIT) {
+            const size_t prefix = i == READY_SPLIT ? 4 * page : page;
+            const unsigned next = i == READY_SPLIT ? 6 : 2;
+            const unsigned last = i == READY_SPLIT ? 10 : 8;
+            CHECK(rp_buf_resolve(&g_fake_cmd, base, prefix, &source, NULL));
+            for (unsigned k = next; k <= last; k += 2) {
+                nvn_gpu_buf more = NULL;
+                CHECK(rp_buf_resolve(&g_fake_cmd, base + k * page, page, &more, NULL) && more == source);
+            }
+        } else {
+            const int skip = i == READY_MISS || i == READY_OFF;
+            const size_t warm = i >= READY_EMPTY ? page : pool_bytes;
+            CHECK(rp_buf_resolve(&g_fake_cmd, base + (skip ? 4 * page : 0), warm, &source, NULL));
+        }
+        if (!source || !source->cpu) abort();
+        if (i == READY_MAP_RESET || i == READY_LOG_RESET) {
+            // On reopen the ordinary generation comparison leaves the
+            // already-synchronized page clean, but discards the proof.
+            ++g_rot_log_id;
+            if (i == READY_MAP_RESET) ++g_dirty_map;
+            nvn_gpu_buf reopened = NULL;
+            CHECK(rp_buf_resolve(&g_fake_cmd, base, page, &reopened, NULL) && reopened == source);
+        }
+        // Register writes in reverse order. F2 resolves only the first page
+        // but must inherit the exact union of all outstanding ranges.
+        for (unsigned j = count; j > 0; j--) {
+            size_t off = target + stride * (j - 1) * page;
+            size_t copy = page;
+            if (i == CAP_EDGE && j > 1) off -= 4;
+            if (j == 1 && (i == CAP_EDGE || i == CAP_IN)) {
+                if (i == CAP_IN) off += 4;
+                copy -= 4;
+            }
+            if (i == CAP_BAD && j == 1) copy--;
+            size_t window = copy;
+            // The first two protective windows touch, but their exact
+            // prefixes do not. Thus there is one more copy span than IDs.
+            if ((i == SPANS_OVER || i == WIDE_SPANS_OVER) && j == 1) window = 2 * page;
+            if ((i == SPANS_OVER || i == WIDE_SPANS_OVER) && j == 2) window = page + page / 2;
+            CHECK(rp_post_gpu_write_tagged(base + off, window, copy, window, window, 1, 1,
+                                           RP_LAND_SSBO, NVN_GPU_SH_CS + 1));
+            memset(source->cpu + off, 0xa0 + j, copy);
+        }
+        const uint64_t fence = rp_sub_fence();
+        nvn_be_sub_commit();
+
+        if (i == READY_SPLIT || i == READY_EMPTY) {
+            const unsigned k = i == READY_SPLIT ? 1 : 0;
+            g_rot_log[0].lo = base + k * page;
+            g_rot_log[0].hi = base + (k + 1) * page;
+            g_rot_log_head = 1;
+            g_rot_page_gen[k] = ++g_dirty_now;
+        }
+        if (i == GAP) g_rot_log_head = sizeof g_rot_log / sizeof g_rot_log[0] + 1;
+        if (i == EPOCH) g_rot_change_map_on_open = 1;
+        nvn_be_sub_begin();
+        nvn_gpu_buf destination = NULL;
+        g_rot_log_reads = g_rot_log_opens = 0;
+        CHECK(rp_buf_resolve_readonly(&g_fake_cmd, base + target, page, &destination, NULL));
+        if (i == PENDING_OVER_OFF) {
+            normal_reads = g_rot_log_reads;
+            normal_opens = g_rot_log_opens;
+        }
+        if (i == PENDING_OVER) CHECK(g_rot_log_reads == normal_reads && g_rot_log_opens == normal_opens);
+        if (g_flag_land_record_rot_reject_diag) CHECK(!g_fake_pre.live);
+        CHECK(!rp_fence_done(fence));
+        CHECK(destination && (destination != source) == !cases[i].reject && g_inherit_copies == cases[i].copies);
+        if (cases[i].copies && destination && destination != source) {
+            for (unsigned j = 0; j < count; j++) {
+                CHECK(destination->cpu[stride * j * page] == 0xa1 + j);
+                if (stride == 2) CHECK(destination->cpu[(2 * j + 1) * page] == 0);
+            }
+            CHECK(destination->cpu[pool_bytes - 1] == 0);
+        }
+        fake_complete_first(1);
+        CHECK(rp_fence_done(fence));
+        for (unsigned j = 0; j < count; j++) {
+            size_t off = target + stride * j * page;
+            if (i == CAP_EDGE && j) off -= 4;
+            if (i == CAP_IN && !j) off += 4;
+            CHECK(pool[off] == 0xa1 + j);
+            if (stride == 2) CHECK(guest[(2 * j + 1) * page] == 0x52);
+        }
+        if (i == CAP_IN) CHECK(guest[0] == 0x52);
+        if (i == CAP_BAD) CHECK(guest[page - 1] == 0x52);
+        nvn_be_sub_commit();
+        fake_complete(NVN_GPU_DONE_OK);
+        g_record_rot_line[0] = g_record_range_line[0] = 0;
+        g_record_cap_line[0] = g_record_cap_writes[0] = 0;
+        g_record_ready_line[0] = g_record_no_ready_line[0] = 0;
+        if (i == NO_READY) {
+            // The seven calls from the probe are already part of the eleven
+            // counted by mp(), just as in nvn_dirty.c.
+            g_fake_mp_total = 11;
+            g_fake_mp_probe = 7;
+        }
+        rp_buf_land_diag_log(1);
+        if (i == NO_READY) {
+            CHECK(record_rot_field(g_record_rot_line, "mprotect_calls") == 11);
+            CHECK(record_rot_field(g_record_rot_line, "mprotect_probe_calls") == 7);
+            CHECK(record_rot_field(g_record_no_ready_line, "sync_unarmed") == 1);
+            g_fake_mp_total = g_fake_mp_probe = 0;
+        }
+        if (READY_MERGE <= i && i < READY_OFF) {
+            CHECK(record_rot_field(g_record_ready_line, "ready_merge_overflow") == (unsigned)(i == READY_MERGE));
+            CHECK(record_rot_field(g_record_ready_line, "ready_split_overflow") == (unsigned)(i == READY_SPLIT));
+            CHECK(record_rot_field(g_record_ready_line, "log_emptied") == (unsigned)(i == READY_EMPTY));
+            CHECK(record_rot_field(g_record_ready_line, "orig_uncovered") == (unsigned)(i != READY_EMPTY));
+            CHECK(record_rot_field(g_record_ready_line, "edge_pad_uncovered") == 0);
+            CHECK(record_rot_field(g_record_ready_line, "wider_covers") == (unsigned)(i == READY_MERGE || i == READY_SPLIT));
+            CHECK(record_rot_field(g_record_ready_line, "max_ready_spans") == (i <= READY_SPLIT ? 4u : 1u));
+            CHECK(record_rot_field(g_record_ready_line, "max_wider_spans") == (i <= READY_SPLIT ? 5u : 1u));
+            CHECK(record_rot_field(g_record_ready_line, "wider_misses") == (unsigned)(i > READY_SPLIT));
+        }
+        if (i == READY_OFF) CHECK(!g_record_ready_line[0] && !g_record_no_ready_line[0]);
+        if (i == READY_MAP_RESET || i == READY_LOG_RESET) {
+            CHECK(record_rot_field(g_record_no_ready_line, "mapping_reset") == (unsigned)(i == READY_MAP_RESET));
+            CHECK(record_rot_field(g_record_no_ready_line, "log_reset") == (unsigned)(i == READY_LOG_RESET));
+            CHECK(record_rot_field(g_record_no_ready_line, "never_synced") == 0);
+        }
+        check_record_range_reason(cases[i].reject);
+        CHECK(record_rot_field(g_record_rot_line, "cross_submit") == 1);
+        CHECK(record_rot_field(g_record_rot_line, "rot_admit") == (unsigned)!cases[i].reject);
+        CHECK(record_rot_field(g_record_range_line, "max_pending_writes") == cases[i].max_pending);
+        CHECK(record_rot_field(g_record_range_line, "max_spans") == cases[i].max_spans);
+        if (g_flag_land_record_rot_reject_diag) {
+            CHECK(record_rot_field(g_record_cap_line, "writes_17_32") == (unsigned)(i != CAP_33));
+            CHECK(record_rot_field(g_record_cap_line, "writes_33_plus") == (unsigned)(i == CAP_33));
+            CHECK(record_rot_field(g_record_cap_line, "same_generation") == (unsigned)(i != CAP_33));
+            CHECK(record_rot_field(g_record_cap_line, "spans_gt16") == (unsigned)(i == PENDING_OVER));
+            CHECK(record_rot_field(g_record_cap_line, "spans_le16") ==
+                  (unsigned)(i != PENDING_OVER && i != CAP_33 && i != CAP_BAD));
+            CHECK(record_rot_field(g_record_cap_line, "edge_in_pool") == (unsigned)(i == CAP_17 || i == CAP_32 || i == CAP_IN));
+            CHECK(record_rot_field(g_record_cap_line, "edge_outside_pool") == (unsigned)(i == CAP_EDGE));
+            CHECK(record_rot_field(g_record_cap_line, "invalid_span") == (unsigned)(i == CAP_BAD));
+            CHECK(record_rot_field(g_record_cap_line, "other_generation") == 0);
+            if (i != CAP_33)
+                CHECK(record_rot_field(g_record_cap_writes, "writes") == count &&
+                      record_rot_field(g_record_cap_writes, "count") == 1);
+            else
+                CHECK(!g_record_cap_writes[0]);
+        } else {
+            CHECK(!g_record_cap_line[0]);
+        }
+        printf("record rotation: writes=%u copies=%u first_reject=%s\n",
+               count, g_inherit_copies, cases[i].reject ? cases[i].reject : "none");
+
+        nvn_be_pool_del(pool);
+        g_flag_land_record_rot_reject_diag = g_flag_land_record_rot_subpage = 0;
+        g_flag_land_record_rot_cap32 = g_flag_land_record_rot_ready_diag = 0;
+        g_test_host_page = 0;
+        g_rot_track_guest = NULL;
+        g_rot_track_bytes = 0;
+        g_rot_unarmed = g_rot_change_map_on_open = 0;
+        g_flag_land_record_rot = g_flag_land_defer_cs = g_buf_cpu_auto = 0;
+        pass_fresh();
+        munmap(guest, bytes);
+    }
+    g_flag_land_merge = previous_merge;
+    rp_test_gw_merge_reload();
+    g_flag_buf_dirtylog = previous_log;
+}
+
+static void t_land_defer_record_self(uint8_t *guest, size_t page) {
+    extern void rp_test_gw_merge_reload(void);
+    const int old_merge = g_flag_land_merge;
+    for (int merge = 0; merge <= 1; merge++) {
+        pass_fresh();
+        g_flag_land_merge = merge;
+        rp_test_gw_merge_reload();
+        g_flag_land_record_rot = g_flag_land_defer_cs = g_buf_cpu_auto = 1;
+        nvn_be_pool_add_flags(guest, page, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+        memset(&g_cprog, 0, sizeof g_cprog);
+        g_cprog.is_compute = 1;
+        g_cprog.sh[0] = &g_fsh[0];
+        g_cprog.nent[0] = 1;
+        g_cprog.ent[0][0] = (nvn_gpu_layout_ent){
+            .cls = NVN_GPU_RES_SSBO, .src_kind = NVN_RB_SBUFP, .access = NVN_GPU_ACC_RW,
+        };
+        stream batch = {0};
+        put_rot_dispatch(&batch, (uintptr_t)guest, 64, 1);
+        const int initial_dispatches = g_ndisp;
+        nvn_be_sub_begin();
+        for (int i = 0; i < 3; i++) nvn_be_exec(batch.b);
+        CHECK(g_ndisp == initial_dispatches + 3);
+        rp_buf_land_diag_log(1);
+        CHECK(record_rot_field(g_record_rot_line, "cross_submit") == 0);
+        CHECK(record_rot_field(g_record_rot_line, "already_bound") == 0);
+        CHECK(record_rot_field(g_record_rot_line, "same_submit_overlap") == 1);
+        CHECK(record_rot_field(g_record_rot_line, "rot_admit") == 0);
+        nvn_be_sub_commit();
+        fake_complete(NVN_GPU_DONE_OK);
+        nvn_be_pool_del(guest);
+        g_flag_land_record_rot = g_flag_land_defer_cs = g_buf_cpu_auto = 0;
+    }
+    g_flag_land_merge = old_merge;
+    rp_test_gw_merge_reload();
+    pass_fresh();
+}
+
+static void t_land_defer_completion(void) {
+    const size_t page = (size_t)getpagesize(), bytes = 4 * page;
+    char name[32];
+    snprintf(name, sizeof name, "/s2a-replay-%ld", (long)getpid());
+    int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+    int shared = fd >= 0 && !shm_unlink(name) && !ftruncate(fd, (off_t)bytes);
+    CHECK(shared);
+    if (!shared) { if (fd >= 0) close(fd); return; }
+    uint8_t *guest = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    uint8_t *alias = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    CHECK(guest != MAP_FAILED && alias != MAP_FAILED);
+    if (guest == MAP_FAILED || alias == MAP_FAILED) {
+        if (guest != MAP_FAILED) munmap(guest, bytes);
+        if (alias != MAP_FAILED) munmap(alias, bytes);
+        return;
+    }
+
+    // Reuse the GPU producer for reads and disjoint writes. A real kernel
+    // snapshot consumes the held bytes. Off and open-replay arms stay eager.
+    for (int mode = 0; mode < 10; mode++) {
+        pass_fresh();
+        const unsigned deferred = mode < 2 || mode >= 4;
+        g_test_host_page = page;
+        g_defer_guest = guest;
+        g_defer_alias = alias;
+        g_flag_land_defer_cs = mode != 2;
+        g_flag_land_defer_inherit = mode >= 5 && mode != 8;
+        g_buf_cpu_auto = 1;
+        g_defer_installs = g_defer_flushes = g_defer_releases = 0;
+        memset(guest, 0x52, bytes);
+        if (mode == 9) {
+            const uint32_t groups[3] = {1, 1, 1};
+            memcpy(guest + 3 * page, groups, sizeof groups);
+        }
+        nvn_be_pool_add_flags(guest, bytes, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+        nvn_be_sub_begin();
+        const uint64_t base = (uintptr_t)guest;
+        g_defer_fence = rp_sub_fence();
+        nvn_gpu_buf mirror = NULL;
+        CHECK(rp_buf_resolve(&g_fake_cmd, base, bytes, &mirror, NULL) && mirror && mirror->cpu);
+        if (mirror && mirror->cpu) {
+            memset(mirror->cpu + 1, 0xa4, 2 * page);
+            if (mode >= 5) mirror->cpu[page + 1] = 0xb5;
+            CHECK(rp_post_gpu_write_tagged(base + 1, 2 * page, 2 * page, 2 * page, 2 * page, 1, 1,
+                                           RP_LAND_SSBO, NVN_GPU_SH_CS + 1));
+        }
+        nvn_be_sub_commit();
+        if (mode == 3) rp_buf_hold_begin();
+        fake_complete(NVN_GPU_DONE_OK);
+        if (mode == 3) rp_buf_hold_end();
+        CHECK(rp_fence_done(g_defer_fence));
+        CHECK(alias[0] == 0x52 && alias[1] == 0xa4 && alias[2 * page] == 0xa4 && alias[2 * page + 1] == 0x52);
+        CHECK(g_defer_installs == deferred && g_defer_flushes == 0);
+        CHECK(alias[page] == (deferred ? 0x52 : 0xa4));
+        if (deferred) {
+            if (mode == 0) {
+                rp_buf_frame_flip();   // normal frame rotation would choose the secondary mirror
+                nvn_be_sub_begin();
+                nvn_gpu_buf read_mirror = NULL;
+                const uint64_t sync_before = sync_bytes_now();
+                CHECK(rp_buf_resolve(&g_fake_cmd, base + page, page, &read_mirror, NULL));
+                CHECK(read_mirror == mirror && read_mirror->cpu[page] == 0xa4);
+                CHECK(sync_bytes_now() == sync_before);
+                CHECK(g_defer_pending && g_defer_flushes == 0 && alias[page] == 0x52);
+
+                nvn_gpu_buf write_mirror = NULL;
+                CHECK(rp_buf_resolve(&g_fake_cmd, base + 3 * page, page, &write_mirror, NULL));
+                CHECK(write_mirror == mirror && write_mirror->cpu);
+                CHECK(rp_post_gpu_write_tagged(base + 3 * page, page, page, page, page, 1, 1, RP_LAND_CLEAR, 0));
+                if (write_mirror && write_mirror->cpu) memset(write_mirror->cpu + 3 * page, 0x63, page);
+                CHECK(g_defer_pending && g_defer_flushes == 0 && alias[page] == 0x52);
+                nvn_be_sub_commit();
+                fake_complete(NVN_GPU_DONE_OK);
+                CHECK(g_defer_pending && g_defer_releases == 0 && alias[page] == 0x52 && alias[3 * page] == 0x63);
+                uint8_t copy = 0;
+                CHECK(rp_buf_guest_snapshot(base + page, &copy, 1, RP_LAND_READ_HOST) == 0);
+                CHECK(copy == 0xa4 && g_defer_flushes == 1);
+            } else if (mode == 1) {
+                uint8_t copy[2] = {0};
+                CHECK(rp_buf_guest_snapshot(base + page, copy, sizeof copy, RP_LAND_READ_HOST) == 0);
+                CHECK(copy[0] == 0xa4 && copy[1] == 0xa4 && g_defer_releases == 0);
+            } else if (mode == 4) {
+                nvn_be_sub_begin();
+                nvn_gpu_buf next = NULL;
+                CHECK(rp_buf_resolve(&g_fake_cmd, base + page, 1, &next, NULL) && next == mirror);
+                CHECK(g_defer_pending && alias[page] == 0x52);
+                CHECK(rp_post_gpu_write_tagged(base + page, 1, 1, 1, 1, 1, 1, RP_LAND_UPDATE, 0));
+                CHECK(!g_defer_pending && alias[page] == 0xa4);
+                if (next && next->cpu) next->cpu[page] = 0x8e;
+                // F1 is already published. F2 has begun to change its GPU buffer,
+                // but the F1 observer must still see the completed guest bytes.
+                struct nvn_dirty_probe_access first_observer;
+                nvn_dirty_read_probe_access_begin(&first_observer, guest + page, 2, 0);
+                const volatile uint8_t *published = guest + page;
+                CHECK(published[0] == 0xa4 && published[1] == 0xa4);
+                nvn_dirty_read_probe_access_end(&first_observer);
+                nvn_be_sub_commit();
+                fake_complete(NVN_GPU_DONE_OK);
+                CHECK(alias[page] == 0x8e && alias[page + 1] == 0xa4);
+            } else {
+                nvn_gpu_buf second = t_land_defer_inherit_submit(base, page, mirror, 0xa4, 0x8e,
+                                                                mode != 8, mode == 6, mode == 7,
+                                                                mode == 9, mode == 5);
+                if (mode == 5 && second) {
+                    nvn_gpu_buf third = t_land_defer_inherit_submit(base, page, second, 0x8e, 0x9c,
+                                                                   1, 0, 0, 0, 0);
+                    CHECK(third == mirror);
+                }
+            }
+            if (mode < 5) CHECK(g_defer_flushes == 1 && alias[page] == (mode == 4 ? 0x8e : 0xa4));
+        }
+        nvn_be_pool_del(guest);
+        CHECK(!g_defer_pending && g_defer_releases == g_defer_installs);
+        if (mode < 5) CHECK(g_defer_releases == deferred);
+        g_buf_cpu_auto = 0;
+        g_flag_land_defer_cs = g_flag_land_defer_inherit = 0;
+        g_defer_guest = g_defer_alias = NULL;
+        g_test_host_page = 0;
+        pass_fresh();
+    }
+    t_land_defer_record_rot(guest, alias, page);
+    t_land_defer_record_subpage_edges(guest, alias, page);
+    t_land_defer_record_mixed_copy(guest, alias, page);
+    t_land_defer_record_cap32(page);
+    t_land_defer_record_ranges(page);
+    t_land_defer_record_self(guest, page);
+    munmap(guest, bytes);
+    munmap(alias, bytes);
+}
+
+static void t_land_accounting(void) {
+    g_flag_land_diag = 0;
+    g_land_diag_lines = 0;
+    check_disjoint_land_copy(LAND_MIRROR, 1, 0);
+    if (rp_buf_land_diag_log) rp_buf_land_diag_log(1);
+    CHECK(g_land_diag_lines == 0);
+
+    g_flag_land_diag = 1;
+    check_disjoint_land_copy(LAND_STAGED, 1, 0);
+    CHECK(g_land_diag_lines == 1);
+    CHECK(strstr(g_land_diag_last, "window_bytes=131072 prefix_bytes=8192"));
+    CHECK(strstr(g_land_diag_last, "staged_bytes=8192 mirror_bytes=0"));
+    t_land_snapshot();
+    t_land_snapshot_alias();
+    g_flag_land_diag = 0;
+    t_land_lazy_uma_guard();
+    t_land_pool_accounting();
+    t_land_replay_version();
+}
+
+static void t_gpu_land_disjoint_copy(void) {
+    check_disjoint_land_copy(LAND_MIRROR, 1, 0);
+    check_disjoint_land_copy(LAND_STAGED, 1, 0);
+    check_disjoint_land_copy(LAND_NO_SLOT, 1, 0);
+    check_disjoint_land_copy(LAND_MIRROR, 0, 0);
+    check_disjoint_land_copy(LAND_MIRROR, 1, 1);
+
+    enum { KIB = 1024 };
+    const struct {
+        const char *name;
+        unsigned count, copied;
+        struct { unsigned off, len, copy; } writes[5];
+    } cases[] = {
+        {"overlap", 2, 6, {{0, 12, 4}, {2, 12, 4}}},
+        {"unknown", 2, 12, {{0, 12, 2}, {8, 4, 4}}},
+        {"overflow", 5, 9, {{0, 12, 1}, {2, 12, 1}, {4, 12, 1}, {6, 12, 1}, {8, 12, 1}}},
+    };
+    g_buf_cpu_auto = 1;
+    const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        nvn_be_sub_begin();
+        nvn_gpu_buf mirror = NULL;
+        CHECK(rp_buf_resolve(&g_fake_cmd, base, sizeof g_pmem, &mirror, NULL) && mirror && mirror->cpu);
+        if (!mirror || !mirror->cpu) break;
+        memset(g_pmem, 0x11, sizeof g_pmem);
+        memset(mirror->cpu, 0x11, sizeof g_pmem);
+        for (unsigned j = 0; j < cases[i].count; j++) {
+            const unsigned off = cases[i].writes[j].off * KIB;
+            const unsigned len = cases[i].writes[j].len * KIB;
+            const unsigned copy = cases[i].writes[j].copy * KIB;
+            memset(mirror->cpu + off, 0xA0 + j, copy);
+            CHECK(rp_post_gpu_write_prefix(base + off, len, copy));
+        }
+        g_land_copies = 0;
+        g_land_copied = 0;
+        nvn_be_sub_commit();
+        fake_complete(NVN_GPU_DONE_OK);
+        printf("GPU 分离回写 %s：拷贝 %d 次 / %llu 字节\n",
+               cases[i].name, g_land_copies, (unsigned long long)g_land_copied);
+        CHECK(g_land_copies == 1 && g_land_copied == cases[i].copied * KIB && rp_test_gw_live() == 0);
+        CHECK(!memcmp(g_pmem, mirror->cpu, sizeof g_pmem));
+    }
+    nvn_be_pool_del(g_pmem);
+    g_buf_cpu_auto = 0;
+    pass_fresh();
 }
 static void t_gpu_land_destroy(void) {
     pass_fresh(); g_buf_cpu_auto = 1; g_pg_tracked = 0; memset(g_pmem, 0x11, sizeof g_pmem);
@@ -5514,6 +8445,94 @@ static void fake_complete_first(int n) {   // 只做完最早交的 n 段
     for (int i = 0; i < n && i < g_npend; i++) { nvn_gpu_done d = {0}; d.signal = g_pend[i].signal; d.status = NVN_GPU_DONE_OK; g_pend[i].fn(g_pend[i].user, &d); g_fdone = g_pend[i].signal; }
     int k = n < g_npend ? n : g_npend; memmove(&g_pend[0], &g_pend[k], (size_t)(g_npend - k) * sizeof g_pend[0]); g_npend -= k;
 }
+static void t_land_defer_admit_diag(void) {
+    enum { OFF, NEITHER, OPEN, READONLY, DISJOINT, PARTIAL, BOTH, REMAP };
+    struct result { int open, borrow, both, neither, read, disjoint, overlap, unknown; };
+    const struct result want[] = {
+        [NEITHER] = {.neither = 2},
+        [OPEN] = {.open = 2},
+        [READONLY] = {.borrow = 2, .read = 2},
+        [DISJOINT] = {.borrow = 2, .disjoint = 2},
+        [PARTIAL] = {.borrow = 2, .disjoint = 1, .overlap = 1},
+        [BOTH] = {.both = 2, .unknown = 2},
+        [REMAP] = {.borrow = 2, .unknown = 2},
+    };
+    const uint64_t base = (uintptr_t)g_pmem;
+    char off_first_reject[sizeof g_admit_first_reject] = {0};
+    for (int mode = OFF; mode <= REMAP; mode++) {
+        pass_fresh();
+        g_flag_land_defer_cs = 1;
+        g_flag_land_admit_diag = mode != OFF;
+        g_buf_cpu_auto = 1;
+        g_pg_tracked = 1;
+        memset(g_pmem, 0x37, sizeof g_pmem);
+        memset(g_admit_log, 0, sizeof g_admit_log);
+        g_admit_first_reject[0] = '\0';
+        nvn_be_pool_add_flags(g_pmem, sizeof g_pmem, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+
+        nvn_be_sub_begin();
+        nvn_gpu_buf first = NULL;
+        CHECK(rp_buf_resolve(&g_fake_cmd, base, sizeof g_pmem, &first, NULL));
+        CHECK(rp_post_gpu_write_tagged(base + PG, 2 * PG, 2 * PG, 2 * PG, 2 * PG,
+                                      1, 1, RP_LAND_SSBO, NVN_GPU_SH_CS + 1));
+        nvn_be_sub_commit();
+
+        if (mode == READONLY || mode == REMAP) {
+            memset(&g_cprog, 0, sizeof g_cprog);
+            g_cprog.is_compute = 1;
+            g_cprog.sh[0] = &g_fsh[0];
+            stream s = {0};
+            p_dispatch *dp = put(&s, OP_DISPATCH, sizeof *dp);
+            dp->ind = base + PG;
+            end(&s);
+            const int dispatches = g_ndisp;
+            submit1(&s);
+            CHECK(g_ndisp == dispatches + 1 && g_disp_ind == first);
+            if (mode == REMAP) g_dirty_map++;
+        } else if (mode == OFF || mode >= DISJOINT) {
+            nvn_be_sub_begin();
+            const uint64_t where = base + (mode == DISJOINT ? 4 * PG : PG);
+            nvn_gpu_buf next;
+            CHECK(rp_buf_resolve(&g_fake_cmd, where, 4, &next, NULL) && next == first);
+            if (mode == DISJOINT || mode == PARTIAL) {
+                CHECK(rp_post_gpu_write_tagged(where, 4, 4, 4, 4, 1, 1, RP_LAND_CLEAR, 0));
+            }
+            nvn_be_sub_commit();
+        }
+        if (mode == OPEN || mode == BOTH || mode == OFF) rp_buf_hold_begin();
+        fake_complete_first(1);
+        if (mode == OPEN || mode == BOTH || mode == OFF) rp_buf_hold_end();
+        fake_complete(NVN_GPU_DONE_OK);
+        rp_buf_land_diag_log(1);
+
+        if (mode == OFF) {
+            CHECK(strstr(g_admit_first_reject, "replay_open=2 later_borrow=0") != NULL);
+            memcpy(off_first_reject, g_admit_first_reject, sizeof off_first_reject);
+        }
+        if (mode == BOTH) CHECK(!strcmp(g_admit_first_reject, off_first_reject));
+
+        const struct result r = want[mode];
+        for (unsigned i = 0; i < 4; i++) {
+            char expected[220] = {0};
+            const unsigned unit = (i & 1) ? PG : 1;
+            if (mode != OFF && i < 2)
+                snprintf(expected, sizeof expected, "neither=%u replay_open_only=%u later_borrow_only=%u both=%u",
+                         unit*r.neither, unit*r.open, unit*r.borrow, unit*r.both);
+            if (mode != OFF && i >= 2)
+                snprintf(expected, sizeof expected, "confirmed_readonly=%u disjoint_write=%u overlapping_write=%u unknown=%u",
+                         unit*r.read, unit*r.disjoint, unit*r.overlap, unit*r.unknown);
+            if (strcmp(expected, g_admit_log[i]))
+                fprintf(stderr, "admit fixture mode=%d %s expected=[%s] actual=[%s]\n", mode, g_admit_tag[i], expected, g_admit_log[i]);
+            CHECK(!strcmp(expected, g_admit_log[i]));
+        }
+
+        nvn_be_pool_del(g_pmem);
+        g_flag_land_defer_cs = g_flag_land_admit_diag = 0;
+        g_buf_cpu_auto = 0;
+        pass_fresh();
+    }
+}
+
 static void t_frame_overlap(void) {
     pass_fresh(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; g_nbw = 0; g_buf_cpu_fake = NULL;
     g_buf_cpu_auto = 1; g_flag_finish_lag = 1;
@@ -6429,25 +9448,43 @@ static void t_copy_t2t(void) {
     o = put_t2t(&s, &b, &b); o->sr = (NVNcopyRegion){0, 0, 0, 32, 16, 1}; o->dr = o->sr; o->flags = (int32_t)DM_COPY_RESOLVE;                         // 降采样记录、两边采样数相同：整张拷贝
     { tex_t ms = mk_tex(75, 0, NVN_FORMAT_RGBA8, 32, 16, 1, 0); ms.d.samples = 4; ms.d.target = NVN_TEXTURE_TARGET_2D_MULTISAMPLE;
       o = put_t2t(&s, &ms, &b); o->flags = DM_COPY_RESOLVE; }
-    // 整数、深度、缩放、反向采样转换仍记账，不能误走解析。
-    for (int k = 0; k < 4; k++) {
-        tex_t ms = mk_tex(76 + k * 2, 0, k == 0 ? NVN_FORMAT_R32UI : k == 1 ? NVN_FORMAT_DEPTH32F : NVN_FORMAT_RGBA8, 32, 16, 1, 0);
-        tex_t dst = ms; dst.serial++; ms.d.samples = 4; ms.d.target = NVN_TEXTURE_TARGET_2D_MULTISAMPLE;
-        if (k == 2) dst.d.width = 16;
-        if (k == 3) { ms.d.samples = 1; dst.d.samples = 4; }
-        o = put_t2t(&s, &ms, &dst); o->flags = DM_COPY_RESOLVE;
-    }
     end(&s);
     submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    // 第二段（避免单条 stream 超过 4KB）：单平面深度 MSAA 解析、不同尺寸（目标不大于源）角落裁切 MSAA 解析、1x 颜色换格式/缩放 Downsample 走后端 blit；
+    // 整数 MSAA、带模板深度 MSAA、放大 MSAA、反向采样转换、整数 1x 换格式仍记账，不能误走解析或 blit。
+    stream s2 = {0};
+    { tex_t dms = mk_tex(76, 0, NVN_FORMAT_DEPTH32F, 32, 16, 1, 0), d1 = mk_tex(77, 0x4000, NVN_FORMAT_DEPTH32F, 32, 16, 1, 0);
+      dms.d.samples = 4; dms.d.target = NVN_TEXTURE_TARGET_2D_MULTISAMPLE;
+      o = put_t2t(&s2, &dms, &d1); o->flags = DM_COPY_RESOLVE; }
+    { tex_t ms = mk_tex(78, 0, NVN_FORMAT_RGBA8, 32, 16, 1, 0), d1 = mk_tex(79, 0x4000, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+      ms.d.samples = 4; ms.d.target = NVN_TEXTURE_TARGET_2D_MULTISAMPLE;
+      o = put_t2t(&s2, &ms, &d1); o->flags = DM_COPY_RESOLVE; }
+    { tex_t bg = mk_tex(80, 0x14000, NVN_FORMAT_BGRA8, 32, 16, 1, 0), bg2 = mk_tex(81, 0x18000, NVN_FORMAT_BGRA8, 16, 8, 1, 0);
+      o = put_t2t(&s2, &b, &bg); o->flags = DM_COPY_RESOLVE;
+      o = put_t2t(&s2, &b, &bg2); o->flags = DM_COPY_RESOLVE; }
+    for (int k = 0; k < 5; k++) {
+        NVNformat sf = k == 0 ? NVN_FORMAT_R32UI : k == 1 ? NVN_FORMAT_DEPTH24_STENCIL8 : k == 4 ? NVN_FORMAT_R32UI : NVN_FORMAT_RGBA8;
+        tex_t ms = mk_tex(82 + k * 2, 0, sf, k == 2 ? 16 : 32, 16, 1, 0);
+        tex_t dst = mk_tex(83 + k * 2, 0x4000, k == 4 ? NVN_FORMAT_RGBA8 : sf, 32, 16, 1, 0);
+        if (k < 3) { ms.d.samples = 4; ms.d.target = NVN_TEXTURE_TARGET_2D_MULTISAMPLE; }
+        if (k == 3) { dst.d.samples = 4; dst.d.target = NVN_TEXTURE_TARGET_2D_MULTISAMPLE; }
+        o = put_t2t(&s2, &ms, &dst); o->flags = DM_COPY_RESOLVE;
+    }
+    end(&s2);
+    submit1(&s2); fake_complete(NVN_GPU_DONE_OK);
     CHECK(g_nct == 3);
     CHECK(g_ct[0].sl == 1 && g_ct[0].sy == 2 && g_ct[0].dl == 0 && g_ct[0].dy == 0 && g_ct[0].sr.xoffset == 4 && g_ct[0].sr.width == 16 && g_ct[0].sr.depth == 1 && g_ct[0].sr.zoffset == 0 && g_ct[0].dr.xoffset == 8 && g_ct[0].dr.yoffset == 4);
     CHECK(g_ct[1].sy == 3 && g_ct[1].dy == 1 && g_ct[0].s != g_ct[0].d);
     CHECK(g_ct[2].sr.width == 32 && g_ct[2].sr.height == 16 && g_ct[2].s == g_ct[2].d);
-    CHECK(g_nbl == 3 && g_bl[0].linear == 1 && g_bl[0].sr.width == 32 && g_bl[0].dr.width == 16 && g_bl[0].dr.height == 8 && g_bl[0].s && g_bl[0].d && g_bl[0].s != g_bl[0].d);
+    CHECK(g_nbl == 7 && g_bl[0].linear == 1 && g_bl[0].sr.width == 32 && g_bl[0].dr.width == 16 && g_bl[0].dr.height == 8 && g_bl[0].s && g_bl[0].d && g_bl[0].s != g_bl[0].d);
     CHECK(g_bl[1].linear == 0 && g_bl[1].sr.width == 16 && g_bl[1].dr.width == 16);
     CHECK(g_bl[2].linear == 0 && g_bl[2].sr.width == 32 && g_bl[2].sr.height == 16 && g_bl[2].dr.width == 32 && g_bl[2].dr.depth == 1);
+    CHECK(g_bl[3].linear == 0 && g_bl[3].sr.xoffset == 0 && g_bl[3].sr.width == 32 && g_bl[3].sr.height == 16 && g_bl[3].dr.width == 32 && g_bl[3].dr.height == 16);
+    CHECK(g_bl[4].linear == 0 && g_bl[4].sr.xoffset == 0 && g_bl[4].sr.yoffset == 0 && g_bl[4].sr.width == 16 && g_bl[4].sr.height == 16 && g_bl[4].dr.xoffset == 0 && g_bl[4].dr.width == 16 && g_bl[4].dr.height == 16);
+    CHECK(g_bl[5].linear == 0 && g_bl[5].sr.width == 32 && g_bl[5].sr.height == 16 && g_bl[5].dr.width == 32 && g_bl[5].dr.height == 16);
+    CHECK(g_bl[6].linear == 1 && g_bl[6].sr.width == 32 && g_bl[6].sr.height == 16 && g_bl[6].dr.width == 16 && g_bl[6].dr.height == 8);
     CHECK(nvn_unimpl_count("tex", "t2t_format_change") == 1 && nvn_unimpl_count("tex", "t2t_mirror") == 1 && nvn_unimpl_kinds() == 4);
-    CHECK(nvn_unimpl_count("tex", "t2t_multisample_resolve") == 3 && nvn_unimpl_count("tex", "t2t_downsample_case") == 1);
+    CHECK(nvn_unimpl_count("tex", "t2t_multisample_resolve") == 3 && nvn_unimpl_count("tex", "t2t_downsample_case") == 2);
     CHECK(nvn_be_tex_gpu_owned(72) == 1 && nvn_be_tex_gpu_owned(73) == 1 && nvn_be_tex_gpu_owned(71) == 0);
     pass_fresh();
 }
@@ -6697,6 +9734,248 @@ static int binst_slices_ok(int n, uint8_t need, const uint64_t *rec_off, const i
     }
     return ok;
 }
+// 用真实列表在最后一笔之前放状态命令。每个流只改变开关、记录数和间距。
+static void binst_diag_limits(tex_t *rt, uint64_t base, uint64_t ind) {
+    static const struct { int grow, draws, states, cap_cut, step_cut, budget_cut; } cases[] = {
+        {0, 129, 0, 1, 0, 0}, {1, 129, 0, 0, 0, 0},
+        {0, 2, 4096, 0, 1, 0}, {1, 2, 4096, 0, 1, 0},  // 稀疏流保留步数上界
+        {1, 129, 4096, 0, 0, 0},                       // 已扫满原表，给后续记录续一档步数
+        {1, 1024, 0, 0, 0, 0}, {1, 1025, 0, 1, 0, 0},
+        // 单阶段、64 字节对齐：8 MiB 能预订 3198 个扩展项。三次 1024 后还能建
+        // 一张 638 项表，之后按 128 项收尾。下一提交在同会话重新得到预算。
+        {1, 4097, 0, 3, 0, 4}, {1, 1024, 0, 0, 0, 0},
+    };
+    const struct nvn_gpu_buf_s saved = g_arena_buf;
+    g_arena_buf.bytes = 16u << 20;
+    g_arena_buf.cpu = calloc(1, g_arena_buf.bytes);
+    CHECK(g_arena_buf.cpu != NULL);
+    if (!g_arena_buf.cpu) { g_arena_buf = saved; return; }
+    const int old_split_max = rp_split_pass_max;
+    rp_split_pass_max = 0;   // 隔离另一项 600 笔时主动交段的策略
+    for (size_t k = 0; k < sizeof cases / sizeof *cases; k++) {
+        const int draws = cases[k].draws, states = cases[k].states;
+        g_flag_binst_grow = cases[k].grow;
+        g_flag_binst_cut_diag = 1;
+        if (!k || !cases[k - 1].budget_cut) rp_draw_reset();
+        g_arena_used = 0;
+        g_fprog.binst_unread = 2;
+        stream draw = {0}, state = {0}, tail = {0}, head = {0};
+        p_draw_idx *di = put(&draw, OP_DRAW_IDX, sizeof *di);
+        di->prim = 4; di->itype = 1; di->instances = 1; di->ibuf = base + 3 * PG;
+        put(&state, OP_BLEND_COLOR, sizeof(p_blend_color));
+        end(&tail);
+        uint8_t *list = malloc(draws * draw.n + states * state.n + tail.n);
+        CHECK(list != NULL);
+        if (!list) break;
+        uint8_t *next = list;
+        for (int i = 0; i < draws; i++) {
+            if (i == draws - 1)
+                for (int j = 0; j < states; j++) { memcpy(next, state.b, state.n); next += state.n; }
+            di->ind = ind + (i % 32) * 20;
+            memcpy(next, draw.b, draw.n);
+            next += draw.n;
+        }
+        memcpy(next, tail.b, tail.n);
+        mdi_prelude(&head, rt);
+        memcpy(put(&head, OP_JUMP, sizeof list), &list, sizeof list);
+        uint64_t pf[RP_PERF_N];
+        rp_perf_take(pf);
+        const int before = g_gdraws, copies = g_ncopy4, passes = g_npd;
+        memset(&g_last_binst_copy, 0, sizeof g_last_binst_copy);
+        submit1(&head); fake_complete(NVN_GPU_DONE_OK);
+        rp_perf_take(pf);
+        uint64_t cuts = cases[k].cap_cut + cases[k].step_cut + cases[k].budget_cut;
+        CHECK(g_gdraws - before == draws && g_ncopy4 - copies == draws);
+        CHECK(g_last_binst_copy.soff == 4 * PG + (uint64_t)((draws - 1) % 32) * 20 + 16 &&
+              g_last_binst_copy.dst == g_fb[0][0].u.b.buf && g_last_binst_copy.doff == g_fb[0][0].u.b.off + 0x644);
+        CHECK(g_npd - passes == 1 + (int)cuts && pf[RP_PERF_BINST_CUT] == cuts);
+        CHECK(pf[RP_PERF_BI_ABSENT] == cuts && pf[RP_PERF_BI_REBUILT] == cuts);
+        CHECK(pf[RP_PERF_BI_MISS_CAP] == (uint64_t)cases[k].cap_cut);
+        CHECK(pf[RP_PERF_BI_STOP_SCAN] == (uint64_t)cases[k].step_cut);
+        CHECK(pf[RP_PERF_BI_MISS_SCAN] == (uint64_t)cases[k].step_cut);
+        CHECK(pf[RP_PERF_BI_MISS_BUDGET] == (uint64_t)cases[k].budget_cut);
+        CHECK(!pf[RP_PERF_BI_TRUNC_ALLOC] && !pf[RP_PERF_BI_SKIP_RESOLVE]);
+        free(list);
+    }
+    rp_split_pass_max = old_split_max;
+    g_flag_binst_grow = 0;
+    free(g_arena_buf.cpu);
+    g_arena_buf = saved;
+    g_arena_used = 0;
+}
+// Earlier draws in this submit actually consume both argument pages. The guest
+// edits those records between command handles. Changing RT naturally closes
+// the first pass; a direct draw opens the second before the indirect consumers.
+static void binst_param_pair(stream *s, uint64_t base) {
+    p_draw *a = put(s, OP_DRAW, sizeof *a);
+    a->prim = 4; a->instances = 1; a->ind = base + PG;
+    p_draw_idx *b = put(s, OP_DRAW_IDX, sizeof *b);
+    b->prim = 4; b->itype = 1; b->instances = 1;
+    b->ibuf = (uint64_t)(uintptr_t)g_pmem + 3 * PG; b->ind = base + 3 * PG;
+}
+static void binst_guest_rewrite(void) {
+    g_block_gen[1] = ++g_dirty_now;
+    g_block_mem[PG + 12] = 13;
+    g_after_direct = NULL;
+}
+static void binst_check_args(uint32_t first, uint32_t second) {
+    uint32_t seen[2] = {0};
+    unsigned reads = 0;
+    for (int seg = 1; seg <= g_order_seg; seg++) for (int pre = 1; pre >= 0; pre--)
+        for (int i = 0; i < g_order_n; i++) {
+            if (g_order_ev[i].seg != seg || g_order_ev[i].pre != pre) continue;
+            nvn_gpu_buf b = g_order_ev[i].buf;
+            const uint64_t off = g_order_ev[i].off, size = g_order_ev[i].draw ? 4 : g_order_ev[i].len;
+            if (!b || !b->cpu || off > b->bytes || size > b->bytes - off) { CHECK(0); continue; }
+            if (g_order_ev[i].draw) {
+                if (reads < 2) memcpy(&seen[reads], b->cpu + off, 4);
+                reads++;
+            } else memcpy(b->cpu + off, g_order_ev[i].data, (size_t)size);
+        }
+    printf("binst indirect GPU firstInstance=%u/%u expected=%u/%u\n", seen[0], seen[1], first, second);
+    CHECK(!g_order_overflow && reads == 2 && seen[0] == first && seen[1] == second);
+}
+static void binst_pre_resolve_abc(tex_t *first_rt) {
+    struct { uint64_t cuts, passes, loads; int copies; } result[3];
+    const int tracked = g_pg_tracked, cpu = g_buf_cpu_auto;
+    g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+    uint8_t *arena = g_block_mem;
+    enum { LEGACY, PROOF, PREFETCH, LATE_CPU, GPU_FILL, PREFETCH_ONLY, ALIAS_REMAP, ARMS };
+    tex_t second_rt = mk_tex(9702, 0x40000, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    for (int arm = 0; arm < ARMS; arm++) {
+        g_block_mem = arena;
+#ifdef S2A_GPU_LAND_TEST
+        uint8_t *backings = MAP_FAILED;
+        if (arm == ALIAS_REMAP) {
+            const char *dir = getenv("TMPDIR");
+            char path[4096];
+            int n = snprintf(path, sizeof path, "%s/s2a-binst-alias.XXXXXX", dir && *dir ? dir : ".");
+            if (n <= 0 || (size_t)n >= sizeof path) { CHECK(0); break; }
+            g_land_alias_fd = mkstemp(path);
+            if (g_land_alias_fd < 0) { CHECK(0); break; }
+            unlink(path);
+            if (ftruncate(g_land_alias_fd, 2 * LAND_ALIAS_BYTES)) { close(g_land_alias_fd); CHECK(0); break; }
+            backings = mmap(NULL, 2 * LAND_ALIAS_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, g_land_alias_fd, 0);
+            g_land_alias = mmap(NULL, LAND_ALIAS_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, g_land_alias_fd, 0);
+            if (backings == MAP_FAILED || g_land_alias == MAP_FAILED) {
+                if (backings != MAP_FAILED) munmap(backings, 2 * LAND_ALIAS_BYTES);
+                if (g_land_alias != MAP_FAILED) munmap(g_land_alias, LAND_ALIAS_BYTES);
+                close(g_land_alias_fd); CHECK(0); break;
+            }
+            g_block_mem = g_land_alias;
+            g_land_replacement = backings + LAND_ALIAS_BYTES;
+            nvn_be_pool_add(g_land_replacement, LAND_ALIAS_BYTES);
+        }
+#else
+        if (arm == ALIAS_REMAP) break;
+#endif
+        const uint64_t base = (uintptr_t)g_block_mem;
+        g_flag_sync_record_diag = arm != PREFETCH_ONLY;
+        g_flag_binst_spirv_unread = arm != LEGACY && arm != PREFETCH_ONLY;
+        g_flag_binst_pre_resolve = arm >= PREFETCH;
+        g_flag_binst_hoist = 2;
+        rp_draw_reset();
+        g_fprog.binst_unread = g_flag_binst_spirv_unread ? 3 : 0;
+        g_arena_used = 0;
+        g_pg_tracked = g_buf_cpu_auto = 1;
+        memset(g_block_gen, 0, sizeof g_block_gen);
+        memset(g_block_mem, 0, 4 * PG);
+        ++g_dirty_map;
+        nvn_be_pool_add(g_block_mem, 4 * PG);
+        uint32_t args[] = {3, 1, 0, 0, 0};
+        memcpy(g_block_mem + PG, args, 16);
+        memcpy(g_block_mem + 3 * PG, args, 20);
+        stream first = {0}, change_rt = {0}, second = {0};
+        mdi_prelude(&first, first_rt); binst_param_pair(&first, base); end(&first);
+        put_set_rt(&change_rt, &second_rt, NULL); end(&change_rt);
+        q_draw(&second);
+        if (arm == GPU_FILL) {
+            p_clear_buf *cl = put(&second, OP_CLEAR_BUF, sizeof *cl);
+            cl->addr = base + PG + 12; cl->size = 4; cl->value = 17;
+        }
+        binst_param_pair(&second, base); end(&second);
+        nvn_be_sub_begin();
+        nvn_be_exec(first.b);
+        CHECK(rp_pass_is_open());
+        g_block_gen[1] = ++g_dirty_now; g_block_gen[3] = ++g_dirty_now;
+        g_block_mem[PG + 12] = 5; g_block_mem[3 * PG + 16] = 7;
+        nvn_be_exec(change_rt.b);
+        CHECK(!rp_pass_is_open());
+        uint64_t pf[RP_PERF_N]; rp_perf_take(pf);
+        uint64_t key = 0, producer = 0;
+        if (arm == GPU_FILL) {
+            producer = rp_buf_gpu_write_note(base + PG + 12, 4, &key);
+            CHECK(producer && key == base);
+            g_gx_rec = 1; g_ngx = 0;
+        }
+        if (arm == LATE_CPU) g_after_direct = binst_guest_rewrite;
+#ifdef S2A_GPU_LAND_TEST
+        if (arm == ALIAS_REMAP) {
+            memcpy(g_land_replacement + PG, args, 16);
+            memcpy(g_land_replacement + 3 * PG, args, 20);
+            g_land_replacement[PG + 12] = 21;
+            g_land_replacement[3 * PG + 16] = 23;
+            g_after_direct = land_alias_rebind;
+        }
+#endif
+        const int draws = g_gdraws, copies = g_ncopy4;
+        g_order_seg = 1; g_order_n = g_order_overflow = 0;
+        g_prefetch_writes = 0; g_prefetch_writes_at_fill = -1;
+        g_order_active = g_check_args = 1;
+        nvn_be_exec(second.b); nvn_be_sub_commit();
+        binst_check_args(arm == ALIAS_REMAP ? 21 : arm == LATE_CPU ? 13 : arm == GPU_FILL ? 17 : 5,
+                         arm == ALIAS_REMAP ? 23 : 7);
+        g_order_active = g_check_args = 0; g_after_direct = NULL;
+        if (arm == GPU_FILL) {
+            CHECK(g_ngx == 1 && g_gx[0].op == 'f');
+            rp_buf_gpu_write_land(key, producer, 1); g_gx_rec = 0;
+        }
+        fake_complete(NVN_GPU_DONE_OK);
+        rp_perf_take(pf);
+        CHECK(g_gdraws - draws == 3);
+        const uint64_t *pref = pf + RP_PERF_SYNC_RECORD + RP_SYNC_PREFETCH * RP_SYNC_FIELDS;
+        const uint64_t *ind = pf + RP_PERF_SYNC_RECORD + RP_SYNC_INDIRECT * RP_SYNC_FIELDS;
+        if (arm == PROOF) CHECK(ind[RP_SYNC_CUT] == 2 && !pref[RP_SYNC_CLOSED]);
+        if (arm == PREFETCH || arm == LATE_CPU || arm == ALIAS_REMAP)
+            CHECK(pref[RP_SYNC_CLOSED] == 2 && pref[RP_SYNC_UPLOAD_BYTES] == 2 * PG && !pref[RP_SYNC_CUT]);
+        if (arm == LATE_CPU) CHECK(ind[RP_SYNC_CUT] == 1);
+        if (arm == GPU_FILL) {
+            // The fill closes the pass. Its following indirect draw may then
+            // prefetch the other page. No upload may cross the producer.
+            CHECK(g_prefetch_writes_at_fill == 0 && g_prefetch_writes == 1);
+            CHECK(pref[RP_SYNC_CLOSED] == 1 && pref[RP_SYNC_UPLOAD_BYTES] == PG && !pref[RP_SYNC_CUT]);
+            printf("binst GPU fill prefetch writes before=%d after=%d\n",
+                   g_prefetch_writes_at_fill, g_prefetch_writes - g_prefetch_writes_at_fill);
+        }
+        if (arm == PREFETCH_ONLY) {
+            CHECK(g_ncopy4 - copies == 4);
+            for (int id = RP_PERF_SYNC_RECORD; id < RP_PERF_N; id++) CHECK(!pf[id]);
+        }
+        if (arm <= PREFETCH) {
+            result[arm].cuts = pf[RP_PERF_P_CUT_XFER];
+            result[arm].passes = pf[RP_PERF_PASSES];
+            result[arm].loads = pf[RP_PERF_P_LOADC];
+            result[arm].copies = g_ncopy4 - copies;
+            printf("binst pre-resolve %c cuts=%llu passes=%llu LOAD=%llu c0-copies=%d\n",
+                   'A' + arm, (unsigned long long)result[arm].cuts,
+                   (unsigned long long)result[arm].passes, (unsigned long long)result[arm].loads, result[arm].copies);
+        }
+        nvn_be_pool_del(g_block_mem);
+#ifdef S2A_GPU_LAND_TEST
+        if (arm == ALIAS_REMAP) {
+            nvn_be_pool_del(g_land_replacement);
+            munmap(g_land_alias, LAND_ALIAS_BYTES); munmap(backings, 2 * LAND_ALIAS_BYTES);
+            close(g_land_alias_fd);
+        }
+#endif
+    }
+    CHECK(result[0].copies == 4 && !result[1].copies && !result[2].copies);
+    CHECK(result[1].cuts > 0 && result[2].cuts < result[1].cuts);
+    CHECK(result[2].passes < result[1].passes);
+    CHECK(result[2].loads < result[1].loads);
+    g_flag_sync_record_diag = g_flag_binst_pre_resolve = g_flag_binst_spirv_unread = 0;
+    g_pg_tracked = tracked; g_buf_cpu_auto = cpu; g_block_mem = NULL;
+}
 static void t_draw_ind_binst(void) {
     uint64_t base = (uint64_t)(uintptr_t)g_pmem, ind = base + 4 * PG;
     struct rp_prog saved = g_fprog;
@@ -6713,7 +9992,15 @@ static void t_draw_ind_binst(void) {
         { 1, 2, 3, 1, 1, "hoisted multi-region, fs reads: one call with 3 regions for fs, one pass" },
         { 3, 2, 0, 1, 0, "hoisted multi-region, both stages proven: no copy, one pass" },
     };
+    uint64_t pf[RP_PERF_N];
     for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        g_flag_binst_cut_diag = k == 1;
+        g_flag_binst_unread_diag = k < 3;
+        g_fprog.binst_spv_read = 2; g_fprog.binst_spv_unread = 1; g_fprog.lib_sourced = 1;
+        memset(g_binst_events, 0, sizeof g_binst_events);
+        memset(g_binst_stages, 0, sizeof g_binst_stages);
+        g_binst_bad_class = 0;
+        rp_perf_take(pf);
         g_flag_binst_hoist = cases[k].hoist; rp_draw_reset();   // 开关会话打开时读定
         for (int st = 0; st < 2; st++) { g_fprog.nent[st] = 1; nvn_gpu_layout_ent *e = &g_fprog.ent[st][0]; memset(e, 0, sizeof *e); e->src_reg2 = UINT16_MAX; e->cls = NVN_GPU_RES_UBO; e->src_kind = NVN_RB_DRV0; e->count = 1; }
         g_fprog.binst_unread = cases[k].unread; g_arena_used = 0;   // 替身暂存区 64 KB 不查越界：每段从头用（上一段已完成）
@@ -6721,6 +10008,9 @@ static void t_draw_ind_binst(void) {
         stream s = {0}; mdi_prelude(&s, &rtt);
         for (int i = 0; i < 3; i++) { p_draw_idx *di = put(&s, OP_DRAW_IDX, sizeof *di); di->prim = 4; di->itype = 1; di->instances = 1; di->ibuf = base + 3 * PG; di->ind = ind + (uint64_t)i * 20; }
         end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK); g_dd_on = 0;
+        rp_perf_take(pf);
+        CHECK(pf[RP_PERF_BI_OFF] == (k == 1 ? 2u : 0u));
+        CHECK(pf[RP_PERF_BINST_CUT] == (uint64_t)(cases[k].passes - 1));
         const int singles = cases[k].hoist == 2 ? 0 : cases[k].copies;
         const uint32_t want_st = cases[k].calls ? (3u & ~cases[k].unread) : 0;
         if (g_gdraws - d0 != 3 || g_ncopy4 - c0 != cases[k].copies || g_npd - p0 != cases[k].passes || g_ncopyv - v0 != cases[k].calls || g_ncopy1 - s0 != singles || g_copyv_stages != want_st) {
@@ -6730,6 +10020,10 @@ static void t_draw_ind_binst(void) {
         }
         const uint64_t ro[3] = {4 * PG, 4 * PG + 20, 4 * PG + 40}; const int md[3] = {0, 0, 0};
         const uint8_t need = (uint8_t)(3u & ~cases[k].unread);
+        CHECK(g_binst_events[0] == (g_flag_binst_unread_diag ? 3u : 0u));
+        CHECK(g_binst_events[1] == (g_flag_binst_unread_diag ? (unsigned)(cases[k].passes - 1) : 0u));
+        CHECK(g_binst_stages[0] == (g_flag_binst_unread_diag ? need : 0u));
+        CHECK(g_binst_stages[1] == (g_binst_events[1] ? need : 0u) && !g_binst_bad_class);
         if (!binst_slices_ok(3, need, ro, md, cases[k].what)) CHECK(0);
     }
     // 批量拷的边界（开关缺省）：每段 3 笔间接绘制的记录 i 在 ind + 20 i，两阶段都要拷
@@ -6739,6 +10033,9 @@ static void t_draw_ind_binst(void) {
         { 2, 2, 10, 2, {0, 1, 1}, "a main-stream mirror write while draw 0 records: the hoisted table is dropped, draw 1 cuts and copies draws 1-2 again" },
     };
     for (size_t k = 0; k < sizeof edge / sizeof edge[0]; k++) {
+        g_flag_binst_grow = 1;
+        g_flag_binst_cut_diag = 1;
+        rp_perf_take(pf);
         g_flag_binst_hoist = -1; rp_draw_reset();
         g_fprog.binst_unread = 0; g_arena_used = 0;
         int c0 = g_ncopy4, p0 = g_npd, d0 = g_gdraws, v0 = g_ncopyv; g_nc4 = g_ndd = 0; g_dd_on = 1; g_hz_bump_at = edge[k].kind == 2 ? 0 : -1;
@@ -6757,6 +10054,16 @@ static void t_draw_ind_binst(void) {
             p_draw_idx *di = put(&s, OP_DRAW_IDX, sizeof *di); di->prim = 4; di->itype = 1; di->instances = 1; di->ibuf = base + 3 * PG; di->ind = ind + (uint64_t)i * 20;
         }
         end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK); g_dd_on = 0; g_hz_bump_at = -1;
+        rp_perf_take(pf);
+        uint64_t reasons = 0;
+        for (int id = RP_PERF_BI_EMPTY; id <= RP_PERF_BI_OFF; id++) reasons += pf[id];
+        CHECK(reasons == pf[RP_PERF_BINST_CUT] && reasons == (uint64_t)(edge[k].passes - 1));
+        CHECK(pf[RP_PERF_BI_REBUILT] == reasons && pf[RP_PERF_BI_REBUILD_MISS] == 0);
+        if (edge[k].kind == 1) {
+            CHECK(pf[RP_PERF_BI_ABSENT] == 1 && pf[RP_PERF_BI_MISS_OP + OP_UPDATE_UB] == 1);
+            CHECK(pf[RP_PERF_BI_STOP_OP + OP_UPDATE_UB] == 1);
+        }
+        if (edge[k].kind == 2) CHECK(pf[RP_PERF_BI_WGEN] == 1);
         const int pre = edge[k].kind == 0;
         if (g_gdraws - d0 != 3 + pre || g_ncopy4 - c0 != edge[k].copies || g_npd - p0 != edge[k].passes || g_ncopyv - v0 != edge[k].calls) {
             printf("  %s: draws %d copies %d passes %d multi-region calls %d (expect %d / %d / %d / %d)\n", edge[k].what, g_gdraws - d0, g_ncopy4 - c0, g_npd - p0, g_ncopyv - v0, 3 + pre, edge[k].copies, edge[k].passes, edge[k].calls);
@@ -6766,6 +10073,9 @@ static void t_draw_ind_binst(void) {
         const uint64_t ro[3] = {4 * PG, 4 * PG + 20, 4 * PG + 40};
         if (!binst_slices_ok(3, 3, ro, edge[k].min_draw, edge[k].what)) CHECK(0);
     }
+    binst_diag_limits(&rtt, base, ind);
+    binst_pre_resolve_abc(&rtt);
+    g_flag_binst_cut_diag = 0;
     g_flag_binst_hoist = -1; rp_draw_reset();
     g_fprog = saved;
 }
@@ -6904,26 +10214,92 @@ static void mirror_draw_at(stream *s, uint64_t addr) {
     q_draw(s);
 }
 
+static uint64_t span_diag_field(const char *source, const char *field) {
+    char key[48];
+    snprintf(key, sizeof key, " %s_%s=", source, field);
+    const char *value = strstr(g_span_diag_line, key);
+    return value ? strtoull(value + strlen(key), NULL, 10) : UINT64_MAX;
+}
+static void check_span_diag(const char *source, const char *outcome, uint64_t segments, uint64_t bytes) {
+    static const char *const fields[] = {
+        "ok", "version", "land_table", "exact_overlap", "exact_overflow",
+        "unknown", "cpu_land_or_gw", "scan_limit", "no_cpu", "pre_fail",
+    };
+    const int selected = outcome != NULL;
+    CHECK(span_diag_field(source, "attempt") == (uint64_t)selected);
+    for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++)
+        CHECK(span_diag_field(source, fields[i]) == (uint64_t)(selected && !strcmp(outcome, fields[i])));
+    CHECK(span_diag_field(source, "cpu_segments") == segments);
+    CHECK(span_diag_field(source, "cpu_bytes") == bytes);
+}
 static void t_mirror_disjoint(void) {
-    enum { DEFAULT_OFF, GAP, OVERLAP, PENDING, UNKNOWN, ALIAS, OVERFLOW, REMAP, PRE_OOM, NCASE };
-    static const char *const names[NCASE] = {"default", "gap", "overlap", "pending", "unknown", "alias", "overflow", "remap", "pre-oom"};
+    enum { DEFAULT_OFF, GAP, OVERLAP, PENDING, UNKNOWN, ALIAS, OVERFLOW, REMAP, PRE_OOM,
+           EXACT_GROWN_GAP, EXACT_GROWN_HIT, EXACT_PENDING_GAP, EXACT_PENDING_HIT,
+           EXACT_COARSE_GAP, EXACT_COARSE_HIT, EXACT_ATOM, EXACT_UNKNOWN, EXACT_PRE_OOM,
+           SPAN_PENDING, SPAN_READ, SPAN_ATOM, SPAN_PRE_OOM,
+#ifdef S2A_GPU_LAND_TEST
+           EXACT_LANDING_GAP, EXACT_LANDING_HIT, SPAN_LANDING, SPAN_LANDING_READ,
+#endif
+           NCASE };
+    static const char *const names[NCASE] = {
+        "default", "gap", "overlap", "pending", "unknown", "alias", "overflow", "remap", "pre-oom",
+        "exact-grown-gap", "exact-grown-hit", "exact-pending-gap", "exact-pending-hit",
+        "exact-coarse-gap", "exact-coarse-hit", "exact-atom-hit", "exact-unknown", "exact-pre-oom",
+        "span-pending", "span-read", "span-atom", "span-pre-oom",
+#ifdef S2A_GPU_LAND_TEST
+        "exact-landing-gap", "exact-landing-hit", "span-landing", "span-landing-read",
+#endif
+    };
     const int old_split = rp_split_draws;
     for (int log = 0; log <= (g_dirtylog_dflt != 0); log++) for (int kind = DEFAULT_OFF; kind < NCASE; kind++) {
         pass_fresh(); g_pg_tracked = 1; g_buf_cpu_auto = 1; g_flag_buf_dirtylog = log;
         g_log_fake_on = log; g_log_fake_bad = 0; g_log_head = 0; g_log_ident++;
         memset(g_log_unarmed, 0, sizeof g_log_unarmed);
-        g_flag_mirror_disjoint = kind == DEFAULT_OFF ? -1 : 1; rp_split_draws = 0;
+        g_flag_mirror_disjoint = kind == DEFAULT_OFF ? -1 : 1;
+        g_flag_mirror_exact_guard = kind >= EXACT_GROWN_GAP;
+        g_flag_mirror_span_hoist = kind == SPAN_PENDING || kind == SPAN_READ ||
+                                  kind == SPAN_ATOM || kind == SPAN_PRE_OOM;
+        rp_split_draws = 0;
         g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
         memset(g_block_mem, 0x11, BLOCK_TEST_PAGES * PG); memset(g_block_gen, 0, sizeof g_block_gen);
         g_dirty_now = 100; ++g_dirty_map; g_block_unreliable = 0;
-        const uint64_t base = (uint64_t)(uintptr_t)g_block_mem;
-        const uint64_t target = base + 3 * PG;
-        nvn_be_pool_add(g_block_mem, BLOCK_TEST_PAGES * PG);
+        // A host page boundary can fall inside a mirror's cache atom because
+        // the mirror starts at the pool base, which need not be page aligned.
+        const int atom = kind == EXACT_ATOM || kind == SPAN_ATOM;
+        const uint64_t skew = atom ? 16 : 0;
+        void *const pool = g_block_mem + skew;
+        const uint64_t base = (uintptr_t)pool;
+        const uint64_t target = (uintptr_t)g_block_mem + 3 * PG;
+        const uint64_t target_off = target - base;
+        nvn_be_pool_add(pool, BLOCK_TEST_PAGES * PG - skew);
+        g_mirror_fixture = g_flag_land_upload_versions = atom;
         // The small pool overlaps the upload, but cannot satisfy the draw's entire binding.
         if (kind == ALIAS) nvn_be_pool_add(g_block_mem + 3 * PG + 160, 16);
+        int landing = 0, landing_overlap = 0;
+#ifdef S2A_GPU_LAND_TEST
+        landing = kind == EXACT_LANDING_GAP || kind == EXACT_LANDING_HIT ||
+                  kind == SPAN_LANDING || kind == SPAN_LANDING_READ;
+        landing_overlap = landing && kind != EXACT_LANDING_GAP;
+        if (kind == SPAN_LANDING || kind == SPAN_LANDING_READ) g_flag_mirror_span_hoist = 1;
+#endif
+        uint64_t key = 0, pending = 0;
+        const int pending_overlap = kind == EXACT_PENDING_HIT || kind == SPAN_PENDING ||
+                                    kind == SPAN_READ || kind == SPAN_PRE_OOM || landing_overlap;
+        const int two_cpu_spans = kind == SPAN_READ;   // 首段已拒，后段仍须按实际录制完整计账
+        const uint64_t first_upload = two_cpu_spans ? PG / 2 : pending_overlap ? PG - 16 : PG;
+        const int coarse = kind == EXACT_COARSE_GAP || kind == EXACT_COARSE_HIT;
+        const uint64_t warm_bytes = kind == EXACT_COARSE_GAP ? 20 * PG : 8 * PG;
         nvn_gpu_buf b = NULL;
-        nvn_be_sub_begin(); CHECK(rp_buf_resolve(&g_fake_cmd, base, 8 * PG, &b, NULL) && b && b->cpu);
+        nvn_be_sub_begin(); CHECK(rp_buf_resolve(&g_fake_cmd, base, warm_bytes, &b, NULL) && b && b->cpu);
         stream warm = {0}; q_env(&warm); q_draw(&warm); end(&warm); nvn_be_exec(warm.b);
+        if (kind == EXACT_PENDING_GAP || pending_overlap || landing) {
+            // Keep an earlier submission's write outstanding (or land it via
+            // the paused callback below). The current range union cannot see it.
+            // Test adjacency and an overlap outside the new draw's binding.
+            const uint64_t write_at = target + first_upload;
+            pending = rp_buf_gpu_write_note(write_at, 16, &key);
+            CHECK(pending != 0);
+        }
         nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
 
         g_order_active = 1; g_order_seg = g_order_n = g_order_overflow = 0; g_order_vbuf = NULL;
@@ -6933,35 +10309,124 @@ static void t_mirror_disjoint(void) {
         p_bind_vstream *vs = put(&first, OP_BIND_VSTREAM, sizeof *vs); vs->n = 1; vs->st[0].stride = 16;
         mirror_draw_at(&first, base);
         mirror_draw_at(&first, base + 6 * PG);   // 页桶里的包络覆盖第 3 页，实际两段读取都不接触它
-        if (kind == OVERLAP) mirror_draw_at(&first, target);   // 同一页的另一段，仍被随整页上传覆盖
+        int overlap = kind == OVERLAP || kind == SPAN_READ;
+#ifdef S2A_GPU_LAND_TEST
+        overlap |= kind == SPAN_LANDING_READ;
+#endif
+        if (overlap) mirror_draw_at(&first, target);   // 同一页的另一段，仍被随整页上传覆盖
         end(&first); nvn_be_exec(first.b);
         CHECK(rp_pass_is_open());
-        uint64_t key = 0, pending = 0;
-        if (kind == PENDING) {
-            pending = rp_buf_gpu_write_note(base + 5 * PG, 16, &key);
+        if (kind == PENDING || atom) {
+            // Use the actual versioned noncoherent fixture. Record the adjacent
+            // write once this submit has chosen its bank, so the classifier
+            // sees the shared atom without forcing a new bank at submit start.
+            const uint64_t write_at = atom ? target + PG : base + 5 * PG;
+            pending = rp_buf_gpu_write_note(write_at, 16, &key);
             CHECK(pending != 0);
         }
-        if (kind == UNKNOWN) CHECK(!rp_buf_resolve(&g_fake_cmd, 1, 16, &b, NULL));
-        if (kind == OVERFLOW) {
-            for (int i = 0; i < 80; i++) CHECK(rp_buf_resolve(&g_fake_cmd, base + PG + 2 * (uint64_t)i, 1, &b, NULL));
+        if (kind == UNKNOWN || kind == EXACT_UNKNOWN) CHECK(!rp_buf_resolve(&g_fake_cmd, 1, 16, &b, NULL));
+        if (kind == OVERFLOW || kind == EXACT_GROWN_GAP || kind == EXACT_GROWN_HIT) {
+            // Two separated clusters span the target page but leave it untouched.
+            // Their union still exceeds the original capacity. Add the overlap last.
+            for (unsigned i = 0; i < 40; i++) {
+                CHECK(rp_buf_resolve(&g_fake_cmd, base + PG + 2 * i, 1, &b, NULL));
+                CHECK(rp_buf_resolve(&g_fake_cmd, base + 5 * PG + 2 * i, 1, &b, NULL));
+            }
+            if (kind == EXACT_GROWN_HIT) CHECK(rp_buf_resolve(&g_fake_cmd, target + PG - 1, 1, &b, NULL));
+        }
+        if (coarse) {
+            // Force spilled intervals onto either the target's 64 KiB block
+            // or the next one. Keep every recorded byte outside the upload.
+            const uint64_t cluster = base + (kind == EXACT_COARSE_HIT ? 4 * PG : 16 * PG);
+            int ok = 1;
+            for (unsigned i = 0; i < 4200 && ok; i++)
+                ok = rp_buf_resolve(&g_fake_cmd, cluster + 2 * i, 1, &b, NULL);
+            CHECK(ok);
         }
         if (kind == REMAP) ++g_dirty_map;
-        g_pre_fail_once = kind == PRE_OOM;
+        g_pre_fail_once = kind == PRE_OOM || kind == EXACT_PRE_OOM || kind == SPAN_PRE_OOM;
         fake_log_write(3, 0x22);
+#ifdef S2A_GPU_LAND_TEST
+        pthread_t landing_thread;
+        struct land_args land = {key, pending};
+        if (landing) {
+            g_land_pause = 1; g_land_half = g_land_resume = 0;
+            if (pthread_create(&landing_thread, NULL, land_thread, &land) != 0) {
+                CHECK(0 && "start landing thread");
+                return;
+            }
+            pthread_mutex_lock(&g_land_mu);
+            while (!g_land_half) pthread_cond_wait(&g_land_cv, &g_land_mu);
+            pthread_mutex_unlock(&g_land_mu);
+        }
+#endif
         g_nbw = 0;
         uint64_t perf[RP_PERF_N]; rp_perf_take(perf);
         const int before = g_npd;
+        g_span_diag_lines = 0;
         stream next = {0}; mirror_draw_at(&next, target + 128); end(&next); nvn_be_exec(next.b);
         rp_perf_take(perf);
+        CHECK(g_span_diag_lines == 0);  // 每笔只记数，上屏窗口才打印
+        rp_buf_land_diag_log(1);
+        CHECK(g_span_diag_lines == g_flag_mirror_span_hoist);
+        if (g_flag_mirror_span_hoist && g_span_diag_lines == 1) {
+            const char *outcome = kind == SPAN_PRE_OOM ? "pre_fail" : atom ? "version" :
+                                  overlap ? "exact_overlap" : "ok";
+            const uint64_t cpu_bytes = pending_overlap ? PG - 16 : PG;
+            check_span_diag("gw", landing ? NULL : outcome, landing ? 0 : 1 + two_cpu_spans,
+                            landing ? 0 : cpu_bytes);
+            check_span_diag("land", landing ? outcome : NULL, landing, landing ? cpu_bytes : 0);
+            printf("mirror log=%d %s: %s\n", log, names[kind], g_span_diag_line);
+            rp_buf_land_diag_log(1);
+            CHECK(g_span_diag_lines == 2);
+            check_span_diag("gw", NULL, 0, 0);
+            check_span_diag("land", NULL, 0, 0);
+        }
         const int passes = g_npd - before;
-        const int pre = g_nbw == 1 && g_bw[0].pre;
-        CHECK(g_nbw == 1 && g_bw[0].off == 3 * PG && g_bw[0].len == PG);
-        CHECK(perf[RP_PERF_MIRROR_HOIST] == (kind == GAP));
-        CHECK(perf[RP_PERF_MIRROR_OVERLAP] == (kind == OVERLAP));
-        CHECK(perf[RP_PERF_MIRROR_FALLBACK] == (kind >= PENDING));
-        CHECK(perf[RP_PERF_P_CUT_XFER] == (kind != GAP));
+        const int pre = g_nbw == 1 + two_cpu_spans && g_bw[0].pre;
+        const int clipped = g_flag_mirror_span_hoist &&
+                            (kind == SPAN_PENDING || (landing && landing_overlap && !overlap));
+        const int hoisted = kind == GAP || kind == EXACT_GROWN_GAP || kind == EXACT_PENDING_GAP ||
+                            kind == EXACT_COARSE_GAP || (landing && !landing_overlap) || clipped;
+        const int known_overlap = kind == OVERLAP || kind == EXACT_GROWN_HIT;
+        const int gw_fb = kind == EXACT_PENDING_HIT || atom || kind == SPAN_READ;
+        const int land_fb = landing_overlap && !clipped;
+        CHECK(g_nbw == 1 + two_cpu_spans && g_bw[0].off == target_off && g_bw[0].len == first_upload);
+        if (two_cpu_spans)
+            CHECK(g_bw[1].off == target_off + PG / 2 + 16 && g_bw[1].len == PG / 2 - 16 && !g_bw[1].pre);
+        CHECK(perf[RP_PERF_MIRROR_HOIST] == (uint64_t)hoisted);
+        CHECK(perf[RP_PERF_MIRROR_OVERLAP] == (uint64_t)known_overlap);
+        CHECK(perf[RP_PERF_MIRROR_FALLBACK] ==
+              ((kind >= PENDING && kind <= PRE_OOM) || gw_fb || land_fb ||
+               kind == EXACT_COARSE_HIT || kind == EXACT_UNKNOWN || kind == EXACT_PRE_OOM || kind == SPAN_PRE_OOM));
+        CHECK(perf[RP_PERF_MIRROR_FB_GW] == (uint64_t)gw_fb);
+        CHECK(perf[RP_PERF_MIRROR_FB_LAND] == (uint64_t)land_fb);
+        CHECK(perf[RP_PERF_MIRROR_FB_OVERFLOW] == (kind == EXACT_COARSE_HIT));
+        CHECK(perf[RP_PERF_MIRROR_FB_UNKNOWN] == (kind == EXACT_UNKNOWN));
+        CHECK(perf[RP_PERF_MIRROR_FB_OTHER] == (kind == EXACT_PRE_OOM || kind == SPAN_PRE_OOM));
+        CHECK(perf[RP_PERF_MIRROR_SPAN_GW] == (kind == SPAN_PENDING));
+        CHECK(perf[RP_PERF_MIRROR_SPAN_LAND] == (clipped && landing));
+        CHECK(perf[RP_PERF_P_CUT_XFER] == !hoisted);
+#ifdef S2A_GPU_LAND_TEST
+        if (landing) {
+            pthread_mutex_lock(&g_land_mu);
+            g_land_resume = 1; pthread_cond_broadcast(&g_land_cv);
+            pthread_mutex_unlock(&g_land_mu);
+            CHECK(pthread_join(landing_thread, NULL) == 0);
+            g_land_pause = 0; pending = 0;
+        }
+#endif
         if (kind == GAP) CHECK((perf[RP_PERF_BUF_LOG_EV] != 0) == log);
         CHECK(!g_pre_fail_once); g_pre_fail_once = 0;
+        const int twice = kind == EXACT_GROWN_GAP;
+        if (twice) {
+            fake_log_write(3, 0x33);
+            g_nbw = 0;
+            stream last = {0}; mirror_draw_at(&last, target + 256); end(&last); nvn_be_exec(last.b);
+            rp_perf_take(perf);
+            CHECK(g_nbw == 1 && !g_bw[0].pre && g_bw[0].off == 3 * PG && g_bw[0].len == PG);
+            CHECK(perf[RP_PERF_MIRROR_OVERLAP] == 1 && perf[RP_PERF_P_CUT_XFER] == 1);
+        }
         nvn_be_sub_commit();
         int draws = 0;
         uint8_t observed[4] = {0};
@@ -6969,27 +10434,45 @@ static void t_mirror_disjoint(void) {
             if (g_order_ev[i].pre != pre_pass) continue;
             nvn_gpu_buf buf = g_order_ev[i].buf;
             const uint64_t off = g_order_ev[i].off;
-            if (!buf || !buf->cpu || off >= buf->bytes) { g_order_overflow++; continue; }
+            uint8_t *gpu = buf ? (buf->device ? buf->device : buf->cpu) : NULL;
+            if (!gpu || off >= buf->bytes) { g_order_overflow++; continue; }
             if (g_order_ev[i].draw) {
-                if (draws < 4) observed[draws] = buf->cpu[off];
+                if (draws < 4) observed[draws] = gpu[off];
                 draws++;
             } else if (g_order_ev[i].len <= buf->bytes - off) {
-                memcpy(buf->cpu + off, g_order_ev[i].data, (size_t)g_order_ev[i].len);
+                memcpy(gpu + off, g_order_ev[i].data, (size_t)g_order_ev[i].len);
             } else g_order_overflow++;
         }
-        const int overlap = kind == OVERLAP;
         printf("mirror log=%d %s: pre=%d reopened=%d draw bytes=%02x/%02x/%02x/%02x\n",
                log, names[kind], pre, passes, observed[0], observed[1], observed[2], observed[3]);
-        CHECK(pre == (kind == GAP) && passes == (kind != GAP));
-        CHECK(g_order_seg == 1 && g_order_overflow == 0 && draws == 3 + overlap);
+        CHECK(pre == hoisted && passes == !hoisted);
+        CHECK(g_order_seg == 1 && g_order_overflow == 0 && draws == 3 + overlap + twice);
         CHECK(observed[0] == 0x11 && observed[1] == 0x11 && observed[2 + overlap] == 0x22);
         CHECK(!overlap || observed[2] == 0x11);
+        CHECK(!twice || observed[3] == 0x33);
         g_order_active = 0; fake_complete(NVN_GPU_DONE_OK);
         if (pending) rp_buf_gpu_write_land(key, pending, 0);   // 用例只登记在途状态，收尾撤掉
+        if (kind == EXACT_COARSE_HIT) {
+            // In the next guest submit neither the exact fragments nor the
+            // spilled bits can force a split on the same mirror.
+            nvn_be_sub_begin();
+            nvn_be_exec(first.b);
+            fake_log_write(3, 0x44);
+            rp_perf_take(perf);
+            g_nbw = 0;
+            nvn_be_exec(next.b);
+            rp_perf_take(perf);
+            CHECK(g_nbw == 1 && g_bw[0].pre && g_bw[0].head[0] == 0x44);
+            CHECK(perf[RP_PERF_MIRROR_HOIST] == 1 && perf[RP_PERF_MIRROR_FB_OVERFLOW] == 0);
+            nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        }
         if (kind == ALIAS) nvn_be_pool_del(g_block_mem + 3 * PG + 160);
-        nvn_be_pool_del(g_block_mem); g_block_mem = NULL; pass_fresh();
+        nvn_be_pool_del(pool); g_block_mem = NULL; pass_fresh();
     }
     g_buf_cpu_auto = 0; g_log_fake_on = 0; g_flag_buf_dirtylog = g_dirtylog_dflt; g_flag_mirror_disjoint = -1;
+    g_flag_mirror_exact_guard = 0;
+    g_flag_mirror_span_hoist = 0;
+    g_mirror_fixture = g_flag_land_upload_versions = 0;
     rp_split_draws = old_split;
 }
 
@@ -6997,7 +10480,7 @@ static void t_draw(void) {   // 绘制：状态在绘制时才变成后端的管
     pass_fresh(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; memset(g_pmem, 0, sizeof g_pmem); g_arena_used = 0;
     g_pipe_gets = g_set_pipes = g_set_dyns = g_gdraws = g_nvb = g_resolves = g_resolve_rc = 0; memset(g_nfb, 0, sizeof g_nfb);
     uint64_t base = (uint64_t)(uintptr_t)g_pmem; nvn_be_pool_add(g_pmem, sizeof g_pmem);
-    memset(&g_fprog, 0, sizeof g_fprog); for (int st = 0; st < RP_PROG_STAGES; ++st) for (int i = 0; i < RP_PROG_ENT_MAX; ++i) g_fprog.ent[st][i].src_reg2 = UINT16_MAX; g_fprog.sh[0] = &g_fsh[0]; g_fprog.sh[1] = &g_fsh[1]; g_fprog.support_bytes = 2608; g_fprog.attr_mask = 1; g_fprog.color_out_mask = 0xffffffffu;
+    memset(&g_fprog, 0, sizeof g_fprog); for (int st = 0; st < RP_PROG_INLINE_STAGES; ++st) for (int i = 0; i < RP_PROG_ENT_MAX; ++i) g_fprog.ent[st][i].src_reg2 = UINT16_MAX; g_fprog.sh[0] = &g_fsh[0]; g_fprog.sh[1] = &g_fsh[1]; g_fprog.support_bytes = 2608; g_fprog.attr_mask = 1; g_fprog.color_out_mask = 0xffffffffu;
     g_fprog.nent[0] = 2; g_fprog.ent[0][0].cls = NVN_GPU_RES_UBO; g_fprog.ent[0][0].src_kind = NVN_RB_SUPPORT;
     g_fprog.ent[0][1].cls = NVN_GPU_RES_UBO; g_fprog.ent[0][1].src_kind = NVN_RB_CBUF; g_fprog.ent[0][1].src_reg = 2;
     g_fprog.nent[1] = 1; g_fprog.ent[1][0].cls = NVN_GPU_RES_TEX_SAMP; g_fprog.ent[1][0].src_kind = NVN_RB_TEX; g_fprog.ent[1][0].src_reg = 5;
@@ -7161,12 +10644,16 @@ static void t_draw(void) {   // 绘制：状态在绘制时才变成后端的管
       s2a_nvn_rast_flip = 1; }
     // 裁剪矩形夹到目标（64×36）内；整个在目标外的不发绘制；深度夹取进管线描述；「y 取反」的视口重排 = 视口上下翻
     { stream c1 = {0}; p_scissor *sc1 = put(&c1, OP_SCISSOR, sizeof *sc1); sc1->x = -5; sc1->y = -6; sc1->w = 20; sc1->h = 100;
+      float width = 5.0f;
+      CHECK(g_last_dyn.line_width == 1.0f);
+      put_state(&c1, NVN_BIND_LINE_WIDTH, &width, sizeof width);
       p_depth_clamp *dc = put(&c1, OP_DEPTH_CLAMP, sizeof *dc); dc->on = 1;
       p_vp_swizzle *vsw = put(&c1, OP_VP_SWIZZLE, sizeof *vsw); vsw->first = 0; vsw->n = 1; vsw->sw[0][1] = 1;      // 四个字节 0,1,0,0 = 0x100
       di = put(&c1, OP_DRAW_IDX, sizeof *di); di->prim = 4; di->itype = 1; di->count = 3; di->ibuf = base + 3 * PG; end(&c1);
       int g2 = g_gdraws; submit1(&c1); fake_complete(NVN_GPU_DONE_OK);
       CHECK(g_gdraws == g2 + 1 && g_last_dyn.has_sc && g_last_dyn.sc[0] == 0 && g_last_dyn.sc[1] == 0 && g_last_dyn.sc[2] == 15 && g_last_dyn.sc[3] == 36);
       CHECK(g_last_pdesc.depth_clamp == 1 && g_last_dyn.depth_clamp == 1);
+      CHECK(g_last_dyn.line_width == 5.0f);
       CHECK(g_last_dyn.vp[0][1] == 36 && g_last_dyn.vp[0][3] == -36 && nvn_unimpl_count("gpu", "viewport_swizzle") == 0);   // 视口原是 0,0 64×36
       stream c2 = {0}; sc1 = put(&c2, OP_SCISSOR, sizeof *sc1); sc1->x = 64; sc1->y = 0; sc1->w = 10; sc1->h = 10;
       di = put(&c2, OP_DRAW_IDX, sizeof *di); di->prim = 4; di->itype = 1; di->count = 3; di->ibuf = base + 3 * PG;
@@ -7188,7 +10675,7 @@ static void t_bind_reuse(void) {   // 按脏位少发绑定：没变的阶段不
     pass_fresh(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; memset(g_pmem, 0, sizeof g_pmem); g_arena_used = 0;
     g_gdraws = g_resolve_rc = 0; memset(g_nfb, 0, sizeof g_nfb);
     uint64_t base = (uint64_t)(uintptr_t)g_pmem; nvn_be_pool_add(g_pmem, sizeof g_pmem);
-    memset(&g_fprog, 0, sizeof g_fprog); for (int st = 0; st < RP_PROG_STAGES; ++st) for (int i = 0; i < RP_PROG_ENT_MAX; ++i) g_fprog.ent[st][i].src_reg2 = UINT16_MAX; g_fprog.sh[0] = &g_fsh[0]; g_fprog.sh[1] = &g_fsh[1]; g_fprog.support_bytes = 2608; g_fprog.attr_mask = 1; g_fprog.color_out_mask = 0xffffffffu;
+    memset(&g_fprog, 0, sizeof g_fprog); for (int st = 0; st < RP_PROG_INLINE_STAGES; ++st) for (int i = 0; i < RP_PROG_ENT_MAX; ++i) g_fprog.ent[st][i].src_reg2 = UINT16_MAX; g_fprog.sh[0] = &g_fsh[0]; g_fprog.sh[1] = &g_fsh[1]; g_fprog.support_bytes = 2608; g_fprog.attr_mask = 1; g_fprog.color_out_mask = 0xffffffffu;
     g_fprog.nent[0] = 2; g_fprog.ent[0][0].cls = NVN_GPU_RES_UBO; g_fprog.ent[0][0].src_kind = NVN_RB_SUPPORT;
     g_fprog.ent[0][1].cls = NVN_GPU_RES_UBO; g_fprog.ent[0][1].src_kind = NVN_RB_CBUF; g_fprog.ent[0][1].src_reg = 2;
     g_fprog.nent[1] = 1; g_fprog.ent[1][0].cls = NVN_GPU_RES_TEX_SAMP; g_fprog.ent[1][0].src_kind = NVN_RB_TEX; g_fprog.ent[1][0].src_reg = 5;
@@ -8328,8 +11815,109 @@ static void t_graphics_cbuf_prep_before_pass(void) {
     g_snap_prog = NULL; pass_fresh();
 }
 
+static void t_mesh_emu(void) {
+    static struct nvn_gpu_shader_s sh_tc = {101}, sh_mc = {102}, sh_mv = {103}, sh_fs = {104};
+    uint32_t saved_extra = g_caps_extra;
+    // 1) 无 NVN_GPU_CAP_MESH_EMU 能力位：必须明确报红跳过，零绘制零辅助核调用
+    g_caps_extra = 0;
+    pass_fresh(); nvn_unimpl_reset();
+    g_nmxe_ops = 0; g_ndisp = 0; g_gdraws = 0; g_red_lines = 0; g_mresolves = 0; g_mresolve_rc = 0;
+    memset(&g_mprog, 0, sizeof g_mprog);
+    g_mprog.task_cs.sh[0] = &sh_tc; g_mprog.task_cs.is_compute = 1;
+    g_mprog.task_cs.nent[0] = 2;
+    g_mprog.task_cs.ent[0][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_SSBO, .src_kind = NVN_RB_MESH_EMU, .count = 1, .access = NVN_GPU_ACC_RW};
+    g_mprog.task_cs.ent[0][1] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_UBO, .src_kind = NVN_RB_MESH_FIRST, .count = 1, .access = NVN_GPU_ACC_R};
+    g_mprog.mesh_cs.sh[0] = &sh_mc; g_mprog.mesh_cs.is_compute = 1;
+    g_mprog.mesh_cs.nent[0] = 2;
+    g_mprog.mesh_cs.ent[0][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_SSBO, .src_kind = NVN_RB_MESH_EMU, .count = 1, .access = NVN_GPU_ACC_RW};
+    g_mprog.mesh_cs.ent[0][1] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_UBO, .src_kind = NVN_RB_MESH_FIRST, .count = 1, .access = NVN_GPU_ACC_R};
+    g_mprog.raster.sh[0] = &sh_mv; g_mprog.raster.sh[1] = &sh_fs; g_mprog.raster.color_out_mask = 0xf;
+    g_mprog.raster.nent[0] = 1;
+    g_mprog.raster.ent[0][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_SSBO, .src_kind = NVN_RB_MESH_VBO, .count = 1, .access = NVN_GPU_ACC_R};
+    g_mprog.task_threads = 32; g_mprog.mesh_threads = 32; g_mprog.max_vertices = 4; g_mprog.max_primitives = 2;
+    g_mprog.task_payload_bytes = 16; g_mprog.vertex_stride = 16; g_mprog.mesh_wants_task = 0;
+
+    g_arena_used = 0;
+    stream s = {0}; q_env(&s);
+    p_draw *d = put(&s, OP_DRAW, sizeof *d); d->prim = DM_PRIM_MESH_TASKS; d->first = 2; d->count = 3;
+    end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == 0 && g_ndisp == 0 && g_nmxe_ops == 0 && g_red_lines > 0);
+    CHECK(nvn_unimpl_count("mesh", "mesh_emu_unsupported") == 1);
+
+    // 2) 开启能力位：直接 mesh-only（first=2, count=3）→ 直接派发 3 组网格计算核 → compute_to_graphics → 间接索引绘制
+    g_caps_extra = NVN_GPU_CAP_MESH_EMU;
+    pass_fresh(); nvn_unimpl_reset();
+    g_arena_used = 0; g_nmxe_ops = 0; g_ndisp = 0; g_gdraws = 0; g_compute_read_barriers = 0;
+    s = (stream){0}; q_env(&s);
+    d = put(&s, OP_DRAW, sizeof *d); d->prim = DM_PRIM_MESH_TASKS; d->first = 2; d->count = 3;
+    end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_nmxe_ops == 0 && g_ndisp == 1 && g_disp[0] == 3 && g_disp_ind == NULL);
+    CHECK(g_compute_read_barriers == 1 && g_gdraws == 1 && g_last_da.prim == 4 && g_last_da.itype == 2 && g_last_da.ind != NULL);
+
+    // 3) 直接 task + mesh（first=1, count=2）→ task 直接派发 2 组 → SCAN → mesh 间接派发 → 间接索引绘制
+    g_mprog.mesh_wants_task = 1;
+    g_arena_used = 0; g_nmxe_ops = 0; g_ndisp = 0; g_gdraws = 0; g_compute_read_barriers = 0;
+    s = (stream){0}; q_env(&s);
+    d = put(&s, OP_DRAW, sizeof *d); d->prim = DM_PRIM_MESH_TASKS; d->first = 1; d->count = 2;
+    end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_nmxe_ops == 1 && g_mxe_ops[0].op == NVN_GPU_MESH_EMU_SCAN && g_mxe_ops[0].in_pass == 0);
+    CHECK(g_ndisp == 2 && g_disp_ind != NULL && g_compute_read_barriers == 1 && g_gdraws == 1);
+
+    // 4) 间接 task + mesh（dr->ind 指向池内地址）→ TCLAMP → task 间接 → SCAN → mesh 间接 → 间接索引绘制
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    g_arena_used = 0; g_nmxe_ops = 0; g_ndisp = 0; g_gdraws = 0; g_compute_read_barriers = 0;
+    s = (stream){0}; q_env(&s);
+    d = put(&s, OP_DRAW, sizeof *d); d->prim = DM_PRIM_MESH_TASKS; d->ind = (uint64_t)(uintptr_t)g_pmem + 272u;
+    end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_nmxe_ops == 2 && g_mxe_ops[0].op == NVN_GPU_MESH_EMU_TCLAMP && g_mxe_ops[1].op == NVN_GPU_MESH_EMU_SCAN);
+    CHECK(g_mxe_ops[0].ind != NULL && g_mxe_ops[0].ind_off == 272u && g_ndisp == 2 && g_gdraws == 1);
+
+    // 5) 间接 mesh-only → MONLY → mesh 间接 → 间接索引绘制
+    g_mprog.mesh_wants_task = 0;
+    g_arena_used = 0; g_nmxe_ops = 0; g_ndisp = 0; g_gdraws = 0;
+    s = (stream){0}; q_env(&s);
+    d = put(&s, OP_DRAW, sizeof *d); d->prim = DM_PRIM_MESH_TASKS; d->ind = (uint64_t)(uintptr_t)g_pmem + 272u;
+    end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_nmxe_ops == 1 && g_mxe_ops[0].op == NVN_GPU_MESH_EMU_MONLY && g_ndisp == 1 && g_gdraws == 1);
+
+    // 6) 超限额负对照：每项均须 0 绘制、0 派发、精确具名记账并报红
+    const struct { const char *why; uint32_t mv, mp, mt, pay; uint8_t spill, want_t; int no_t; } negs[] = {
+        {"mesh_max_vertices_over_limit", 300, 64, 32, 64, 0, 0, 0},
+        {"mesh_max_primitives_over_limit", 64, 600, 32, 64, 0, 0, 0},
+        {"mesh_threads_over_limit", 64, 64, 2048, 64, 0, 0, 0},
+        {"mesh_payload_over_limit", 64, 64, 32, 20000, 0, 1, 0},
+        {"mesh_own_shared_unsupported", 64, 64, 32, 64, 1, 0, 0},
+        {"mesh_task_shader_missing", 64, 64, 32, 64, 0, 1, 1},
+    };
+    for (size_t i = 0; i < sizeof negs / sizeof negs[0]; i++) {
+        nvn_unimpl_reset(); g_gdraws = 0; g_ndisp = 0; g_nmxe_ops = 0; g_red_lines = 0;
+        g_mprog.max_vertices = negs[i].mv; g_mprog.max_primitives = negs[i].mp;
+        g_mprog.mesh_threads = negs[i].mt; g_mprog.task_payload_bytes = negs[i].pay;
+        g_mprog.own_shared_spill = negs[i].spill; g_mprog.mesh_wants_task = negs[i].want_t;
+        g_mprog.task_cs.sh[0] = negs[i].no_t ? NULL : &sh_tc;
+        s = (stream){0}; q_env(&s);
+        d = put(&s, OP_DRAW, sizeof *d); d->prim = DM_PRIM_MESH_TASKS; d->first = 0; d->count = 1;
+        end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_gdraws == 0 && g_ndisp == 0 && g_nmxe_ops == 0 && g_red_lines > 0);
+        CHECK(nvn_unimpl_count("mesh", negs[i].why) == 1);
+    }
+    g_caps_extra = saved_extra;
+    pass_fresh();
+}
+
 
 int main(int argc, char **argv) {
+    if (argc > 1 && (!strcmp(argv[1], "--land-upload-versions") || !strcmp(argv[1], "--land-upload-versions-off") ||
+                     !strcmp(argv[1], "--land-upload-versions-log"))) {
+        t_land_upload_versions(strcmp(argv[1], "--land-upload-versions-off") != 0, !strcmp(argv[1], "--land-upload-versions-log"));
+        printf("land upload versions: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "--land-cached-mirror")) {
+        t_land_cached_mirror();
+        printf("land cached mirror: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--dirtylog-off")) { g_dirtylog_dflt = g_flag_buf_dirtylog = 0; argc--; argv++; }   // 关那一档：整套用例走逐页退回路径
 #ifdef S2A_GPU_LAND_TEST
     if (argc > 1 && !strcmp(argv[1], "--land-noresync")) { t_land_noresync(); printf("land noresync: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
@@ -8337,6 +11925,11 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--gpu-land-destroy")) { t_gpu_land_destroy(); printf("gpu land destroy: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--gpu-land")) { t_gpu_land_concurrent(); printf("gpu land: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--gpu-land-merge")) { t_gpu_land_merge(); printf("gpu land merge: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+    if (argc > 1 && !strcmp(argv[1], "--land-defer-admit-diag")) { t_land_defer_admit_diag(); printf("land defer admission diagnostics: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+    if (argc > 1 && !strcmp(argv[1], "--land-defer-cs")) { t_land_defer_completion(); printf("land defer cs: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+    if (argc > 1 && !strcmp(argv[1], "--land-read-probe")) { t_land_probe_completion(); printf("land read probe: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+    if (argc > 1 && !strcmp(argv[1], "--land-accounting")) { t_land_accounting(); printf("land accounting: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+    if (argc > 1 && !strcmp(argv[1], "--gpu-land-disjoint-copy")) { t_gpu_land_disjoint_copy(); printf("gpu land disjoint copy: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
 #endif
     if (argc > 1 && !strcmp(argv[1], "--cbuf-device-range")) { t_cbuf_device_range(); printf("CBUF range: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--sync-reuse")) { t_sync_reuse_after_gpu_write(); printf("sync reuse: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
@@ -8347,6 +11940,7 @@ int main(int argc, char **argv) {
     t_state_persists();
     t_unimpl_names();
     t_one_commit_per_submit();
+    t_submit_compile_lookahead();
     t_event_after_done();
     t_fence_sync();
     t_jump_call(); t_call_reused();
@@ -8391,6 +11985,11 @@ int main(int argc, char **argv) {
     t_land_noresync();
     t_gpu_land_count_cleanup();
     t_gpu_land_merge();
+    t_gpu_land_disjoint_copy();
+    t_land_accounting();
+    t_land_probe_completion();
+    t_land_defer_completion();
+    t_land_defer_admit_diag();
 #endif
     t_pool_gone_hold();
     t_buf_mirror();
@@ -8398,12 +11997,20 @@ int main(int argc, char **argv) {
     t_buf_untracked_once();
     t_buf_mirror_fail_once();
     t_buf_multi_tail();
+    t_land_cached_mirror();
+    t_land_upload_versions(0, g_dirtylog_dflt != 0);
+    t_land_upload_versions(1, g_dirtylog_dflt != 0);
     t_buf_ops();
     t_copy_b2t();
     t_pass_shared_extent();
     t_pass_shared_pending_clear();
     t_pass_shared_explicit_rect();
     t_pass_area_guards();
+    t_pass_discard_records();
+    t_pass_discard_binding_scope();
+    t_pass_discard_indexed();
+    t_pass_discard_next_reasons();
+    t_pass_discard_scan();
     t_pass_clear_fold();
     t_draw_tex();
     t_pass_depth_shadow();
@@ -8464,13 +12071,14 @@ int main(int argc, char **argv) {
     t_clean_read_scopes();
     t_mirror_disjoint();
     t_pipeline_dirty_changes();
+    t_depth_bounds_draw();
     t_target_format_variant();
     t_draw();
     t_arena697_detail();
     t_logic_op_accounting();
     t_pipe_fail_table();
     t_gs_dirty_and_topology();
-    t_gs_bind(); t_ub_fill_async(); t_ub_fill_steal_all(); t_storage_null_binding(); t_storage_sync_before_pass(); t_stage_dropped_clears_binds(); t_sbuf_window(); t_sbuf_past_pool_end();
+    t_gs_bind(); t_tessellation(); t_ub_fill_async(); t_ub_fill_steal_all(); t_storage_null_binding(); t_storage_sync_before_pass(); t_stage_dropped_clears_binds(); t_sbuf_window(); t_sbuf_past_pool_end();
     t_graphics_high_slots();
     t_graphics_pool();
     t_tbuf_replay();
@@ -8504,8 +12112,11 @@ int main(int argc, char **argv) {
     t_pool_stats();
     t_frame_take_delta();
     t_graphics_cbuf_prep_before_pass();   // 图形阶段常量缓冲的 GPU 待写回必须在开通道前解析（本 PR）
+    t_mesh_emu();
     if (argc > 1 && t_table(argv[1])) g_fail++;
-    t_tex_linear_dirty_rows();   // 放在倒数第二：它推高全局上传计数，前面有用例按「从 0 起」断言
+    t_tex_linear_dirty_rows(0);   // 放在最后：它推高全局上传计数，前面有用例按「从 0 起」断言
+    nvn_be_shutdown_session();
+    t_tex_linear_dirty_rows(1);
     t_pool_stats_shutdown();   // 会话收尾会复位整个回放核心：必须是最后一个用例（不看上传计数）
     CHECK(g_dirtylog_dflt != 0 ? g_alog_events > 0 && g_alog_reads > 0 : g_alog_events == 0 && g_alog_reads == 0);   // 两档各走各的路：开那一档受跟踪的池真读了日志，关那一档一次也没开过
     printf("t_nvn_replay 脏页日志档：%s，自动日志读 %llu 次、事件 %llu 条\n", g_dirtylog_dflt != 0 ? "缺省（开）" : "关", (unsigned long long)g_alog_reads, (unsigned long long)g_alog_events);

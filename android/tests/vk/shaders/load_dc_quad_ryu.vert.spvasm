@@ -1,0 +1,54 @@
+; SPDX-License-Identifier: Apache-2.0
+; Copyright 2026 S2Arm contributors
+; 合成夹具：按 Ryujinx 的 PerVertex 成员和分量写入方式生成四顶点带。
+; z=-w 再走 DepthMode 合成，最终坐标与 GLSL 的 strip 夹具一致。
+OpCapability Shader
+%glsl = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "main" %vertex %out
+OpDecorate %vertex BuiltIn VertexIndex
+OpDecorate %per_vertex Block
+OpMemberDecorate %per_vertex 0 BuiltIn Position
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%int = OpTypeInt 32 1
+%float = OpTypeFloat 32
+%v4 = OpTypeVector %float 4
+%per_vertex = OpTypeStruct %v4
+%in_int = OpTypePointer Input %int
+%out_block = OpTypePointer Output %per_vertex
+%out_float = OpTypePointer Output %float
+%i0 = OpConstant %int 0
+%i1 = OpConstant %int 1
+%i2 = OpConstant %int 2
+%i3 = OpConstant %int 3
+%minus_one = OpConstant %float -1
+%half = OpConstant %float 0.5
+%one = OpConstant %float 1
+%two = OpConstant %float 2
+%vertex = OpVariable %in_int Input
+%out = OpVariable %out_block Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%id = OpLoad %int %vertex
+%xb = OpBitwiseAnd %int %id %i1
+%yb = OpShiftRightArithmetic %int %id %i1
+%xf = OpConvertSToF %float %xb
+%yf = OpConvertSToF %float %yb
+%x = OpExtInst %float %glsl Fma %xf %two %minus_one
+%y = OpExtInst %float %glsl Fma %yf %two %minus_one
+%px = OpAccessChain %out_float %out %i0 %i0
+%py = OpAccessChain %out_float %out %i0 %i1
+%pz = OpAccessChain %out_float %out %i0 %i2
+%pw = OpAccessChain %out_float %out %i0 %i3
+OpStore %px %x
+OpStore %py %y
+OpStore %pz %minus_one
+OpStore %pw %one
+%z = OpLoad %float %pz
+%w = OpLoad %float %pw
+%half_w = OpFMul %float %w %half
+%adjusted_z = OpExtInst %float %glsl Fma %z %half %half_w
+OpStore %pz %adjusted_z
+OpReturn
+OpFunctionEnd
