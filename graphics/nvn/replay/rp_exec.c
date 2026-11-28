@@ -555,6 +555,9 @@ static void pass_split(void) {
     { uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns); g_split_base = nd; }
     seg_cut(0);
 }
+// 弱链接[replay]：rp_buf_record_rot_segment_failed
+void rp_buf_record_rot_segment_failed(uint64_t sub) __attribute__((weak));
+
 static void submit_pre(nvn_gpu_err *err) {
     if (!g_pre) return;
     nvn_gpu_cmd pc = g_pre;
@@ -563,6 +566,7 @@ static void submit_pre(nvn_gpu_err *err) {
     if (tex_upload_diag_enabled() && rp_tex_upload_diag_submit) rp_tex_upload_diag_submit(pc, f);
     if (!nvn_gpu_ok(nvn_gpu_cmd_commit(pc, f, pre_done, pre_note_make(), err))) {
         rp_res_xfer_aborted(g_sub_serial);
+        if (rp_buf_record_rot_segment_failed) rp_buf_record_rot_segment_failed(g_sub_serial);
         red("前置段提交失败：%s", err->why);
     }
 }
@@ -581,7 +585,10 @@ static void seg_cut(int next_occ) {
     g_sub->ts_current = NULL;
     const uint64_t f = g_fence + ++g_mid;
     if (tex_upload_diag_enabled() && rp_tex_upload_diag_submit) rp_tex_upload_diag_submit(c, f);
-    if (!nvn_gpu_ok(nvn_gpu_cmd_commit(c, f, mid_done, m, &err))) red("中途交段失败：%s", err.why);
+    if (!nvn_gpu_ok(nvn_gpu_cmd_commit(c, f, mid_done, m, &err))) {
+        if (rp_buf_record_rot_segment_failed) rp_buf_record_rot_segment_failed(g_sub_serial);
+        red("中途交段失败：%s", err.why);
+    }
     pf_add(RP_PERF_SUBS, 1);
     g_occ_base = g_occ_next; g_occ_cur = -1; g_seg_serial++;
     g_occ_seg = next_occ;

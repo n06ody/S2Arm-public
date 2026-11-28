@@ -349,6 +349,7 @@ void nvn_dirty_reset_session(void) {
     atomic_store(&g_now, 1); atomic_store(&g_overflow_logged, 0); atomic_store(&g_busy_red, 0); atomic_store(&g_hooks_on, 0);
     nvn_dirty_read_probe_set_redirect(NULL);
     nvn_dirty_read_probe_set_guest_pc(NULL);
+    nvn_dirty_log_source_enable(0);
     atomic_store(&g_probe_host_fault_read, 0); atomic_store(&g_probe_host_fault_write, 0);
     atomic_store(&g_probe_armed, 0); atomic_store(&g_probe_read, 0); atomic_store(&g_probe_write, 0);
     if (g_probe_access || g_probe_vm_scopes) die("dirty read probe: session reset while an access scope is outstanding");
@@ -448,12 +449,43 @@ static uintptr_t chunk_last_page(range_t *r, uintptr_t p) {
     return last < npg - 1 ? last : npg - 1;
 }
 // 追加一条事件（缺页路径可调：只有原子操作）。先把槽的 seq 清 0（读者见 0 = 正在写），写区间，最后发布 seq = 下标 + 1。
-static void log_append(dirty_log *lg, uintptr_t a, uintptr_t b) {
+enum { LOG_SOURCE_MASK = 7 };
+_Static_assert(NVN_DIRTY_LOG_SOURCES <= LOG_SOURCE_MASK + 1, "dirty log source bits");
+static _Atomic int g_log_sources;
+static _Thread_local _Atomic(const struct nvn_dirty_log_eager *) g_log_eager;
+
+void nvn_dirty_log_source_enable(int enabled) {
+    atomic_store_explicit(&g_log_sources, enabled && (!g_pg || g_pg > LOG_SOURCE_MASK) &&
+                          atomic_is_lock_free(&g_log_eager), memory_order_release);
+}
+void nvn_dirty_log_eager_begin(struct nvn_dirty_log_eager *scope, uintptr_t pool, unsigned mirror,
+                              const void *addr, size_t len) {
+    const uintptr_t lo = (uintptr_t)addr;
+    *scope = (struct nvn_dirty_log_eager){atomic_load_explicit(&g_log_eager, memory_order_relaxed),
+                                         pool, lo, lo + len, mirror};
+    atomic_store_explicit(&g_log_eager, scope, memory_order_release);
+}
+void nvn_dirty_log_eager_end(const struct nvn_dirty_log_eager *scope) {
+    atomic_store_explicit(&g_log_eager, scope->previous, memory_order_release);
+}
+
+static enum nvn_dirty_log_source dirty_fault_source(const range_t *r, uintptr_t lo, uintptr_t hi, int guest) {
+    if (!atomic_load_explicit(&g_log_sources, memory_order_relaxed)) return NVN_DIRTY_LOG_UNKNOWN;
+    if (guest) return NVN_DIRTY_LOG_GUEST_FAULT;
+    const struct nvn_dirty_log_eager *scope = atomic_load_explicit(&g_log_eager, memory_order_acquire);
+    if (scope && scope->pool == r->mem && scope->lo < hi && lo < scope->hi)
+        return scope->mirror ? NVN_DIRTY_LOG_EAGER_1 : NVN_DIRTY_LOG_EAGER_0;
+    return NVN_DIRTY_LOG_UNKNOWN;
+}
+
+// Host pages are aligned. Put the diagnostic source in unused low address
+// bits so the lock-free journal keeps its original slot size and retention.
+static void log_append(dirty_log *lg, uintptr_t a, uintptr_t b, enum nvn_dirty_log_source source) {
     const uint64_t i = atomic_fetch_add_explicit(&lg->head, 1, memory_order_acq_rel);
     __typeof__(&lg->ev[0]) e = &lg->ev[i % lg->cap];
     atomic_store_explicit(&e->seq, 0, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
-    atomic_store_explicit(&e->a, a, memory_order_relaxed);
+    atomic_store_explicit(&e->a, a | (uintptr_t)source, memory_order_relaxed);
     atomic_store_explicit(&e->b, b, memory_order_relaxed);
     atomic_store_explicit(&e->seq, i + 1, memory_order_release);
 }
@@ -500,7 +532,12 @@ static int probe_open_page(range_t *r, uintptr_t p, int access, enum nvn_defer_m
     const int released_deferred = deferred_materialize(r, p, reason);
     if (released_deferred || access == PROBE_WRITE || access == PROBE_HOST_WRITE || access == PROBE_HOST_FAULT_WRITE) {
         dirty_log *log = atomic_load_explicit(&r->log, memory_order_acquire);
-        if (log) log_append(log, a, a + g_pg);
+        if (log) {
+            enum nvn_dirty_log_source source = dirty_fault_source(r, a, a + g_pg, access == PROBE_WRITE);
+            if (released_deferred && atomic_load_explicit(&g_log_sources, memory_order_relaxed))
+                source = NVN_DIRTY_LOG_DEFERRED;
+            log_append(log, a, a + g_pg, source);
+        }
         const uint64_t gen = atomic_fetch_add(&g_now, 1) + 1;
         atomic_store(&r->gen[p], gen);
         last_max(r, gen);
@@ -826,7 +863,8 @@ int nvn_dirty_land_defer_flush(struct nvn_dirty_deferred_source *source, enum nv
 enum unprotect_result { UNPROTECT_FAILED, UNPROTECT_OK, UNPROTECT_PROBE };
 static enum unprotect_result unprotect_span_pages(range_t *r, uintptr_t first, uintptr_t last,
                                                   uintptr_t write_first, uintptr_t write_last,
-                                                  enum nvn_defer_materialize reason) {
+                                                  enum nvn_defer_materialize reason,
+                                                  enum nvn_dirty_log_source source) {
     int probe_claimed = 0;
     for (uintptr_t k = first; k <= last; ) {
         uint8_t st = atomic_load(&r->state[k]);
@@ -853,7 +891,18 @@ static enum unprotect_result unprotect_span_pages(range_t *r, uintptr_t first, u
     uintptr_t begin = r->base + (first << g_shift), end = r->base + ((last + 1) << g_shift);
     {   // 追加日志：在页变可写之前发布（mprotect 失败时这条是多余的，只会让消费方多同步一次；失败本身会置「跟踪不可靠」）
         dirty_log *lg = atomic_load_explicit(&r->log, memory_order_acquire);
-        if (lg) log_append(lg, begin, end);
+        if (lg) {
+            if (probe_claimed && atomic_load_explicit(&g_log_sources, memory_order_relaxed)) {
+                const struct probe_epochs *epochs = atomic_load(&r->probe_epochs);
+                uintptr_t materializing = 0;
+                for (uintptr_t p = first; epochs && p <= last; p++)
+                    if (atomic_load(&r->state[p]) == PG_PROBE_OPENING &&
+                        atomic_load(&epochs->page[p].deferred)) materializing++;
+                if (materializing == last - first + 1) source = NVN_DIRTY_LOG_DEFERRED;
+                else if (materializing) source = NVN_DIRTY_LOG_MIXED;
+            }
+            log_append(lg, begin, end, source);
+        }
     }
     if (probe_claimed)
         for (uintptr_t k = first; k <= last; k++)
@@ -889,9 +938,9 @@ static enum unprotect_result unprotect_span_pages(range_t *r, uintptr_t first, u
     return UNPROTECT_OK;
 }
 // 解除 p 所在的整块。块边界以所属映射为基准（chunk_first/last_page），不越界保护相邻内存。
-static enum unprotect_result unprotect_chunk(range_t *r, uintptr_t p) {
+static enum unprotect_result unprotect_chunk(range_t *r, uintptr_t p, enum nvn_dirty_log_source source) {
     const uintptr_t first = chunk_first_page(r, p), last = chunk_last_page(r, p);
-    if (!atomic_load(&g_probe_redirect)) return unprotect_span_pages(r, first, last, 1, 0, NVN_DEFER_GUEST_WRITE);
+    if (!atomic_load(&g_probe_redirect)) return unprotect_span_pages(r, first, last, 1, 0, NVN_DEFER_GUEST_WRITE, source);
     for (;;) {
         if (probe_page(atomic_load(&r->state[p]))) return UNPROTECT_PROBE;
         uintptr_t lo = p, hi = p;
@@ -899,19 +948,19 @@ static enum unprotect_result unprotect_chunk(range_t *r, uintptr_t p) {
         while (hi < last && !probe_page(atomic_load(&r->state[hi + 1]))) hi++;
         // A neighbor can arm after the scan. The CAS pass rolls back its
         // claims without changing protection, then we take the new boundary.
-        const enum unprotect_result result = unprotect_span_pages(r, lo, hi, 1, 0, NVN_DEFER_GUEST_WRITE);
+        const enum unprotect_result result = unprotect_span_pages(r, lo, hi, 1, 0, NVN_DEFER_GUEST_WRITE, source);
         if (result != UNPROTECT_PROBE) return result;
     }
 }
 // Unprotect one page of a range: if protected, unprotect and stamp it; if another thread is changing its protection, wait for it to finish and look again -- if the other side was setting read-only, the page is PROT after the wait and still has to be unprotected
 // (an unprotect-before-write never reaches the fault handler, so it must be done here). Returns 1 = this page is managed by this module; 0 = it is not, or the wait on BUSY timed out
-static int release_page(range_t *r, uintptr_t p, _Atomic uint64_t *count) {
+static int release_page(range_t *r, uintptr_t p, _Atomic uint64_t *count, enum nvn_dirty_log_source source) {
     for (;;) {
         uint8_t st = atomic_load(&r->state[p]);
         if (st == PG_NONE) return atomic_load(&r->gen[p]) != 0;   // already writable (another thread just unprotected it) -> re-execute; pages never protected are not ours
         if (st == PG_PROBE) return 1;   // An arm raced the fault lookup. Retry through the probe redirect.
         if (st == PG_PROT) {
-            const enum unprotect_result result = unprotect_chunk(r, p);
+            const enum unprotect_result result = unprotect_chunk(r, p, source);
             if (result == UNPROTECT_FAILED) return 0;
             if (result == UNPROTECT_PROBE) return 1;
             if (count) atomic_fetch_add(count, 1);
@@ -950,9 +999,18 @@ static int on_fault(void *addr, int is_write, void *uc) {
         }
     }
     if (!is_write) return 0;
+    int guest = 0;
+    if (atomic_load_explicit(&g_log_sources, memory_order_relaxed)) {
+        int (*guest_pc)(void *) = atomic_load_explicit(&g_probe_guest_pc, memory_order_acquire);
+        guest = guest_pc && guest_pc(uc);
+    }
     int ours = 0, n = atomic_load(&g_nr);
-    for (int i = 0; i < n; i++)   // Every range sharing the page must be released: releasing only one leaves the other range's state at "protected", and later writes no longer fault and are missed
-        { range_t *r = rg(i); if (live_at(i) && a >= r->base && a < r->end) ours |= release_page(r, (a - r->base) >> g_shift, &g_faults); }
+    // Every range sharing the page has to observe the opening.
+    for (int i = 0; i < n; i++) {
+        range_t *r = rg(i);
+        if (live_at(i) && a >= r->base && a < r->end)
+            ours |= release_page(r, (a - r->base) >> g_shift, &g_faults, dirty_fault_source(r, a, a + 1, guest));
+    }
     return ours;
 }
 // Unprotect pages p..q of a range with one mprotect per run of protected pages (a host write over a whole texture, e.g. WriteTexels, used to make one system call per 16 KB page:
@@ -964,7 +1022,7 @@ static void release_host_span(range_t *r, uintptr_t first, uintptr_t last,
                               uintptr_t p, uintptr_t q, _Atomic uint64_t *count,
                               enum nvn_defer_materialize reason) {
     if (!atomic_load(&g_probe_redirect)) {
-        if (unprotect_span_pages(r, first, last, p, q, reason) == UNPROTECT_OK && count)
+        if (unprotect_span_pages(r, first, last, p, q, reason, NVN_DIRTY_LOG_UNKNOWN) == UNPROTECT_OK && count)
             atomic_fetch_add(count, last - first + 1);
         return;
     }
@@ -979,7 +1037,7 @@ static void release_host_span(range_t *r, uintptr_t first, uintptr_t last,
             if ((next < p || next > q) && probe_page(atomic_load(&r->state[next]))) break;
             hi = next;
         }
-        const enum unprotect_result result = unprotect_span_pages(r, k, hi, p, q, reason);
+        const enum unprotect_result result = unprotect_span_pages(r, k, hi, p, q, reason, NVN_DIRTY_LOG_UNKNOWN);
         if (result == UNPROTECT_PROBE) continue;   // A new neighbor guard shortened this run.
         if (result == UNPROTECT_OK && count) atomic_fetch_add(count, hi - k + 1);
         k = hi + 1;
@@ -1285,7 +1343,9 @@ int nvn_dirty_log_open(const void *span, uint64_t *ident, uint64_t *cursor) {
     *ident = lg->ident; *cursor = atomic_load_explicit(&lg->head, memory_order_acquire);
     return 1;
 }
-int nvn_dirty_log_read(const void *span, uint64_t ident, uint64_t *cursor, void (*fn)(void *user, uintptr_t a, uintptr_t b), void *user) {
+static int dirty_log_read(const void *span, uint64_t ident, uint64_t *cursor,
+                          void (*plain)(void *, uintptr_t, uintptr_t),
+                          void (*tagged)(void *, uintptr_t, uintptr_t, enum nvn_dirty_log_source), void *user) {
     dirty_log *lg = log_usable(span);
     if (!lg || lg->ident != ident || !cursor) return 0;
     const uint64_t head = atomic_load_explicit(&lg->head, memory_order_acquire), from = *cursor;
@@ -1297,7 +1357,12 @@ int nvn_dirty_log_read(const void *span, uint64_t ident, uint64_t *cursor, void 
         const uintptr_t a = atomic_load_explicit(&e->a, memory_order_relaxed), b = atomic_load_explicit(&e->b, memory_order_relaxed);
         atomic_thread_fence(memory_order_acquire);
         const uint64_t s2 = atomic_load_explicit(&e->seq, memory_order_relaxed);
-        if (s1 == i + 1 && s2 == i + 1) { fn(user, a, b); continue; }
+        if (s1 == i + 1 && s2 == i + 1) {
+            const uintptr_t begin = a & ~(uintptr_t)LOG_SOURCE_MASK;
+            if (tagged) tagged(user, begin, b, (enum nvn_dirty_log_source)(a & LOG_SOURCE_MASK));
+            else plain(user, begin, b);
+            continue;
+        }
         if (s1 > i + 1 || s2 > i + 1 || atomic_load_explicit(&lg->head, memory_order_acquire) - i > lg->cap) return 0;   // 已被下一圈覆盖
         if (next == head) next = i;   // 写者取了槽还没发布：后面已发布的照读（重复读无害），游标不越过它
     }
@@ -1305,6 +1370,16 @@ int nvn_dirty_log_read(const void *span, uint64_t ident, uint64_t *cursor, void 
     *cursor = next;
     return 1;
 }
+int nvn_dirty_log_read(const void *span, uint64_t ident, uint64_t *cursor,
+                       void (*fn)(void *, uintptr_t, uintptr_t), void *user) {
+    return dirty_log_read(span, ident, cursor, fn, NULL, user);
+}
+
+int nvn_dirty_log_read_source(const void *span, uint64_t ident, uint64_t *cursor,
+    void (*fn)(void *, uintptr_t, uintptr_t, enum nvn_dirty_log_source), void *user) {
+    return dirty_log_read(span, ident, cursor, NULL, fn, user);
+}
+
 int nvn_dirty_page_armed(const void *span, const void *addr) {
     range_t *r = (range_t *)span; uintptr_t a = (uintptr_t)addr;
     if (!r || !atomic_load_explicit(&r->live, memory_order_acquire) || a < r->base || a >= r->end || atomic_load(&g_track_unreliable)) return 0;

@@ -19,7 +19,7 @@ __typeof__(backend_fixture_flag) nvn_plat_flag;
 
 static nvn_gpu_err test_err;
 static int hoist, exact_guard, span_hoist, pass_open, passes;
-static int rot_mixed, rot_wide;
+static int rot_mixed, rot_wide, rot_range_case, rot_range_enabled, rot_range_dirty;
 static VkSemaphore rot_submit_gate;
 static void (*prepare_write)(void *, size_t);
 void nvn_be_pool_add_flags(const void *, uint64_t, unsigned);
@@ -39,7 +39,9 @@ int nvn_plat_flag(const char *key, int dflt) {
             !strcmp(key, "nvk_land_defer_record_rot_subpage") || !strcmp(key, "nvk_land_defer_record_rot_mixed_copy"))
             return 1;
         if (!strcmp(key, "nvk_land_defer_record_rot_cap32")) return rot_wide;
-        if (!strcmp(key, "nvk_land_defer_record_rot_ready_diag")) return getenv("S2A_TEST_ROT_READY_DIAG") != NULL;
+        if (!strcmp(key, "nvk_land_defer_record_rot_ready_diag"))
+            return rot_range_case || getenv("S2A_TEST_ROT_READY_DIAG") != NULL;
+        if (!strcmp(key, "nvk_land_defer_record_rot_range_proof")) return rot_range_enabled;
         if (!strcmp(key, "nvk_timeline_fence")) return getenv("S2A_TEST_ROT_TIMELINE") != NULL;
     }
     return backend_fixture_flag(key, dflt);
@@ -78,7 +80,7 @@ size_t rp_platform_land_defer_install(struct nvn_dirty_deferred_source *source) 
 
 static int (*dirty_fault)(void *, int, void *);
 void dm_fault_hook_register(int (*fn)(void *, int, void *)) { dirty_fault = fn; REQUIRE(fn); }
-// 只允许完成回调写入本臂指定的物理字时认领一次缺页。宿主可能把受保护
+// 只允许本臂指定的单字写入认领一次缺页。宿主可能把受保护
 // 的写报告为 MAPERR 或 ACCERR，交给真实脏页钩子判定它是否能释放这页。
 static _Atomic(uintptr_t) landing_word;
 static _Atomic(uintptr_t) rot_landing_lo, rot_landing_hi;
@@ -274,6 +276,7 @@ static void test_aligned_aliases(void) {
 
 static void test_rotation_cap32(const char *shader_dir) {
     enum { WRITES = 18, RANGE_BYTES = 20 };
+    const int switch_mirror = rot_wide && (!rot_range_case || (rot_range_enabled && !rot_range_dirty));
     const size_t page = nvn_dirty_page_size(), bytes = (WRITES + 2) * page;
     uint8_t *guest = NULL;
     REQUIRE(!posix_memalign((void **)&guest, page, bytes));
@@ -293,7 +296,7 @@ static void test_rotation_cap32(const char *shader_dir) {
     REQUIRE(OK(nvn_gpu_buf_create(WRITES * 3 * sizeof(uint32_t), NVN_GPU_MEM_POOL_MIRROR, NULL, &readback, &test_err)));
 
     nvn_be_sub_begin();
-    REQUIRE(rp_buf_resolve(g_cmd, base, bytes, &a, NULL));
+    REQUIRE(rp_buf_resolve(g_cmd, base, rot_range_case ? page : bytes, &a, NULL));
     commit_mirror();
     const struct sigaction action = {.sa_sigaction = alias_page_fault, .sa_flags = SA_SIGINFO};
     struct sigaction old_action;
@@ -302,6 +305,10 @@ static void test_rotation_cap32(const char *shader_dir) {
     nvn_be_sub_begin();
     for (unsigned i = 0; i < WRITES; i++) {
         const uint64_t off = (i + 1) * page;
+        if (rot_range_case) {
+            nvn_gpu_buf resolved = NULL;
+            REQUIRE(rp_buf_resolve(g_cmd, base + off, page, &resolved, NULL) && resolved == a);
+        }
         const nvn_gpu_binding binding = {.cls = NVN_GPU_RES_SSBO, .u.b = {a, off, 16}};
         nvn_gpu_set_pipe(g_cmd, pipe);
         nvn_gpu_bind(g_cmd, NVN_GPU_SH_CS, &binding, 1);
@@ -320,10 +327,16 @@ static void test_rotation_cap32(const char *shader_dir) {
     rot_submit_gate = gate;
     const uint64_t first = nvn_be_sub_commit();
     REQUIRE(!rot_submit_gate && !rp_fence_done(first));
+    if (rot_range_dirty) {
+        volatile uint8_t *dirty = guest + (WRITES + 1) * page - 1;
+        atomic_store(&landing_word, (uintptr_t)dirty);
+        *dirty = 0x63;
+        REQUIRE(!atomic_load(&landing_word));  // The normal fault hook opened the page.
+    }
 
     nvn_be_sub_begin();
     REQUIRE(rp_buf_resolve_readonly(g_cmd, base + page, RANGE_BYTES, &b, NULL));
-    REQUIRE(b && (b != a) == rot_wide && (g_pre != NULL) == rot_wide);
+    REQUIRE(b && (b != a) == switch_mirror && (g_pre != NULL) == switch_mirror);
     for (unsigned i = 0; i < WRITES; i++) {
         const uint64_t off = (i + 1) * page, dst = i * 3 * sizeof(uint32_t);
         REQUIRE(guest[off] == 0x52 && guest[off + 16] == 0x52 && guest[off + RANGE_BYTES] == 0x52);
@@ -361,7 +374,11 @@ static void test_rotation_cap32(const char *shader_dir) {
     free(guest);
     REQUIRE(!sigaction(SIGSEGV, &old_action, NULL));
     rp_buf_land_diag_log(1);
-    printf("ROT_CAP wide=%d writes=%u switched=%d exact_copy_and_eager_ok=1\n", rot_wide, WRITES, rot_wide);
+    if (rot_range_case)
+        printf("ROT_RANGE enabled=%d dirty=%d writes=%u switched=%d exact_copy_and_eager_ok=1\n",
+               rot_range_enabled, rot_range_dirty, WRITES, switch_mirror);
+    else
+        printf("ROT_CAP wide=%d writes=%u switched=%d exact_copy_and_eager_ok=1\n", rot_wide, WRITES, switch_mirror);
 }
 
 int main(int argc, char **argv) {
@@ -376,7 +393,10 @@ int main(int argc, char **argv) {
     const int pending = !strcmp(arm, "pending") || pending_gap || pending_hit;
     const int off = !strcmp(arm, "off");
     const int alias = !strcmp(arm, "alias");
-    rot_wide = !strcmp(arm, "rot-cap32-on");
+    rot_range_dirty = !strcmp(arm, "rot-range-dirty");
+    rot_range_enabled = rot_range_dirty || !strcmp(arm, "rot-range-on");
+    rot_range_case = rot_range_enabled || !strcmp(arm, "rot-range-off");
+    rot_wide = rot_range_case || !strcmp(arm, "rot-cap32-on");
     rot_mixed = rot_wide || !strcmp(arm, "rot-cap32-off");
     REQUIRE(rot_mixed || alias || overlap || pending || grown_gap || off || !strcmp(arm, "gap"));
     hoist = !off;

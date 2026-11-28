@@ -73,6 +73,27 @@ for dq in 0 1; do
                 fi
             done
         done
+        for mode in off on dirty; do
+            enabled=1 dirty=0 switched=0
+            if [ "$mode" = off ]; then enabled=0; fi
+            if [ "$mode" = on ]; then switched=1; fi
+            if [ "$mode" = dirty ]; then dirty=1; fi
+            log="$out/dq$dq-timeline$timeline-rot-range-$mode.log"
+            rc=0
+            timeout 20 "$out/test" "$out/shaders" "rot-range-$mode" > "$log" 2>&1 || rc=$?
+            if [ "$rc" -ne 0 ] ||
+               ! grep -q '^device: llvmpipe' "$log" ||
+               ! grep -Fxq "ROT_RANGE enabled=$enabled dirty=$dirty writes=18 switched=$switched exact_copy_and_eager_ok=1" "$log" ||
+               ! grep -Eq "land-defer-record-range-proof.* legacy_missed_pages=[1-9][0-9]* .* accepted=$switched$" "$log" ||
+               grep -qE 'Validation Error|VUID-|SYNC-HAZARD' "$log"; then
+                echo "【红】逐范围轮转 DQ=$dq timeline=$timeline arm=$mode rc=$rc" >&2
+                cat "$log" >&2
+                failed=1
+            else
+                printf 'PASS range proof DQ=%d timeline=%d enabled=%d dirty=%d switched=%d writes=18\n' \
+                       "$dq" "$timeline" "$enabled" "$dirty" "$switched"
+            fi
+        done
     done
 done
 exit "$failed"

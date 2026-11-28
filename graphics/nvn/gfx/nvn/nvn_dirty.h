@@ -24,6 +24,23 @@ int nvn_dirty_log_open(const void *span, uint64_t *ident, uint64_t *cursor);
 // 把游标之后的事件逐条交给 fn（可能重复，调用方按幂等处理），游标前移。返回 0 = 不可用或丢过事件（环绕）：
 // 调用方必须按逐页代号重建自己的状态，再 nvn_dirty_log_open 重新起游标（先起游标、后读代号）。
 int nvn_dirty_log_read(const void *span, uint64_t ident, uint64_t *cursor, void (*fn)(void *user, uintptr_t a, uintptr_t b), void *user);
+// Optional provenance for events that opened a write-tracked range. An event
+// covers the whole opened range, which may be wider than the triggering write.
+enum nvn_dirty_log_source {
+    NVN_DIRTY_LOG_UNKNOWN, NVN_DIRTY_LOG_GUEST_FAULT, NVN_DIRTY_LOG_EAGER_0, NVN_DIRTY_LOG_EAGER_1,
+    NVN_DIRTY_LOG_DEFERRED, NVN_DIRTY_LOG_MIXED, NVN_DIRTY_LOG_SOURCES
+};
+void nvn_dirty_log_source_enable(int enabled);
+int nvn_dirty_log_read_source(const void *span, uint64_t ident, uint64_t *cursor,
+    void (*fn)(void *, uintptr_t, uintptr_t, enum nvn_dirty_log_source), void *user);
+struct nvn_dirty_log_eager {
+    const struct nvn_dirty_log_eager *previous;
+    uintptr_t pool, lo, hi;
+    unsigned mirror;
+};
+void nvn_dirty_log_eager_begin(struct nvn_dirty_log_eager *, uintptr_t pool, unsigned mirror,
+                              const void *addr, size_t len);
+void nvn_dirty_log_eager_end(const struct nvn_dirty_log_eager *);
 // addr 所在页此刻只读（之后的写必然缺页、必然进日志）：1 = 是。加保护被并发的解保护挡住时为 0，调用方不能当已同步。
 int nvn_dirty_page_armed(const void *span, const void *addr);
 // Default-off first-access observation. Install the redirect in normal context

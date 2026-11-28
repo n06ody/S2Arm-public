@@ -51,7 +51,8 @@ static int g_flag_land_admit_diag, g_flag_land_record_rot, g_flag_rot_land_bound
 static int g_flag_land_record_rot_subpage, g_flag_land_record_rot_reject_diag;
 static int g_flag_land_record_rot_mixed_copy;
 static int g_flag_land_record_rot_cap32, g_flag_land_record_rot_ready_diag;
-static char g_record_ready_line[640], g_record_no_ready_line[640];
+static int g_flag_land_record_rot_range_proof;
+static char g_record_ready_line[640], g_record_no_ready_line[640], g_record_dirty_line[640], g_record_range_proof_line[640];
 static char g_admit_log[4][220], g_admit_first_reject[360], g_record_rot_line[576], g_record_first_line[768];
 static char g_record_range_line[576];
 static char g_record_other_line[576], g_record_subpage_line[576];
@@ -85,6 +86,14 @@ void nvn_plat_log(int level, const char *cls, const char *text) {
     }
     if (cls && !strcmp(cls, "land-defer-record-rot")) {
         snprintf(g_record_rot_line, sizeof g_record_rot_line, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-defer-record-dirty")) {
+        snprintf(g_record_dirty_line, sizeof g_record_dirty_line, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-defer-record-range-proof")) {
+        snprintf(g_record_range_proof_line, sizeof g_record_range_proof_line, "%s", text);
         return;
     }
     if (cls && !strcmp(cls, "land-defer-record-ready")) {
@@ -235,6 +244,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_land_defer_record_rot_mixed_copy")) return g_flag_land_record_rot_mixed_copy;
     if (!strcmp(name, "nvk_land_defer_record_rot_cap32")) return g_flag_land_record_rot_cap32;
     if (!strcmp(name, "nvk_land_defer_record_rot_ready_diag")) return g_flag_land_record_rot_ready_diag;
+    if (!strcmp(name, "nvk_land_defer_record_rot_range_proof")) return g_flag_land_record_rot_range_proof;
     if (!strcmp(name, "nvk_land_bound")) return g_flag_rot_land_bound;
     if (!strcmp(name, "nvk_land_lazy_uma")) return g_flag_land_lazy_uma;
     if (!strcmp(name, "nvk_land_upload_versions")) return g_flag_land_upload_versions;
@@ -8049,7 +8059,7 @@ static void t_land_defer_record_ranges(size_t page) {
         fake_complete(NVN_GPU_DONE_OK);
         g_record_rot_line[0] = g_record_range_line[0] = 0;
         g_record_cap_line[0] = g_record_cap_writes[0] = 0;
-        g_record_ready_line[0] = g_record_no_ready_line[0] = 0;
+        g_record_ready_line[0] = g_record_no_ready_line[0] = g_record_dirty_line[0] = 0;
         if (i == NO_READY) {
             // The seven calls from the probe are already part of the eleven
             // counted by mp(), just as in nvn_dirty.c.
@@ -8067,6 +8077,7 @@ static void t_land_defer_record_ranges(size_t page) {
             CHECK(record_rot_field(g_record_ready_line, "ready_merge_overflow") == (unsigned)(i == READY_MERGE));
             CHECK(record_rot_field(g_record_ready_line, "ready_split_overflow") == (unsigned)(i == READY_SPLIT));
             CHECK(record_rot_field(g_record_ready_line, "log_emptied") == (unsigned)(i == READY_EMPTY));
+            if (i == READY_EMPTY) CHECK(record_rot_field(g_record_dirty_line, "emptied_unknown") == 1);
             CHECK(record_rot_field(g_record_ready_line, "orig_uncovered") == (unsigned)(i != READY_EMPTY));
             CHECK(record_rot_field(g_record_ready_line, "edge_pad_uncovered") == 0);
             CHECK(record_rot_field(g_record_ready_line, "wider_covers") == (unsigned)(i == READY_MERGE || i == READY_SPLIT));
@@ -8120,6 +8131,90 @@ static void t_land_defer_record_ranges(size_t page) {
     }
     g_flag_land_merge = previous_merge;
     rp_test_gw_merge_reload();
+    g_flag_buf_dirtylog = previous_log;
+}
+
+static void t_land_record_range_proof(size_t page) {
+    enum { LEGACY, RANGE, DIRTY, ARMS, WRITES = 18 };
+    const int previous_log = g_flag_buf_dirtylog;
+    const size_t bytes = (2 * WRITES + 1) * page;
+    for (int arm = 0; arm < ARMS; arm++) {
+        const int admit = arm == RANGE;
+        uint8_t *guest = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        CHECK(guest != MAP_FAILED);
+        if (guest == MAP_FAILED) continue;
+        pass_fresh();
+        g_flag_buf_dirtylog = g_flag_land_defer_cs = g_flag_land_record_rot = g_buf_cpu_auto = 1;
+        g_flag_land_record_rot_ready_diag = g_flag_land_record_rot_cap32 = 1;
+        g_flag_land_record_rot_range_proof = arm != LEGACY;
+        g_test_host_page = page;
+        g_rot_track_guest = guest;
+        g_rot_track_bytes = bytes;
+        g_rot_log_head = 0;
+        g_rot_log_id++;
+        g_inherit_copies = 0;
+        memset(g_rot_page_gen, 0, sizeof g_rot_page_gen);
+        memset(guest, 0x52, bytes);
+        const uint64_t base = (uintptr_t)guest;
+        nvn_be_pool_add_flags(guest, bytes, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+
+        nvn_be_sub_begin();
+        nvn_gpu_buf source = NULL;
+        for (unsigned k = 0; k < WRITES; k++) {
+            const size_t off = 2 * k * page;
+            nvn_gpu_buf bound = NULL;
+            CHECK(rp_buf_resolve(&g_fake_cmd, base + off, page, &bound, NULL) && bound && bound->cpu);
+            if (!bound || !bound->cpu) abort();
+            if (!k) source = bound;
+            CHECK(bound == source);
+            // Resolve must have actually copied these disjoint CPU bytes
+            // even when earlier pages already have outstanding GPU writes.
+            CHECK(bound->cpu[off] == 0x52 && bound->cpu[off + page - 1] == 0x52);
+            CHECK(rp_post_gpu_write_tagged(base + off, page, page, page, page, 1, 1, RP_LAND_SSBO, NVN_GPU_SH_CS + 1));
+            bound->cpu[off] = 0x80 + k;  // GPU writes only part of the declared span.
+        }
+        const uint64_t fence = rp_sub_fence();
+        nvn_be_sub_commit();
+        if (arm == DIRTY) {
+            const size_t k = 2 * (WRITES - 1);
+            g_rot_log[0].lo = base + k * page;
+            g_rot_log[0].hi = base + (k + 1) * page;
+            g_rot_log_head = 1;
+            g_rot_page_gen[k] = ++g_dirty_now;
+            guest[k * page + 4] = 0x61;
+        }
+        nvn_be_sub_begin();
+        nvn_gpu_buf destination = NULL;
+        CHECK(rp_buf_resolve_readonly(&g_fake_cmd, base, page, &destination, NULL));
+        CHECK(!rp_fence_done(fence));
+        CHECK(destination && (destination != source) == admit && g_inherit_copies == (admit ? WRITES : 0));
+        if (admit && destination && destination != source)
+            for (unsigned k = 0; k < WRITES; k++) {
+                CHECK(destination->cpu[2 * k * page] == 0x80 + k);
+                CHECK(destination->cpu[2 * k * page + page - 1] == 0x52);
+                CHECK(destination->cpu[(2 * k + 1) * page] == 0);
+            }
+        fake_complete_first(1);
+        CHECK(rp_fence_done(fence));
+        nvn_be_sub_commit();
+        fake_complete(NVN_GPU_DONE_OK);
+        g_record_range_line[0] = g_record_rot_line[0] = g_record_range_proof_line[0] = 0;
+        rp_buf_land_diag_log(1);
+        check_record_range_reason(admit ? NULL : "freshness_uncovered");
+        CHECK(record_rot_field(g_record_rot_line, "rot_admit") == (unsigned)admit);
+        CHECK(record_rot_field(g_record_rot_line, "gpu_inherit_bytes") == (admit ? WRITES * page : 0));
+        CHECK(record_rot_field(g_record_range_proof_line, "legacy_missed_pages") >= WRITES - 1 &&
+              record_rot_field(g_record_range_proof_line, "legacy_missed_pages") != UINT64_MAX);
+        CHECK(record_rot_field(g_record_range_proof_line, "accepted") == (unsigned)admit);
+        printf("record range proof: arm=%d copies=%u expected=%d\n", arm, g_inherit_copies, admit ? WRITES : 0);
+        nvn_be_pool_del(guest);
+        g_flag_land_record_rot_range_proof = g_flag_land_record_rot_ready_diag = g_flag_land_record_rot_cap32 = 0;
+        g_flag_land_record_rot = g_flag_land_defer_cs = g_buf_cpu_auto = 0;
+        g_test_host_page = g_rot_track_bytes = 0;
+        g_rot_track_guest = NULL;
+        pass_fresh();
+        munmap(guest, bytes);
+    }
     g_flag_buf_dirtylog = previous_log;
 }
 
@@ -8286,6 +8381,7 @@ static void t_land_defer_completion(void) {
     t_land_defer_record_mixed_copy(guest, alias, page);
     t_land_defer_record_cap32(page);
     t_land_defer_record_ranges(page);
+    t_land_record_range_proof(page);
     t_land_defer_record_self(guest, page);
     munmap(guest, bytes);
     munmap(alias, bytes);
