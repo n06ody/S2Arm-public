@@ -96,6 +96,7 @@ void s2a_fl_dump(const struct s2a_frame_log *fl, void (*emit)(void *ctx, const c
 // fence 调用点先判 nvn_vk_frame_log_on()（返回缓存的开关标志，0=关）再计时、再记账——
 // 关态只剩一次分支判断。
 int nvn_vk_frame_log_on(void);
+void nvn_vk_frame_log_binst(unsigned cut, unsigned need, unsigned lib, unsigned read, unsigned unread);
 void nvn_vk_frame_log_present(void);
 void nvn_vk_frame_log_dump(void);
 // 前端仍可能有在途调用的保留停局路径：封存当时的环，只转储一次，不复位到可写态。
