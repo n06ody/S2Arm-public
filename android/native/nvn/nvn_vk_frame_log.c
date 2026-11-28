@@ -323,6 +323,59 @@ static int fl_seal(int retained) {
     return dump;
 }
 
+// Event windows use the number of accepted presents before the event. CUT is
+// one physical cut; a cut attributed to two stages increments both stage buckets.
+enum { BINST_WINDOW = 64, BINST_WINDOWS = S2A_FL_CAP / BINST_WINDOW + 1 };
+struct binst_window {
+    uint64_t index, draws, cuts;
+    uint64_t count[2][5][2][3];  // need/cut, stage, live/lib, unknown/unread/read
+};
+static struct binst_window g_binst_windows[BINST_WINDOWS];
+static int g_binst_seen;
+
+void nvn_vk_frame_log_binst(unsigned cut, unsigned need, unsigned lib, unsigned read, unsigned unread) {
+    if (!s2a_fl_enabled()) return;
+    while (atomic_exchange_explicit(&g_fl.snapshot_lock, 1, memory_order_acquire)) {}
+    if (!g_fl.sealed) {
+        uint64_t index = g_fl.seq / BINST_WINDOW;
+        struct binst_window *window = &g_binst_windows[index % BINST_WINDOWS];
+        if (index != window->index) {
+            memset(window, 0, sizeof *window);
+            window->index = index;
+        }
+        g_binst_seen = 1;
+        if (cut) ++window->cuts;
+        else ++window->draws;
+        for (unsigned st = 0; st < 5; ++st) {
+            unsigned bit = 1u << st;
+            if (need & bit) ++window->count[!!cut][st][!!lib][read & bit ? 2 : unread & bit ? 1 : 0];
+        }
+    }
+    atomic_store_explicit(&g_fl.snapshot_lock, 0, memory_order_release);
+}
+
+static void fl_dump_binst(void (*emit)(void *, const char *), void *ctx) {
+    if (!g_binst_seen) return;
+    static const char *const stages[] = {"vs", "fs", "gs", "tcs", "tes"};
+    char line[256];
+    for (uint64_t index = s2a_fl_first(&g_fl) / BINST_WINDOW; index <= g_fl.seq / BINST_WINDOW; ++index) {
+        const struct binst_window *window = &g_binst_windows[index % BINST_WINDOWS];
+        if (window->index != index || (!window->draws && !window->cuts)) continue;
+        unsigned long long first = index * BINST_WINDOW;
+        snprintf(line, sizeof line, "binst window first=%llu span=%d indirect=%llu cuts=%llu", first, BINST_WINDOW,
+                 (unsigned long long)window->draws, (unsigned long long)window->cuts);
+        emit(ctx, line);
+        for (unsigned st = 0; st < 5; ++st) for (unsigned lib = 0; lib < 2; ++lib) {
+            const uint64_t *need = window->count[0][st][lib], *cut = window->count[1][st][lib];
+            if (!(need[0] || need[1] || need[2] || cut[0] || cut[1] || cut[2])) continue;
+            snprintf(line, sizeof line, "binst stage first=%llu stage=%s src=%s order=read,unread,unknown need=%llu,%llu,%llu cut=%llu,%llu,%llu",
+                     first, stages[st], lib ? "lib" : "live", (unsigned long long)need[2], (unsigned long long)need[1],
+                     (unsigned long long)need[0], (unsigned long long)cut[2], (unsigned long long)cut[1], (unsigned long long)cut[0]);
+            emit(ctx, line);
+        }
+    }
+}
+
 static void fl_dump_records(void) {
     FILE *file = NULL;
 #if defined(__ANDROID__)
@@ -337,6 +390,7 @@ static void fl_dump_records(void) {
     if (!file) __android_log_print(ANDROID_LOG_WARN, "S2Arm", "direct frame-log file open failed errno=%d", errno);
     else started = 1;
 #endif
+    fl_dump_binst(s2a_fl_platform_emit, file);
     s2a_fl_dump(&g_fl, s2a_fl_platform_emit, file);
     if (file && fclose(file) != 0) {
 #if defined(__ANDROID__)
@@ -349,6 +403,10 @@ void nvn_vk_frame_log_dump(void) {
     if (!s2a_fl_enabled() || !fl_seal(0)) return;
     fl_dump_records();
     // 调用者已停稳前端。清环供同一进程的下一段会话使用。
+    if (g_binst_seen) {
+        memset(g_binst_windows, 0, sizeof g_binst_windows);
+        g_binst_seen = 0;
+    }
     s2a_fl_reset(&g_fl);
     fl_gpu_frame_reset();
 }
