@@ -17,6 +17,7 @@ void nvn_vk_cold_mirror_track(nvn_gpu_buf buf) {
 }
 
 void nvn_vk_cold_mirror_host_write(nvn_gpu_buf buf, uint64_t off, uint64_t bytes) {
+    load_dc_vb_write(buf, off, bytes, LDC_WRITE_HOST_PUBLISH, (struct load_dc_order){.part = LDC_PART_HOST});
     if (!buf || !buf->cold_ledger || !bytes || !buf_range(buf, off, bytes)) return;
     pthread_mutex_lock(&g_submit_mu);
     __atomic_add_fetch(&buf->cold_generation, 1, __ATOMIC_RELAXED);
@@ -26,9 +27,10 @@ void nvn_vk_cold_mirror_host_write(nvn_gpu_buf buf, uint64_t off, uint64_t bytes
     pthread_mutex_unlock(&g_submit_mu);
 }
 
-static void cold_note_write(nvn_gpu_cmd c, nvn_gpu_buf buf, uint64_t off, uint64_t bytes,
-                            unsigned writer, int exact) {
-    if (!buf || !buf->cold_ledger || !bytes) return;
+static void cold_note_write_kind(nvn_gpu_cmd c, nvn_gpu_buf buf, uint64_t off, uint64_t bytes,
+                                 unsigned writer, int exact, enum load_dc_vb_write_kind kind) {
+    load_dc_vb_gpu_write(c, buf, off, bytes, kind);
+    if (!g.cold_enabled || !buf || !buf->cold_ledger || !bytes) return;
     __atomic_add_fetch(&buf->cold_generation, 1, __ATOMIC_RELAXED);
     if (c->cold_events_lost) return;
     if (!buf_range(buf, off, bytes)) { off = 0; bytes = buf->bytes; writer = 0; exact = 0; }
@@ -43,8 +45,28 @@ static void cold_note_write(nvn_gpu_cmd c, nvn_gpu_buf buf, uint64_t off, uint64
     c->cold_events[c->cold_nevents++] = (struct cold_event){buf, off, bytes, c->cold_barriers, writer, exact};
 }
 
+static void cold_note_write(nvn_gpu_cmd c, nvn_gpu_buf buf, uint64_t off, uint64_t bytes, unsigned writer, int exact) {
+    const enum load_dc_vb_write_kind kind = writer == COLD_READ_COMPUTE ? LDC_WRITE_COMPUTE :
+        writer == COLD_READ_GRAPHICS ? LDC_WRITE_GRAPHICS : writer == COLD_READ_TRANSFER ? LDC_WRITE_TRANSFER : LDC_WRITE_UNKNOWN;
+    cold_note_write_kind(c, buf, off, bytes, writer, exact, kind);
+}
+
 static void cold_track_shader_writes(nvn_gpu_cmd c, const struct nvn_gpu_pipe_s *p,
                                      unsigned stage, unsigned writer) {
+    if (g.load_dc_diag_on) {
+        for (unsigned e = 0; e < p->stage_nent[stage]; e++) {
+            const nvn_gpu_layout_ent *entry = &p->stage_ents[stage][e];
+            if (!(entry->access & NVN_GPU_ACC_W) ||
+                (entry->cls != NVN_GPU_RES_SSBO && entry->cls != NVN_GPU_RES_IMAGE_TBUF)) continue;
+            unsigned found = 0;
+            for (unsigned i = 0; i < c->nbinds[stage]; i++) {
+                const nvn_gpu_binding *b = &c->binds[stage][i].b;
+                if (b->ent == e && b->cls == entry->cls &&
+                    (b->cls == NVN_GPU_RES_SSBO ? b->u.b.buf != NULL : b->u.view && b->u.view->buf)) found++;
+            }
+            if (found != (entry->count ? entry->count : 1u)) load_dc_vb_unknown_write(c);
+        }
+    }
     for (unsigned i = 0; i < c->nbinds[stage]; i++) {
         const nvn_gpu_binding *b = &c->binds[stage][i].b;
         if (b->ent >= p->stage_nent[stage] || !(p->stage_ents[stage][b->ent].access & NVN_GPU_ACC_W)) continue;

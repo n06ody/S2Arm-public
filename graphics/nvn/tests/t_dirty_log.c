@@ -47,6 +47,20 @@ static void collect(void *user, uintptr_t a, uintptr_t b) {
 }
 static int read_log(const void *span, uint64_t id, uint64_t *cur) { memset(g_hit, 0, sizeof g_hit); g_events = 0; return nvn_dirty_log_read(span, id, cur, collect, NULL); }
 
+static sig_atomic_t g_guest_write;
+static int is_guest_pc(void *context) { (void)context; return g_guest_write; }
+static enum nvn_dirty_log_source g_source;
+static void collect_source(void *user, uintptr_t a, uintptr_t b, enum nvn_dirty_log_source source) {
+    g_source = source;
+    collect(user, a, b);
+}
+static int read_source(const void *span, uint64_t id, uint64_t *cur, enum nvn_dirty_log_source expect, size_t page) {
+    g_events = 0;
+    memset(g_hit, 0, sizeof g_hit);
+    return nvn_dirty_log_read_source(span, id, cur, collect_source, NULL) &&
+           g_events == 1 && g_hit[page] && g_source == expect;
+}
+
 int main(void) {
     struct sigaction sa = {0}; sa.sa_sigaction = on_sig; sa.sa_flags = SA_SIGINFO;
     sigaction(SIGBUS, &sa, NULL); sigaction(SIGSEGV, &sa, NULL);
@@ -80,6 +94,29 @@ int main(void) {
     mem[10 * pg + 1] = 0x32;   // 已可写：不再缺页、不再有事件（两次加保护之间一页至多一条）
     CK(g_fault_count == f0 + 1 && read_log(span, id, &cur) && g_events == 0);
     nvn_dirty_protect(mem + 10 * pg, pg); CK(nvn_dirty_page_armed(span, mem + 10 * pg));
+
+    // Annotated and ordinary readers see the same page geometry. Opening
+    // by eager writeback permits subsequent guest writes without a fault.
+    uint64_t annotated = cur;
+    nvn_dirty_log_source_enable(1);
+    nvn_dirty_read_probe_set_guest_pc(is_guest_pc);
+    struct nvn_dirty_log_eager eager;
+    nvn_dirty_log_eager_begin(&eager, (uintptr_t)mem, 1, mem + 12 * pg + 4, 4);
+    *(volatile uint8_t *)(mem + 12 * pg + 4) = 0x82;
+    nvn_dirty_log_eager_end(&eager);
+    CK(read_source(span, id, &annotated, NVN_DIRTY_LOG_EAGER_1, 12));
+    CK(read_log(span, id, &cur) && g_hit[12] && !g_hit[11] && !g_hit[13]);
+    g_guest_write = 1;
+    *(volatile uint8_t *)(mem + 12 * pg + 5) = 0x84;
+    CK(read_log(span, id, &cur) && g_events == 0);
+    *(volatile uint8_t *)(mem + 13 * pg) = 0x83;
+    g_guest_write = 0;
+    CK(read_source(span, id, &annotated, NVN_DIRTY_LOG_GUEST_FAULT, 13));
+    CK(read_log(span, id, &cur) && g_hit[13]);
+    nvn_dirty_log_source_enable(0);
+    *(volatile uint8_t *)(mem + 14 * pg) = 0x81;
+    CK(read_source(span, id, &annotated, NVN_DIRTY_LOG_UNKNOWN, 14));
+    CK(read_log(span, id, &cur) && g_hit[14]);
 
     // 宿主写前准备整段解除：一条事件覆盖整段
     g_prep(mem + 32 * pg, 16 * pg);

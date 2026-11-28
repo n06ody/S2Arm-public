@@ -10,7 +10,7 @@ mkdir -p "$out/shaders"
 : "${S2A_VK_LAYER_DIR:?validation required}"
 [ -f "$S2A_VK_LAYER_DIR/VkLayer_khronos_validation.json" ] || { echo 'Khronos validation layer missing' >&2; exit 2; }
 [ -f "$repo/build/c883-ndk/vulkan/vulkan_core.h" ] || { echo 'NDK 29 headers missing' >&2; exit 2; }
-for shader in quad.vert quad.frag; do
+for shader in quad.vert quad.frag compute_read_args.comp; do
     "${GLSLC:-glslc}" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/$shader" -o "$out/shaders/$shader.spv"
 done
 inc=()
@@ -36,7 +36,7 @@ export VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt"
 failed=0
 for dq in 0 1; do
     if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; else unset S2A_TEST_NVK_DQ; fi
-    for arm in off gap overlap pending alias; do
+    for arm in off gap overlap pending alias exact-pending-gap exact-pending-hit exact-grown-gap span-pending span-read; do
         marker='^MIRROR_HOIST '
         if [ "$arm" = alias ]; then marker='^VPOOL_ALIAS '; fi
         log="$out/dq$dq-$arm.log"
@@ -49,6 +49,51 @@ for dq in 0 1; do
             cat "$log" >&2
             failed=1
         fi
+    done
+    for timeline in 0 1; do
+        if [ "$timeline" = 1 ]; then export S2A_TEST_ROT_TIMELINE=1; else unset S2A_TEST_ROT_TIMELINE; fi
+        for ready_diag in 0 1; do
+            if [ "$ready_diag" = 1 ]; then export S2A_TEST_ROT_READY_DIAG=1; else unset S2A_TEST_ROT_READY_DIAG; fi
+            for wide in 0 1; do
+                if [ "$wide" = 1 ]; then arm=rot-cap32-on; else arm=rot-cap32-off; fi
+                log="$out/dq$dq-timeline$timeline-ready$ready_diag-$arm.log"
+                rc=0
+                timeout 20 "$out/test" "$out/shaders" "$arm" > "$log" 2>&1 || rc=$?
+                ready_lines=$(grep -c 'land-defer-record-ready.*max_ready_spans=' "$log" || true)
+                empty_lines=$(grep -c 'land-defer-record-no-ready.*never_synced=' "$log" || true)
+                if [ "$rc" -ne 0 ] || [ "$ready_lines" -ne "$ready_diag" ] || [ "$empty_lines" -ne "$ready_diag" ] ||
+                   ! grep -q '^device: llvmpipe' "$log" ||
+                   ! grep -Fxq "ROT_CAP wide=$wide writes=18 switched=$wide exact_copy_and_eager_ok=1" "$log" ||
+                   grep -qE 'Validation Error|VUID-|SYNC-HAZARD' "$log"; then
+                    echo "【红】混合轮转 DQ=$dq timeline=$timeline ready_diag=$ready_diag arm=$arm rc=$rc" >&2
+                    cat "$log" >&2
+                    failed=1
+                else
+                    printf 'PASS mixed rotation DQ=%d timeline=%d wide=%d writes=18 ready_diag=%d\n' "$dq" "$timeline" "$wide" "$ready_diag"
+                fi
+            done
+        done
+        for mode in off on dirty; do
+            enabled=1 dirty=0 switched=0
+            if [ "$mode" = off ]; then enabled=0; fi
+            if [ "$mode" = on ]; then switched=1; fi
+            if [ "$mode" = dirty ]; then dirty=1; fi
+            log="$out/dq$dq-timeline$timeline-rot-range-$mode.log"
+            rc=0
+            timeout 20 "$out/test" "$out/shaders" "rot-range-$mode" > "$log" 2>&1 || rc=$?
+            if [ "$rc" -ne 0 ] ||
+               ! grep -q '^device: llvmpipe' "$log" ||
+               ! grep -Fxq "ROT_RANGE enabled=$enabled dirty=$dirty writes=18 switched=$switched exact_copy_and_eager_ok=1" "$log" ||
+               ! grep -Eq "land-defer-record-range-proof.* legacy_missed_pages=[1-9][0-9]* .* accepted=$switched$" "$log" ||
+               grep -qE 'Validation Error|VUID-|SYNC-HAZARD' "$log"; then
+                echo "【红】逐范围轮转 DQ=$dq timeline=$timeline arm=$mode rc=$rc" >&2
+                cat "$log" >&2
+                failed=1
+            else
+                printf 'PASS range proof DQ=%d timeline=%d enabled=%d dirty=%d switched=%d writes=18\n' \
+                       "$dq" "$timeline" "$enabled" "$dirty" "$switched"
+            fi
+        done
     done
 done
 exit "$failed"
