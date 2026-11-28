@@ -277,7 +277,33 @@ static void disp_field_test(void) {
     g_dt_on = 0;
 }
 
+static void binst_window_test(void) {
+    int saved = g_fl_on;
+    g_fl_on = 0;
+    nvn_vk_frame_log_binst(0, 3, 1, 1, 2);
+    CHECK(!g_binst_seen);
+    g_fl_on = 1;
+    nvn_vk_frame_log_binst(0, 3, 1, 1, 2);
+    nvn_vk_frame_log_binst(1, 3, 1, 1, 2);
+    for (unsigned i = 0; i < BINST_WINDOW; ++i) s2a_fl_note(&g_fl, i);
+    nvn_vk_frame_log_binst(0, 4, 0, 0, 0);
+    CHECK(fl_seal(1));
+    nvn_vk_frame_log_binst(1, 4, 0, 0, 0); // late event after sealing
+    g_bloblen = 0;
+    fl_dump_binst(cap_emit, NULL);
+    g_blob[g_bloblen] = 0;
+    CHECK(strstr(g_blob, "first=0 span=64 indirect=1 cuts=1"));
+    CHECK(strstr(g_blob, "first=0 stage=vs src=lib order=read,unread,unknown need=1,0,0 cut=1,0,0"));
+    CHECK(strstr(g_blob, "first=0 stage=fs src=lib order=read,unread,unknown need=0,1,0 cut=0,1,0"));
+    CHECK(strstr(g_blob, "first=64 stage=gs src=live order=read,unread,unknown need=0,0,1 cut=0,0,0"));
+    memset(g_binst_windows, 0, sizeof g_binst_windows);
+    g_binst_seen = 0;
+    s2a_fl_reset(&g_fl);
+    g_fl_on = saved;
+}
+
 int main(void) {
+    binst_window_test();
     concurrent_snapshot_test();
     gpu_field_test();
     gpu_frame_source_test();
