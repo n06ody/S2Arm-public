@@ -5,6 +5,7 @@ struct buf_alias { uint64_t lo, hi, phys, pool; };
 static struct buf_alias *aliases;
 static size_t alias_count, alias_cap;
 static int aliases_live;
+static uint64_t alias_epoch;
 static size_t alias_lower_bound(uint64_t addr) {
     size_t lo = 0, hi = alias_count;
     while (lo < hi) {
@@ -30,6 +31,8 @@ static void alias_stale(struct shadow *s, struct mirror *m, uint64_t at, uint64_
     if (p >= s->npages) return;
     if (q >= s->npages) q = s->npages - 1;
     if (m->path == MP_LOG) stale_set(m, p, q);
+    const uint64_t off = at - (uintptr_t)s->mem;
+    record_rot_ready_dirty(m, off, off + len, READY_ALIAS_DIRTY);
     memset(m->synced + p, 0, (q - p + 1) * sizeof *m->synced);
 }
 static void alias_dirty(const struct buf_alias *a, uint64_t lo, uint64_t hi) {
@@ -80,6 +83,7 @@ int rp_buf_alias_set(uint64_t at, uint64_t len, uint64_t phys) {
         struct buf_alias a = {at, end, phys, (uintptr_t)pool};
         alias_dirty(&a, at, end);
     }
+    if (rp_buf_land_guard_active()) alias_epoch++;
     __atomic_store_n(&aliases_live, alias_count != 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_bmu);
     return 1;

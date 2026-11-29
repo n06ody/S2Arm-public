@@ -20,9 +20,11 @@ void nvn_gpu_vk_test_cold_overwrite(nvn_gpu_cmd, nvn_gpu_buf, uint64_t) __attrib
 void nvn_gpu_vk_test_cold_args(nvn_gpu_cmd c, nvn_gpu_buf dst, uint64_t off) __attribute__((weak));
 
 static nvn_gpu_err err;
-static int dq, enabled = 1;
+static int dq, enabled = 1, guard_mode;
+static nvn_gpu_buf frame_source;
+static uint32_t frame_drv0;
 static unsigned dispatches, indirects, binds, epoch_binds, bad;
-static VkPipeline last_bind;
+static VkPipeline last_bind, pair_pipelines[2];
 static PFN_vkCmdDispatch real_dispatch;
 static PFN_vkCmdDrawIndirect real_indirect;
 static PFN_vkCmdBindPipeline real_bind;
@@ -38,12 +40,18 @@ static VKAPI_ATTR void VKAPI_CALL observe_indirect(VkCommandBuffer c, VkBuffer b
                                                   uint32_t count, uint32_t stride) {
     REQUIRE(count == 1 && stride == sizeof(VkDrawIndirectCommand));
     if (last_bind) epoch_binds++;
+    if (indirects < 2) pair_pipelines[indirects] = last_bind;
     last_bind = VK_NULL_HANDLE;
     indirects++;
     real_indirect(c, b, off, count, stride);
 }
 static VKAPI_ATTR void VKAPI_CALL observe_bind(VkCommandBuffer c, VkPipelineBindPoint point, VkPipeline p) {
     if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        if (!p) {
+            fflush(stdout);
+            fprintf(stderr, "FAIL cold-guard actual vkCmdBindPipeline received VK_NULL_HANDLE for graphics PSO\n");
+            exit(1);
+        }
         last_bind = p;
         binds++;
     }
@@ -74,7 +82,8 @@ void nvn_plat_safepoint(void) {}
 void nvn_plat_log(int l, const char *cat, const char *line) { fprintf(stderr, "[%s] %s\n", cat, line); }
 int nvn_plat_flag(const char *name, int def) {
     if (!strcmp(name, "nvk_dq")) return dq;
-    if (enabled && !strcmp(name, "nvk_cold_guard")) return 1;
+    if (!strcmp(name, "nvk_sync2") && getenv("S2A_COLD_TEST_SYNC2")) return 1;
+    if (!strcmp(name, "nvk_cold_guard")) { REQUIRE(def == 0); return guard_mode; }
     return def;
 }
 static void done(void *user, const nvn_gpu_done *d) { REQUIRE(d->status == NVN_GPU_DONE_OK); }
@@ -112,14 +121,15 @@ static nvn_gpu_shader load(const char *dir, const char *name, nvn_gpu_stage stag
 
 enum { WIDTH = 8, HEIGHT = 4, IMAGE_BYTES = WIDTH * HEIGHT * 4, OFF = 256, FIELD_WORD = 3, DRIVER_BYTE = 16, DRIVER_MASK = 15, DRIVER_VALUE = 4,
        FIRST_WORD = FIELD_WORD + DRIVER_VALUE / 4, STRIDE = 5, COUNT = 65,
-       WORDS = FIRST_WORD + (COUNT - 1) * STRIDE + 1, TRANSFER_BYTES = (WORDS - 1) * 4 };
-enum mode { BASE, AA, AB, MISSING_FRONT, MISSING_TAIL, SHORT, BIND_CHANGED, PREFIX_CHANGED,
+       WORDS = FIRST_WORD + (COUNT - 1) * STRIDE + 1 };
+enum mode { BASE, AA, AB, MISSING_FRONT, MISSING_TAIL, SHORT, MISSING_PREFIX, SHORT_PREFIX, WIDE_DOMAIN, BIND_CHANGED, PREFIX_CHANGED,
             AUTO, AUTO_HOST, AUTO_MISSING_FRONT, AUTO_MISSING_TAIL, AUTO_PRE, AUTO_COMMITTED, AUTO_ABORT, AUTO_CHANGED,
             AUTO_FRAGMENTED_PRE, AUTO_FRAGMENTED_COMMITTED };
 static const uint32_t formats[] = {NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8UI};
 
-static nvn_gpu_pipe make_pipe(nvn_gpu_shader vs, nvn_gpu_shader fs) {
+static nvn_gpu_pipe make_pipe(nvn_gpu_shader vs, nvn_gpu_shader fs, uint32_t front) {
     nvn_gpu_pipe_desc p = {0};
+    p.poly.front = front;
     p.poly.mode = NVN_POLYGON_MODE_FILL;
     p.color.logic_op = 3;
     p.prim = 4;
@@ -143,6 +153,7 @@ static struct comparison run_case(nvn_gpu_pipe a, nvn_gpu_pipe b, nvn_gpu_pipe p
     GPU(nvn_gpu_cmd_begin(NULL, &c, &err));
     dispatches = indirects = binds = epoch_binds = 0;
     last_bind = VK_NULL_HANDLE;
+    memset(pair_pipelines, 0, sizeof pair_pipelines);
     nvn_gpu_tex tex[2];
     nvn_gpu_view views[2];
     nvn_gpu_pass_desc pass = {.ncolor = 2, .w = WIDTH, .h = HEIGHT, .layers = 1};
@@ -159,15 +170,24 @@ static struct comparison run_case(nvn_gpu_pipe a, nvn_gpu_pipe b, nvn_gpu_pipe p
     nvn_gpu_buf src, sentinel, alt = NULL, out;
     const int automatic = mode >= AUTO;
     uint32_t initial[(OFF / 4) + WORDS] = {0};
-    GPU(nvn_gpu_buf_create(sizeof initial, NVN_GPU_MEM_SHARED, initial, &src, &err));
+    if (frame_source) src = frame_source;
+    else GPU(nvn_gpu_buf_create(sizeof initial, NVN_GPU_MEM_SHARED, initial, &src, &err));
     if (automatic && nvn_vk_cold_mirror_track) nvn_vk_cold_mirror_track(src);
     GPU(nvn_gpu_buf_create(OFF + WORDS * 4, NVN_GPU_MEM_DEVICE, NULL, &sentinel, &err));
     if (mode == BIND_CHANGED) GPU(nvn_gpu_buf_create(OFF + WORDS * 4, NVN_GPU_MEM_DEVICE, NULL, &alt, &err));
+    const uint32_t drv0 = frame_source ? frame_drv0 : DRIVER_VALUE;
+    const unsigned first_word = FIELD_WORD + (drv0 & DRIVER_MASK) / sizeof(uint32_t);
+    const unsigned last_word = first_word + (COUNT - 1) * STRIDE;
+    const size_t transfer_bytes = last_word * sizeof(uint32_t);
     uint32_t words[WORDS];
     // Poison stride holes. They are addressable SSBO bytes but do not count.
     for (unsigned i = 0; i < WORDS; i++) words[i] = 0xf00u;
     for (unsigned i = 0; i < COUNT; i++)
-        words[FIRST_WORD + i * STRIDE] = data == 1 || (data == 2 && i == COUNT - 1) ? 3 : 0;
+        words[first_word + i * STRIDE] = data == 1 || (data == 2 && i == COUNT - 1) ? 3 : 0;
+    if (mode == MISSING_PREFIX) {
+        // A fabricated zero prefix scans a different, entirely zero domain and selects the wrong fragment.
+        for (unsigned i = 0; i < COUNT; i++) words[FIELD_WORD + i * STRIDE] = 0;
+    }
     if (mode == PREFIX_CHANGED) {
         words[FIELD_WORD] = words[FIRST_WORD];
         words[WORDS - 2] = words[WORDS - 1];
@@ -179,7 +199,7 @@ static struct comparison run_case(nvn_gpu_pipe a, nvn_gpu_pipe b, nvn_gpu_pipe p
         GPU(nvn_gpu_cmd_begin(&pd, &pre, &err));
     }
     const size_t skip_front = mode == AUTO_MISSING_FRONT ? (FIRST_WORD + 1) * sizeof(uint32_t) : 0;
-    const size_t init_end = !automatic || mode == AUTO_MISSING_TAIL ? TRANSFER_BYTES : sizeof words;
+    const size_t init_end = !automatic || mode == AUTO_MISSING_TAIL ? transfer_bytes : sizeof words;
     if (mode == AUTO_HOST) {
         memcpy(nvn_gpu_buf_cpu(src) + OFF, words, sizeof words);
         if (nvn_vk_cold_mirror_host_write) nvn_vk_cold_mirror_host_write(src, OFF, sizeof words);
@@ -196,14 +216,14 @@ static struct comparison run_case(nvn_gpu_pipe a, nvn_gpu_pipe b, nvn_gpu_pipe p
         else GPU(nvn_gpu_cmd_commit(pre, ++*signal, done, NULL, &err));
         pre = NULL;
     }
-    const uint32_t tail = words[WORDS - 1];
+    const uint32_t tail = words[last_word];
     if (alt) nvn_gpu_buf_write(c, alt, OFF, words, sizeof words);
     words[FIRST_WORD] = words[FIELD_WORD] = 7;
     words[WORDS - 1] = words[WORDS - 2] = 9;
     nvn_gpu_buf_write(c, sentinel, OFF, words, sizeof words);
     nvn_gpu_caps caps;
     nvn_gpu_caps_get(&caps);
-    const uint32_t tail_at = OFF + TRANSFER_BYTES;
+    const uint32_t tail_at = OFF + transfer_bytes;
     const uint32_t producer_at = tail_at - tail_at % caps.min_ssbo_align;
     const nvn_gpu_binding target = {.cls = NVN_GPU_RES_SSBO,
         .u.b = {src, producer_at, tail_at + sizeof(uint32_t) - producer_at}};
@@ -217,7 +237,7 @@ static struct comparison run_case(nvn_gpu_pipe a, nvn_gpu_pipe b, nvn_gpu_pipe p
     enum { DRIVER_BYTES = 32 };
     GPU(nvn_gpu_arena_alloc(c, DRIVER_BYTES, OFF, &driver, &err));
     uint32_t driver_words[8] = {0};
-    driver_words[DRIVER_BYTE / 4] = DRIVER_VALUE;
+    driver_words[DRIVER_BYTE / 4] = drv0;
     memcpy(driver.cpu, driver_words, sizeof driver_words);
     other_driver = driver;
     if (mode == PREFIX_CHANGED) {
@@ -232,11 +252,17 @@ static struct comparison run_case(nvn_gpu_pipe a, nvn_gpu_pipe b, nvn_gpu_pipe p
     REQUIRE(nvn_gpu_buf_access_span(driver.buf, driver.off, DRIVER_BYTES, &domain.prefix.binding));
     struct nvn_vk_cold_publication pub[2] = {{.writers = COLD_READ_TRANSFER}, {.writers = COLD_READ_COMPUTE}};
     REQUIRE(nvn_gpu_buf_access_span(src, OFF, sizeof words, &domain.binding));
-    REQUIRE(nvn_gpu_buf_access_span(src, OFF, TRANSFER_BYTES, &pub[0].span));
-    REQUIRE(nvn_gpu_buf_access_span(src, OFF + TRANSFER_BYTES, sizeof words - TRANSFER_BYTES, &pub[1].span));
+    REQUIRE(nvn_gpu_buf_access_span(src, OFF, transfer_bytes, &pub[0].span));
+    REQUIRE(nvn_gpu_buf_access_span(src, OFF + transfer_bytes, sizeof words - transfer_bytes, &pub[1].span));
     const nvn_gpu_draw_args draw = {.prim = 4, .count = 3, .instances = 1, .first = 5};
     struct comparison r = {0};
-    if (mode == SHORT) domain.binding.bytes -= sizeof(uint32_t);
+    if (mode == SHORT) domain.binding.bytes--; // Only the last byte of the final word is outside the descriptor.
+    if (mode == MISSING_PREFIX) domain.prefix.buf = NULL;
+    if (mode == SHORT_PREFIX) domain.prefix.binding.bytes = DRIVER_BYTE + sizeof(uint32_t) - 1;
+    if (mode == WIDE_DOMAIN) {
+        domain.first_word = UINT32_MAX;
+        domain.stride_words = UINT32_MAX;
+    }
     if (mode == BIND_CHANGED) nvn_gpu_barrier(c, 0);
     if (automatic && nvn_vk_cold_guard_auto)
         r.armed = nvn_vk_cold_guard_auto(c, pre, a, b, &draw, &domain);
@@ -276,7 +302,7 @@ static struct comparison run_case(nvn_gpu_pipe a, nvn_gpu_pipe b, nvn_gpu_pipe p
         nvn_gpu_view_release(views[i]);
         nvn_gpu_tex_release(tex[i]);
     }
-    nvn_gpu_buf_release(src, NULL, NULL);
+    if (!frame_source) nvn_gpu_buf_release(src, NULL, NULL);
     nvn_gpu_buf_release(sentinel, NULL, NULL);
     if (alt) nvn_gpu_buf_release(alt, NULL, NULL);
     if (pre) GPU(nvn_gpu_cmd_commit(pre, ++*signal, done, NULL, &err));
@@ -294,6 +320,9 @@ static struct comparison run_case(nvn_gpu_pipe a, nvn_gpu_pipe b, nvn_gpu_pipe p
         memcpy(actual, memory + ARGS_OFFSET, sizeof actual);
         const VkDrawIndirectCommand want[] = {{3, data != 0, 5, 0}, {3, data == 0, 5, 0}};
         r.bad_args = memcmp(actual, want, sizeof want) != 0;
+        if (r.selected)
+            r.bad_args |= !pair_pipelines[0] || !pair_pipelines[1] ||
+                          pair_pipelines[0] == pair_pipelines[1] || last_bind != pair_pipelines[0];
     }
     nvn_gpu_buf_release(out, NULL, NULL);
     return r;
@@ -321,10 +350,11 @@ static void check(const char *tag, struct comparison r, const struct comparison 
 
 int main(int argc, char **argv) {
     REQUIRE(argc == 4);
-    dq = atoi(argv[2]); enabled = atoi(argv[3]);
+    dq = atoi(argv[2]); guard_mode = atoi(argv[3]); enabled = guard_mode != 0;
     struct s2a_vk_device dev;
     char why[256];
     if (s2a_vk_device_create(&dev, why, sizeof why)) { fprintf(stderr, "%s\n", why); return 2; }
+    if (getenv("S2A_COLD_TEST_SYNC2")) REQUIRE(dev.synchronization2_enabled && dev.cmd_pipeline_barrier2);
     const nvn_gpu_open_desc open = {.host_device = &dev, .app_label = "cold-guard"};
     GPU(nvn_gpu_open(&open, &err));
     const nvn_gpu_layout_ent slots[] = {
@@ -365,7 +395,7 @@ int main(int argc, char **argv) {
     REQUIRE(!nvk_cold_asset_parse(asset, asset_bytes, identity, original_sha, &wrong_layout, &verified));
     free(asset);
     free(original_code);
-    nvn_gpu_pipe a = make_pipe(vs, fs[0]), aa = make_pipe(vs, fs[1]), b = make_pipe(vs, fs[2]);
+    nvn_gpu_pipe a = make_pipe(vs, fs[0], 0), aa = make_pipe(vs, fs[1], 0), b = make_pipe(vs, fs[2], 0);
     REQUIRE(a != aa && a != b && aa != b);
     const nvn_gpu_layout_ent producer_slot = {
         .cls = NVN_GPU_RES_SSBO, .count = 1, .access = NVN_GPU_ACC_W, .stages = 1u << NVN_GPU_SH_CS,
@@ -391,6 +421,9 @@ int main(int argc, char **argv) {
         check("missing-front", run_case(a, b, producer, MISSING_FRONT, data, &signal), &ref, 0, 0, data);
         check("missing-tail", run_case(a, b, producer, MISSING_TAIL, data, &signal), &ref, 0, 0, data);
         check("short-binding", run_case(a, b, producer, SHORT, data, &signal), &ref, 0, 0, data);
+        check("missing-drv0-buffer", run_case(a, b, producer, MISSING_PREFIX, data, &signal), &ref, 0, 0, data);
+        check("partial-drv0-word", run_case(a, b, producer, SHORT_PREFIX, data, &signal), &ref, 0, 0, data);
+        check("wide-domain", run_case(a, b, producer, WIDE_DOMAIN, data, &signal), &ref, 0, 0, data);
         check("changed-binding", run_case(a, b, producer, BIND_CHANGED, data, &signal), &ref, enabled, 0, data);
         check("changed-prefix", run_case(a, b, producer, PREFIX_CHANGED, data, &signal), &ref, enabled, 0, data);
         check("auto-mixed", run_case(a, b, producer, AUTO, data, &signal), &ref, enabled, enabled, data);
@@ -402,6 +435,23 @@ int main(int argc, char **argv) {
         check("auto-aborted-pre", run_case(a, b, producer, AUTO_ABORT, data, &signal), &ref, 0, 0, data);
         check("auto-changed-source", run_case(a, b, producer, AUTO_CHANGED, data, &signal), &ref, enabled, 0, data);
     }
+    REQUIRE(dev.eds1_enabled);
+    nvn_gpu_pipe alias_a = make_pipe(vs, fs[0], NVN_FRONT_FACE_CCW);
+    nvn_gpu_pipe alias_b = make_pipe(vs, guard_mode == 2 ? fs[1] : fs[2], NVN_FRONT_FACE_CCW);
+    REQUIRE(alias_a != a && alias_b != (guard_mode == 2 ? aa : b));
+    const struct { unsigned data; uint32_t drv0; } frames[] = {
+        {0, 0xfffffff7}, {2, 0x21}, {0, 4}, {1, 3}, {2, 0x15}, {0, 0x10}
+    };
+    GPU(nvn_gpu_buf_create(OFF + WORDS * sizeof(uint32_t), NVN_GPU_MEM_SHARED, NULL, &frame_source, &err));
+    for (size_t i = 0; i < sizeof frames / sizeof frames[0]; i++) {
+        const unsigned data = frames[i].data;
+        frame_drv0 = frames[i].drv0;
+        const struct comparison ref = run_case(alias_a, alias_b, producer, BASE, data, &signal);
+        check("same-buffer-next-frame", run_case(alias_a, alias_b, producer, AUTO, data, &signal),
+              &ref, enabled, enabled, data);
+    }
+    nvn_gpu_buf_release(frame_source, NULL, NULL);
+    frame_source = NULL;
     for (unsigned i = 0; i < 3; i++) nvn_gpu_shader_release(fs[i]);
     nvn_gpu_shader_release(vs);
     nvn_gpu_shader_release(cs);
