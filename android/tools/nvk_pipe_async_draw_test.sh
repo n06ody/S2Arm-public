@@ -35,13 +35,42 @@ incs=(-I "$repo" -I "$repo/graphics/nvn/gfx/nvn" -I "$repo/graphics/nvn/gfx/nvn/
 srcs=("$repo/android/tests/nvk_pipe_async_draw_test.c" "$repo/graphics/nvn/tests/nvn_clear_view_unused.c")
 for f in rp_exec.c rp_copy_t2b.c rp_clear_tex.c rp_draw_tex.c rp_state.c rp_entry.c rp_res.c rp_buf.c rp_pass.c rp_present.c nvn_unimpl.c; do srcs+=("$repo/$rp/$f"); done
 srcs+=("$draw" "$repo/graphics/nvn/gfx/nvn/nvn_tex.c" "$repo/graphics/nvn/gfx/tex/nvn_deswizzle.c" "$demand" "$repo/android/native/nvn/nvn_pipe_pend.c" "$repo/graphics/nvn/gfx/nvn/nvn_first_use.c")
-weak=(); [ "$(uname -s)" = Darwin ] && read -r -a weak <<< "$(cd "$repo" && python3 tools/weak_link_decl.py flags replay)"
-flags=(-std=c11 -D_DEFAULT_SOURCE -DS2A_TEST_TS_ALLOC -DS2A_NVN_PIPE_DEMAND_TEST=1 -O1 -g -pthread -Wall -Wextra -Werror)
+weak=()
+if [ "$(uname -s)" = Darwin ]; then
+    for group in replay pipedemand; do
+        read -r -a group_flags <<< "$(python3 "$repo/tools/weak_link_decl.py" flags "$group")"
+        weak+=("${group_flags[@]}")
+    done
+fi
+flags=(-std=c11 -D_DEFAULT_SOURCE -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_NVN_PIPE_DEMAND_TEST=1 -O1 -g -pthread -Wall -Wextra -Werror)
 "$cc" "${flags[@]}" "${incs[@]}" -o "$tmp/t" "${srcs[@]}" ${weak[@]+"${weak[@]}"} -lm
 rc=0
+if [ "${1:-}" = --preview-attachments ]; then
+    for mode in preview-attachments preview-attachments-build preview-ledger; do
+        (cd "$repo" && timeout 30 "$tmp/t" "$mode") || rc=1
+    done
+    exit "$rc"
+fi
+if [ "${1:-}" = --preview-boundaries ]; then
+    for mode in preview-queue preview-ledger; do
+        (cd "$repo" && timeout 30 "$tmp/t" "$mode") || rc=1
+    done
+    exit "$rc"
+fi
+if [ "${1:-}" = --preview ] || [ "${1:-}" = --preview-build ]; then
+    modes=(preview-off preview-diag)
+    if [ "$1" = --preview-build ]; then modes=(preview-serial preview-build); fi
+    for mode in "${modes[@]}"; do
+        (cd "$repo" && timeout 30 "$tmp/t" "$mode") || rc=1
+    done
+    exit "$rc"
+fi
 (cd "$repo" && timeout 60 "$tmp/t" main) || rc=1
 (cd "$repo" && timeout 60 "$tmp/t" unbounded) || rc=1
 if [ -z "${S2A_PA_NEG:-}" ]; then
+    for mode in preview-off preview-diag preview-serial preview-build preview-queue preview-ledger preview-attachments preview-attachments-build; do
+        (cd "$repo" && timeout 30 "$tmp/t" "$mode") || rc=1
+    done
     "$cc" "${flags[@]}" -fsanitize=address -fno-omit-frame-pointer "${incs[@]}" -o "$tmp/ta" "${srcs[@]}" ${weak[@]+"${weak[@]}"} -lm
     leak=1; [ "$(uname -s)" = Darwin ] && leak=0
     (cd "$repo" && ASAN_OPTIONS=detect_leaks=$leak timeout 120 "$tmp/ta" main) || rc=1

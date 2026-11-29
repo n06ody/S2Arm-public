@@ -110,7 +110,7 @@ namespace S2A.DshVkLib
                         {
                             DshVk.CompileWithSpv(key, stage, cc.Value.Code, cc.Value.Ctl, outDir, xc, profile, imgLoadRaw, work);
                             made[key + "_b.json"] = Encoding.UTF8.GetBytes(DshCompiler.PackFiles[key + "_b.json"]);
-                            made[key + "_b.spv"] = DshVk.PackSpv[key + "_b.spv"];
+                            foreach (var (name, bytes) in DshVk.PackSpv) made[name] = bytes;
                         }
                         foreach (var (name, bytes) in made) Write(outDir, name, bytes);
                         if (ck != null && made.Count > 0) Store.Put(ck, made);
@@ -127,12 +127,15 @@ namespace S2A.DshVkLib
             return rows;
         }
 
-        /// <summary>把 keysDir 里逐键的 _b.json / _b.spv（几何：_vg&lt;t&gt;.json / .spv）打成离线 Vulkan 库写进 libDir（LibPack.PackFiles，头部记完整指纹 Fp）→ (红行, 汇总行)；libDir 里已有 lib.idx 报红</summary>
+        /// <summary>把 keysDir 里逐键的反射、SPIR-V、片元输出变体打成离线 Vulkan 库，头部记完整指纹 Fp。libDir 里已有 lib.idx 报红。</summary>
         public static (List<string> Bad, string Line) Pack(string keysDir, string libDir, string chain)
         {
             Directory.CreateDirectory(libDir);
             var vg = new System.Text.RegularExpressions.Regex(@"_vg\d\.(json|spv)\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
-            var names = Directory.EnumerateFiles(keysDir).Select(Path.GetFileName).Where(n => !n.StartsWith("._", StringComparison.Ordinal) && (n.EndsWith("_b.json", StringComparison.Ordinal) || n.EndsWith("_b.spv", StringComparison.Ordinal) || vg.IsMatch(n))).ToList();
+            var names = Directory.EnumerateFiles(keysDir).Select(Path.GetFileName)
+                .Where(n => !n.StartsWith("._", StringComparison.Ordinal) &&
+                    (n.EndsWith("_b.json", StringComparison.Ordinal) || n.EndsWith("_b.spv", StringComparison.Ordinal) ||
+                     n.EndsWith("_vf.bin", StringComparison.Ordinal) || vg.IsMatch(n))).ToList();
             return LibPack.PackFiles(names, n => File.ReadAllBytes(Path.Combine(keysDir, n)), libDir, chain, Fp);
         }
 
@@ -158,7 +161,7 @@ namespace S2A.DshVkLib
             var a = new Dictionary<string, string>();
             for (int i = 0; i + 1 < args.Length; i += 2) a[args[i]] = args[i + 1];
             foreach (var k in new[] { "--pkg", "--profile", "--out", "--spirv-cross", "--dsx" })
-                if (!a.ContainsKey(k)) { Console.Error.WriteLine("用法：dsh_vklib --pkg <包目录> --profile <配置档目录> --out <输出目录> --spirv-cross <命令行> --dsx <libdsx> [--work <工作目录>] [--lib <库目录> --chain <链号>] [--imgload-raw 0|1]；dsh_vklib --fp"); return 2; }
+                if (!a.ContainsKey(k)) { Console.Error.WriteLine("用法：dsh_vklib --pkg <包目录> --profile <配置档目录> --out <输出目录> --spirv-cross <命令行> --dsx <libdsx> [--work <工作目录>] [--lib <库目录> --chain <链号>] [--cold-assets <新目录>] [--imgload-raw 0|1]；dsh_vklib --fp"); return 2; }
             if (a.ContainsKey("--lib") != a.ContainsKey("--chain")) { Console.Error.WriteLine("--lib 与 --chain 要一起给"); return 2; }
             // --imgload-raw 1 = 出库目标档案有 shaderStorageImageReadWithoutFormat（只读非缓冲图像声明 Unknown）；缺省 0 = 最低档案，声明具体格式
             bool imgLoadRaw = a.GetValueOrDefault("--imgload-raw", "0") == "1";
@@ -182,6 +185,8 @@ namespace S2A.DshVkLib
                 if (bad.Count > 0) { foreach (var b in bad) Console.Error.WriteLine("[RED] " + b); return 1; }
                 Console.WriteLine(line);
             }
+            if (a.TryGetValue("--cold-assets", out var assets))
+                VkColdAssets.Export(a["--out"], assets, rows);
             return 0;
         }
     }

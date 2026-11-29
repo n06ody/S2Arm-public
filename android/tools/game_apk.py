@@ -13,7 +13,8 @@ with the rewritten modules inside the APK.
       warn and leave the APK on its default launcher icon. With --shader-pack <make_pack shader bake
       output root> (android/tools/bake_shaders.py <out>/pack, #1574) it also writes the
       deterministic assets/game/shaders.zip the runtime extracts as the offline shader pack.
-      Indexed shaders/s2a-cold-guard-v1/*.bin records are optional debug APK assets.
+      Generated shaders/direct/s2a-cold-guard-v1/fs-*.bin records are optional APK assets.
+      Manually keyed shaders/s2a-cold-guard-v1/*.bin records require a debug APK.
       Default out: build/android-game/<title id>.
       Build it with  S2ARM_ANDROID_GAME_DIR=<out, relative to the repo> bash android/docker/build.sh.
 
@@ -51,6 +52,7 @@ sys.path.insert(1, os.path.join(REPO, 'pack'))
 import display_name   # noqa: E402  桌面标签与 iPhone 同一函数：「<游戏自带 nacp 标题> S2Arm」（11-04 维护者）
 GRAPHICS_FEATURE = direct_library.GRAPHICS_FEATURE
 COLD_GUARD_PREFIX = 'shaders/s2a-cold-guard-v1/'
+VULKAN_COLD_PREFIX = 'shaders/direct/s2a-cold-guard-v1/'
 REFRESH_PAYLOAD = ('manifest.json', 'index.tsv', 'game-build-artifact.json', 'ctl/control.nacp')
 
 
@@ -284,6 +286,12 @@ def cold_guard_assets(rows):
         if not re.fullmatch('[0-9a-f]{64}[.]bin', name) or not 184 < size <= 16 * 1024 * 1024:
             raise ValueError(f'invalid cold guard asset index row: {rel}')
         yield rel, 'assets/s2a-cold-guard-v1/' + name
+    for rel in sorted(p for p in rows if p.startswith(VULKAN_COLD_PREFIX)):
+        name = rel[len(VULKAN_COLD_PREFIX):]
+        size, _ = rows[rel]
+        if not re.fullmatch('fs-[0-9a-f]{64}[.]bin', name) or not 264 < size <= 16 * 1024 * 1024:
+            raise ValueError(f'invalid generated cold guard asset index row: {rel}')
+        yield rel, 'assets/s2a-cold-guard-v1/' + name
 
 
 def previous_package(path, out, pack):
@@ -347,6 +355,7 @@ def resources(pack, apk, out, refresh_existing=False, reuse_from=None):
         except direct_library.LibraryError as error:
             sys.exit(f'{pack}: {error}')
     modules = sorted(p for p in rows if p.startswith('modules/'))
+    package, version_code, debug = apk_identity(apk)
     guard_assets = list(cold_guard_assets(rows))
     with zipfile.ZipFile(apk) as z:
         props = dict(line.split('=', 1) for line in z.read('assets/game/game.properties').decode('ascii').splitlines() if '=' in line)
@@ -361,8 +370,7 @@ def resources(pack, apk, out, refresh_existing=False, reuse_from=None):
             if (member not in z.namelist() or z.getinfo(member).file_size != expected_size
                     or hashlib.sha256(z.read(member)).hexdigest() != expected_sha):
                 raise ValueError(f'APK cold guard asset missing or differs: {member}')
-    package, version_code, debug = apk_identity(apk)
-    if guard_assets and not debug:
+    if not debug and any(rel.startswith(COLD_GUARD_PREFIX) for rel, _ in guard_assets):
         raise ValueError('cold guard assets require a debug APK')
     validate_apk_package(title_id, package, debug)
     if version_code != int(props.get('versionCode', '1')):

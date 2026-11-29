@@ -94,8 +94,12 @@ for arm in no-producer manual automatic-env automatic manual-normalized automati
     fi
 done
 # 每个消费者都有同输入、仅关闭跟踪的负控；间接参数在 CPU 写且不相交。
-for kind in vertex index vsbuf fsbuf tbuf image image-disjoint; do
+for kind in vertex index index-frozen vsbuf fsbuf tbuf image image-disjoint; do
  for suffix in enabled disabled; do
+    # VVL cannot infer an indirect index range. The adjacent direct index
+    # disabled arm supplies the SyncVal mutation; the frozen arm checks the
+    # real indexed-indirect command, barrier count and every output pixel.
+    if [ "$kind" = index-frozen ] && [ "$suffix" = disabled ]; then continue; fi
     arm="$kind-$suffix"; log="$out/dq$dq-$arm.log"
     set +e
     timeout 120 "$out/resources" "$out/shaders" "$arm" > "$log" 2>&1
@@ -143,4 +147,4 @@ for arm in env manual-env; do
     if [ "$arm" = manual-env ] && ! grep -q 'RAW=0 other_errors=0' <<< "$marker"; then failed=1; echo '【红】文件式配置屏障控制失败'; fi
 done
 [ "$failed" = 0 ] || exit 1
-echo '【绿】计算写→图形读：DQ 关/开各 14 个间接参数臂（含跨段、游戏屏障、再写、只读派发）及 7 类资源 × 开/关 14 臂，共 56 臂，4096 像素及参数正确，裸 Vulkan 检测器与文件配置对照符合断言'
+echo '【绿】计算写→图形读：DQ 关/开各 14 个间接参数臂（含跨段、游戏屏障、再写、只读派发）及 7 类资源 × 开/关 14 臂、冻结参数索引 1 臂，共 58 臂，4096 像素及参数正确，裸 Vulkan 检测器与文件配置对照符合断言'
