@@ -138,7 +138,7 @@ namespace S2A.DirectCompiler
         //   函数内 / 私有变量：只被 OpLoad / OpStore 用过（指针没有别的用法）时取所有存入值与初值的并集。
         //   变量读在任何写之前是未定义值（Ryujinx 的局部变量都是 SSA 值落地，定义支配使用），这里按「读到的是某次写入的值」算。
         // 回边（循环里的 phi / 自增变量）求值时遇到正在求的值 → null，不做加宽。
-        private sealed class IndexRange
+        internal sealed class IndexRange
         {
             const ulong Max = uint.MaxValue;
             readonly Dictionary<uint, int> _def = new();             // 结果 id → 指令起点
@@ -149,10 +149,11 @@ namespace S2A.DirectCompiler
             readonly uint[] _w;
             readonly Dictionary<uint, uint[]> _types;
             uint _glsl = uint.MaxValue;
+            readonly Func<uint, uint?> _proveLocalLoad;
 
-            public IndexRange(ReadOnlySpan<uint> w, Dictionary<uint, uint[]> types)
+            public IndexRange(ReadOnlySpan<uint> w, Dictionary<uint, uint[]> types, Func<uint, uint?> proveLocalLoad = null)
             {
-                _w = w.ToArray(); _types = types;
+                _w = w.ToArray(); _types = types; _proveLocalLoad = proveLocalLoad;
                 for (int i = 5; i < _w.Length;)
                 {
                     int n = (int)(_w[i] >> 16), op = (int)(_w[i] & 65535);
@@ -201,7 +202,7 @@ namespace S2A.DirectCompiler
             public (ulong Lo, ulong Hi)? Of(uint id)
             {
                 if (_memo.TryGetValue(id, out var known)) return known;
-                if (!_busy.Add(id)) return null;   // 回边：证不了
+                if ((_proveLocalLoad != null && _busy.Count >= 128) || !_busy.Add(id)) return null;   // 回边：证不了
                 (ulong, ulong)? r = Eval(id);
                 _busy.Remove(id);
                 _memo[id] = r;
@@ -212,6 +213,8 @@ namespace S2A.DirectCompiler
             {
                 if (!_def.TryGetValue(id, out int i)) return null;
                 int n = (int)(_w[i] >> 16), op = (int)(_w[i] & 65535);
+                // 零次循环的范围证明不从未经支配分析的内存或回边推断值。
+                if (_proveLocalLoad != null && op == 245) return null;
                 if (op != 12 && !Int32(_w[i + 1])) return null;   // 只算 32 位整数值
                 (ulong Lo, ulong Hi)? A(int k) => n > k ? Of(_w[i + k]) : null;
                 switch (op)
@@ -220,6 +223,7 @@ namespace S2A.DirectCompiler
                     case 83: case 113: case 124: return n == 4 && Int32(_w[i + 1]) ? A(3) : null;   // 复制 / 无符号扩宽（32→32）/ 位转换：位不变
                     case 61:
                     {
+                        if (_proveLocalLoad != null) return _proveLocalLoad(id) is uint source ? Of(source) : null;
                         if (n < 4 || !_stores.TryGetValue(_w[i + 3], out var vals) || _escaped.Contains(_w[i + 3]) || vals.Count == 0) return null;
                         (ulong, ulong)? u = Of(vals[0]);
                         for (int k = 1; k < vals.Count && u != null; k++) u = Union(u, Of(vals[k]));

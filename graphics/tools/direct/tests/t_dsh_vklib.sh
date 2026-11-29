@@ -43,7 +43,8 @@ F0=$(fp "$R")
 [[ $F0 =~ ^[0-9a-f]{16}$ ]] || red "VkFpPrint 没打出 16 位指纹（实 ${F0}）"
 ck "⑥ 编进工具的源码部分与 VkFpPrint 相同（${F0}）" "$F0" "$(sed -n 's/^VKFP_SRC=//p' "$T/test.out")"
 C=$T/fpcopy; V=$C/graphics/tools/direct/vklib
-copy() { rm -rf "$C" && mkdir -p "$C/graphics/tools/direct/dsh/batch" "$C/graphics/metal" "$C/graphics/dsx" "$C/translator" "$C/graphics/third_party" && cp "$R/graphics/tools/direct/dsh/DshVk.cs" "$C/graphics/tools/direct/dsh/" \
+copy() { rm -rf "$C" && mkdir -p "$C/graphics/tools/direct/dsh/batch" "$C/graphics/tools/direct/compiler" "$C/graphics/metal" "$C/graphics/dsx" "$C/translator" "$C/graphics/third_party" && cp "$R/graphics/tools/direct/dsh/DshVk.cs" "$C/graphics/tools/direct/dsh/" \
+  && cp "$R"/graphics/tools/direct/compiler/DirectColdLoop*.cs "$R/graphics/tools/direct/compiler/DirectComputeC0Reads.cs" "$C/graphics/tools/direct/compiler/" \
   && cp "$R/graphics/tools/direct/dsh/batch/PkgRead.cs" "$R/graphics/tools/direct/dsh/batch/LibPack.cs" "$C/graphics/tools/direct/dsh/batch/" \
   && cp -R "$R/graphics/tools/direct/vklib" "$V" && rm -rf "$V/bin" "$V/obj" && cp "$R"/graphics/metal/gal_abi.h "$C/graphics/metal/" && cp "$R"/graphics/dsx/dsx_abi.h "$R"/graphics/dsx/gal_spvx.[ch] "$R"/graphics/dsx/gal_spill.[ch] "$R"/graphics/dsx/gal_colorround.[ch] "$C/graphics/dsx/" \
   && cp "$R/translator/dmsh_chain.lock" "$C/translator/" && cp -R "$R/graphics/third_party/spirv_cross" "$C/graphics/third_party/" || red "拷不出指纹输入到 $C"; }

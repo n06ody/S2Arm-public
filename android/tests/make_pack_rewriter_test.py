@@ -80,6 +80,35 @@ class MakePackRewriterTest(unittest.TestCase):
         # F7：合成安卓产物根带合法的平台能力清单。
         (self.root / 's2a_caps.tsv').write_text('plat\tandroid\nwiden\t1\nfps60\t1\n')
 
+    def test_android_pack_indexes_cold_guard_assets(self):
+        sys.path.insert(0, str(MAKE.parent))
+        import game_apk
+
+        name = '01' * 32 + '.bin'
+        asset = self.root / 'shaders' / 's2a-cold-guard-v1' / name
+        asset.parent.mkdir(parents=True)
+        record = b'S2ACOLD2' + bytes(260)
+        asset.write_bytes(record)
+        generated_name = 'fs-' + '02' * 32 + '.bin'
+        generated = self.root / 'shaders' / 'direct' / 's2a-cold-guard-v1' / generated_name
+        generated.parent.mkdir(parents=True)
+        generated.write_bytes(record)
+        unrelated = self.root / 'shaders' / 'apple-only'
+        unrelated.mkdir()
+        (unrelated / 'dummy').write_bytes(b'Apple')
+        packed, _ = self.make(S2A_ANDROID_SKIP_APPLE_ARTIFACTS='1')
+        rel = asset.relative_to(self.root)
+        generated_rel = generated.relative_to(self.root)
+        rows = game_apk.read_index(packed)
+        self.assertEqual(dict(game_apk.cold_guard_assets(rows)), {
+            rel.as_posix(): 'assets/s2a-cold-guard-v1/' + name,
+            generated_rel.as_posix(): 'assets/s2a-cold-guard-v1/' + generated_name,
+        })
+        for path in (rel, generated_rel):
+            self.assertEqual((packed / path).read_bytes(), record)
+            self.assertEqual(rows[path.as_posix()], (len(record), hashlib.sha256(record).hexdigest()))
+        self.assertFalse((packed / unrelated.relative_to(self.root)).exists())
+
     def make(self, backend='c', out=None, expected=0, **settings):
         out = out or self.directory / ('package-' + backend)
         env = dict(self.env, **settings)
