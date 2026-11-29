@@ -4,6 +4,20 @@
 #include "t_replay_compute_read.c"
 #undef main
 #include "rp_access.h"
+#include <errno.h>
+// This fixture has one fixed, CPU-backed pool and immutable mapping. Every
+// address outside it must fail the same checks as the production pool ledger.
+int rp_pool_snapshot_key(uint64_t addr,size_t len,uint64_t *key,uint64_t *epoch) {
+ if(!rp_pool_find(addr,len,NULL,NULL))return EAGAIN;
+ *key=(uintptr_t)guest;*epoch=1;return 0;
+}
+uint64_t rp_pool_mirror_epoch(const uint8_t *mem,uint64_t size) {
+ return !mem || (mem==guest && size==sizeof guest) ? 1 : 0;
+}
+unsigned rp_pool_land_flags(const uint8_t *mem,uint64_t off,uint64_t len) {
+ return mem==guest && off<=sizeof guest && len<=sizeof guest-off ?
+        NVN_MEMORY_POOL_FLAGS_CPU_CACHED|NVN_MEMORY_POOL_FLAGS_GPU_CACHED : 0;
+}
 static nvn_gpu_layout_ent entry(int cls,int kind,int access,int stage){
  nvn_gpu_layout_ent e={0};e.cls=(uint8_t)cls;e.src_kind=(uint8_t)kind;e.src_reg2=UINT16_MAX;
  e.count=1;e.access=(uint8_t)access;e.stages=1u<<stage;return e;
@@ -31,6 +45,7 @@ int main(int argc,char **argv){
  encoding_thread=1;
  REQUIRE(argc==3);const char *arm=argv[2];normalize_dependencies=1;
  disable_compute_access=strstr(arm,"disabled")!=NULL;
+ extent_mode=strstr(arm,"frozen") ? 2 : 0;
  int vertex=strstr(arm,"vertex")!=NULL,index=strstr(arm,"index")!=NULL;
  int vsbuf=strstr(arm,"vsbuf")!=NULL,fsbuf=strstr(arm,"fsbuf")!=NULL,tbuf=strstr(arm,"tbuf")!=NULL;
  int img=strstr(arm,"image")!=NULL,disjoint=strstr(arm,"disjoint")!=NULL,metadata=!strcmp(arm,"metadata");
@@ -38,7 +53,7 @@ int main(int argc,char **argv){
  struct s2a_vk_device d;char why[256];REQUIRE(!s2a_vk_device_create(&d,why,sizeof why));
  nvn_gpu_open_desc od={0};od.host_device=&d;od.app_label="replay-compute-resources";GPU(nvn_gpu_open(&od,&err));
  if(metadata){storage_spans();GPU(nvn_gpu_close(5000000000ull,&err));REQUIRE(!s2a_vk_device_destroy(&d,1));return 0;}
- memset(guest,0,sizeof guest);const uint32_t args[5]={3,1,0,0,0};memcpy(guest,args,sizeof args);
+ memset(guest,0,sizeof guest);const uint32_t args[5]={3,1,extent_mode ? 4u : 0u,0,0};memcpy(guest,args,sizeof args);
  rp_state_reset();rp_draw_reset();nvn_unimpl_reset();
  rp_S.color.logic_op=NVN_LOGIC_OP_COPY;rp_S.chmask.mask=15;rp_S.poly.mode=NVN_POLYGON_MODE_FILL;
  prog.is_compute=1;prog.nent[0]=1;
@@ -86,7 +101,8 @@ int main(int argc,char **argv){
  p_draw dr={0};dr.prim=4;dr.ind=(uint64_t)(uintptr_t)guest;
  // VVL 1.4.341 对 indirect 顶点/索引访问留有 TODO，direct 提供已知范围以取得真实 RAW 阳性。
  if(vertex){dr.ind=0;dr.count=3;dr.instances=1;}
- p_draw_idx di={0};di.prim=4;di.itype=2;di.ind=(uint64_t)(uintptr_t)guest;di.ibuf=(uint64_t)(uintptr_t)(guest+256);if(index){di.ind=0;di.count=3;di.instances=1;}
+ p_draw_idx di={0};di.prim=4;di.itype=2;di.ind=(uint64_t)(uintptr_t)guest;di.ibuf=(uint64_t)(uintptr_t)(guest+256);if(extent_mode)di.ibuf-=4*sizeof(uint32_t);
+ else if(index){di.ind=0;di.count=3;di.instances=1;}
  if(disjoint){rp_S.tex[1][0]=(1ull<<20)|3;rp_draw(active,&dr,NULL,&dr);rp_S.tex[1][0]=(1ull<<20)|2;}
  rp_draw(active,index?NULL:&dr,index?&di:NULL,index?(const void*)&di:(const void*)&dr);
  uint64_t draws=0,skips=0;rp_draw_stats(&draws,&skips);REQUIRE(draws==1u+(unsigned)disjoint&&skips==0);REQUIRE(!nvn_unimpl_kinds());

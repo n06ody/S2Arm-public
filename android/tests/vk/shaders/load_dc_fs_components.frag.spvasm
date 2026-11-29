@@ -1,0 +1,32 @@
+; SPDX-License-Identifier: Apache-2.0
+; Copyright 2026 S2Arm contributors
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %color
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %color Location 0
+       %void = OpTypeVoid
+        %fun = OpTypeFunction %void
+        %int = OpTypeInt 32 1
+      %float = OpTypeFloat 32
+         %v4 = OpTypeVector %float 4
+        %out = OpTypePointer Output %v4
+       %lane = OpTypePointer Output %float
+         %i0 = OpConstant %int 0
+         %i1 = OpConstant %int 1
+         %i2 = OpConstant %int 2
+         %i3 = OpConstant %int 3
+        %one = OpConstant %float 1
+      %color = OpVariable %out Output
+       %main = OpFunction %void None %fun
+      %entry = OpLabel
+          %r = OpAccessChain %lane %color %i0
+               OpStore %r %one
+          %g = OpInBoundsAccessChain %lane %color %i1
+               OpStore %g %one
+          %b = OpAccessChain %lane %color %i2
+               OpStore %b %one
+          %a = OpInBoundsAccessChain %lane %color %i3
+               OpStore %a %one
+               OpReturn
+               OpFunctionEnd

@@ -385,10 +385,16 @@ def entries_from_root(root, staging, sysdata=None, direct_vulkan=False, game_ent
             # Preserve the Android direct offline library only; do not bundle Metal outputs.
             direct = os.path.join(shaders, 'vulkan', 'direct')
             if os.path.isdir(direct): out.append(('shaders/vulkan/direct', direct))
+            # 有完整程序身份的可选冷环记录由 game_apk.py 从索引收入调试 APK。
+            cold = os.path.join(shaders, 's2a-cold-guard-v1')
+            if os.path.isdir(cold): out.append(('shaders/s2a-cold-guard-v1', cold))
             # #1434 新图形层读的离线库（LibPack，nvk_shader.c → libpack_vk.c）在 shaders/direct/b-<链>-vk/：只收 Vulkan 版，
             #   同目录下 Apple 的 Metal 库不进安卓包。原先只收上面那份描述文件式的旧库，出库成功也到不了手机（11-13 奥日 11052 个程序全现编）
             libs = os.path.join(shaders, 'direct')
             if os.path.isdir(libs):
+                vklib_cold = os.path.join(libs, 's2a-cold-guard-v1')
+                if os.path.isdir(vklib_cold):
+                    out.append(('shaders/direct/s2a-cold-guard-v1', vklib_cold))
                 out += [(f'shaders/direct/{n}', os.path.join(libs, n)) for n in sorted(os.listdir(libs))
                         if n.startswith('b-') and n.endswith('-vk') and os.path.isdir(os.path.join(libs, n))]
                 # 首局预热种子（pack/stage_vk_warm_seed.sh）：宿主首局按 <revision>/shaders/direct/warm-vk/<闭包>-<profile>/ 读（nvn_vk_prog_warm.h「随包种子」）

@@ -44,15 +44,19 @@ khronos_validation.validate_sync = true
 khronos_validation.syncval_shader_accesses_heuristic = true
 SETTINGS
 export VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt"
-for dq in 0 1; do
-    for enabled in 0 1; do
-        log="$out/dq$dq-enabled$enabled.log"
-        timeout 30 "$out/test" "$out" "$dq" "$enabled" > "$log" 2>&1 || { cat "$log"; exit 1; }
-        if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then
-            cat "$log"
-            exit 1
-        fi
-        grep '^cold-guard ' "$log"
+for sync in core sync2; do
+    unset S2A_COLD_TEST_SYNC2
+    if [[ $sync == sync2 ]]; then export S2A_COLD_TEST_SYNC2=1; fi
+    for dq in 0 1; do
+        for enabled in 0 1 2; do
+            log="$out/$sync-dq$dq-enabled$enabled.log"
+            timeout 30 "$out/test" "$out" "$dq" "$enabled" > "$log" 2>&1 || { cat "$log"; exit 1; }
+            if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then
+                cat "$log"
+                exit 1
+            fi
+            grep '^cold-guard ' "$log"
+        done
     done
 done
 

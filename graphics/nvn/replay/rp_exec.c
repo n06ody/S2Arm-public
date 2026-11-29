@@ -3,10 +3,12 @@
 // 「GPU 完成后才可见」的 CPU 副作用（事件值、计数器）挂在本段的完成回调里做。
 #include "rp_exec.h"
 #include "rp_state.h"
+#include "rp_shader.h"
 #include "rp_res.h"
 #include "nvn_unimpl.h"
 #include "nvn_plat.h"
 #include "nvn_backend.h"
+#include "nvn_wait_trace.h"
 #include "nvn_mtl.h"   // 上沿声明（nvn_be_* 与 NVN_EV_WAIT；文件名是历史名，内容与 Metal 无关）
 #include <limits.h>
 #include <pthread.h>
@@ -17,6 +19,8 @@
 
 void nvn_hle_queue_enter(void *q);   // hle_nvn.c
 void nvn_hle_piece_begun(void);
+// 弱链接[replay]：rp_pass_discard_hint
+#pragma weak rp_pass_discard_hint
 int s2a_guest_tick_from_host_ns(uint64_t host_ns, uint64_t *out);
 uint64_t s2a_guest_tick(void);       // 运行时：游戏的系统计数器（与游戏自己读到的同一个钟）
 
@@ -31,19 +35,32 @@ static const char *const k_op_name[OP_NVN2_END_] = {
     OPN(OP_RESET_COUNTER), OPN(OP_CLEAR_TEX), OPN(OP_CLEAR_BUF), OPN(OP_DEPTH_CLAMP), OPN(OP_RENDER_COND), OPN(OP_FENCE_SYNC),
     OPN(OP_TF_BIND), OPN(OP_TF_STATE), OPN(OP_RAST_DISCARD), OPN(OP_VP_SWIZZLE), OPN(OP_BIND_TEX1), OPN(OP_PRIM_RESTART), OPN(OP_SET_PATCH_SIZE),
     OPN(OP_DRAW_TEX), OPN(OP_WAIT_SYNC), OPN(OP_ALPHA_REF),
-    OPN(OP_PUSH_CONST), OPN(OP_DLSS), OPN(OP_PUSH_CONST_PTR), OPN(OP_MULTI_DRAW),
+    OPN(OP_PUSH_CONST), OPN(OP_DLSS), OPN(OP_PUSH_CONST_PTR), OPN(OP_MULTI_DRAW), OPN(OP_SET_PROVOKING_VERTEX), OPN(OP_SAMPLE_MASK), OPN(OP_DISCARD_COLOR), OPN(OP_DISCARD_DS),
 };
 #undef OPN
 // 加了新命令这里就红：名字表、接线表（docs/直连_Vulkan回放接线表.tsv）、nvn_be_exec 三处同批补。
-_Static_assert(OP_COUNT_ == 52 && OP_NVN2_END_ == 56, "录制命令个数变了：补 k_op_name、接线表和 nvn_be_exec");
+_Static_assert(OP_COUNT_ == 52 && OP_NVN2_END_ == 60, "录制命令个数变了：补 k_op_name、接线表和 nvn_be_exec");
 const char *rp_op_name(uint32_t op) { return op < OP_NVN2_END_ && k_op_name[op] ? k_op_name[op] : "OP_?"; }
+
+static uint64_t g_lookahead_stops[RP_LOOKAHEAD_STOP_COUNT][OP_NVN2_END_ + 1];
+// Submission writes and present drains one observation per scan (not per missed draw).
+static pthread_mutex_t pipe_scan_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    uint64_t draws, stops[RP_LOOKAHEAD_STOP_COUNT];
+    uint32_t first_op, reason_op[RP_LOOKAHEAD_STOP_COUNT];
+    int has_stop;
+} pipe_window;
+
 
 // ---------- 提交 ----------
 // 固定地址的段属结果：mid 回调不能碰仍会 realloc 的 post 表。最后一段回调后统一回收。
 struct ts_segment { struct ts_segment *next; uint32_t count; nvn_gpu_timestamp_result values[NVN_GPU_TIMESTAMP_SLOTS]; };
 struct post { volatile uint32_t *val; uint32_t mode, v; uint64_t report; uint32_t type; struct ts_segment *ts; uint32_t slot; };   // 完成后写事件值（mode 0 写 / 1 加）；report 非 0 = 计数器报告的写回地址
 struct occ_ev { uint32_t pos; uint32_t report; uint64_t addr; };   // 遮挡计数的事件：发生时本段已经开过 pos 个槽；report 0 = 复位、1 = 报告（写回 addr）
-struct gw_ev { uint64_t pool_key, id, readback_plus_one; };   // 本段里 GPU 写进池的一段（rp_buf_gpu_write_note 的登记）
+struct gw_ev {
+    uint64_t pool_key, id;
+    uint64_t readback_plus_one[RP_GPU_WRITE_COPY_MAX];   // 0 = 这一片从镜像回写
+};
 struct sub { struct ts_segment *ts_head, *ts_current; uint32_t refs; /* 录制者/末段回调持一引用，每个 mid 回调另持一引用。 */
              struct post *p; int n, cap, nfx; /* nfx：p 里时间戳报告以外的条数 */ uint64_t t_commit; struct occ_ev *oe; int noe, oecap; uint64_t fence; struct gw_ev *gw; int ngw, gwcap; uint64_t readback_bytes;
     uint64_t *oc; uint32_t noc, occ_base; };   // oc：中途交过段的提交，各段的遮挡槽结果按整次提交的槽号攒在这里（没拆过为 NULL）；occ_base：最后一段的第一个槽号
@@ -58,7 +75,16 @@ static uint64_t now_ns(void) { return s2a_rp_test_clock_ns(); }
 static uint64_t now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
 #endif
 static uint64_t g_pf[RP_PERF_N];
-void rp_perf_take(uint64_t out[RP_PERF_N]) { for (int i = 0; i < RP_PERF_N; i++) out[i] = __atomic_exchange_n(&g_pf[i], 0, __ATOMIC_ACQ_REL); }
+void rp_perf_take(uint64_t out[RP_PERF_N]) {
+    for (int i = 0; i < RP_PERF_N; i++) out[i] = __atomic_exchange_n(&g_pf[i], 0, __ATOMIC_ACQ_REL);
+    for (int i = RP_PERF_BI_EMPTY; i <= RP_PERF_BI_OFF; i++) out[RP_PERF_BINST_CUT] += out[i];
+    // 在窗口边界加回分因，保留原有回退总数，每次同步只记一个计数。
+    out[RP_PERF_MIRROR_FALLBACK] += out[RP_PERF_MIRROR_FB_GW] + out[RP_PERF_MIRROR_FB_LAND] +
+        out[RP_PERF_MIRROR_FB_OVERFLOW] + out[RP_PERF_MIRROR_FB_UNKNOWN] + out[RP_PERF_MIRROR_FB_OTHER];
+    for (int i = RP_PERF_DC_FIRST_COLD; i <= RP_PERF_DC_FIRST_RECORD; i++) out[RP_PERF_DC_FIRST_ENCODE] += out[i];
+    for (int i = RP_PERF_DC_VTX_STREAM; i <= RP_PERF_DC_FIRST_ENCODE; i++) out[RP_PERF_DC_SCOPE] += out[i];
+    for (int i = RP_PERF_DC_NEXT_BIND_PROGRAM; i <= RP_PERF_DC_NEXT_OTHER; i++) out[RP_PERF_DC_NEXT] += out[i];
+}
 static void pf_add(int i, uint64_t v) { __atomic_fetch_add(&g_pf[i], v, __ATOMIC_RELAXED); }
 
 // ---------- 逐帧分项账（长帧归因，开关 nvk_hitch_log） ----------
@@ -132,6 +158,18 @@ static uint64_t g_sub_serial;  // 第几次提交（资源按它判断「本次�
 uint64_t rp_sub_serial(void) { return g_sub_serial; }
 static uint64_t g_seg_serial;  // 第几个后端段（一次提交中途交过段就不止一个）。段里的暂存内容随段回收，按它判能不能复用
 uint64_t rp_seg_serial(void) { return g_seg_serial; }
+static int g_xfer_diag = -1;
+static uint64_t g_xfer_boundary;
+// 弱链接[replay]：nvn_vk_replay_xfer_tag
+void nvn_vk_replay_xfer_tag(nvn_gpu_cmd, uint64_t, int) __attribute__((weak));
+int rp_xfer_diag_enabled(void) { return g_xfer_diag > 0; }
+void rp_xfer_boundary_drop(uint64_t boundary, const char *reason) {
+    if (!boundary) return;
+    char line[160];
+    snprintf(line, sizeof line, "xfer-boundary id=%llu event=no-resume reason=%s",
+             (unsigned long long)boundary, reason);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "replay", line);
+}
 static uint64_t g_fence;       // 最近一次提交的栅栏值
 static uint64_t g_wait_effect_fence;   // SyncWait：包括时间戳在内，所有完成回调对游戏内存的写。
 static uint64_t g_effect_fence, g_finish_prev;   // 见 nvn_be_finish_publish
@@ -143,13 +181,24 @@ enum { SUB_STEP = 64 };       // 一次提交在时间线上占 64 个值：最�
 static uint32_t g_mid;         // 这次提交已经用掉几个中间值
 static uint64_t g_split_base;  // 上次中途交段时的累计绘制笔数
 static int g_ret_n;            // OP_CALL 嵌套深度
+static int g_list_has_next;    // 当前顶层列表之后还有本次提交的句柄，仅用于拒因记账
 int nvn_cmd_call_resolve(uint64_t h, uint64_t *to);   // hle_nvn.c：CALL 目标解析（0 照执行，2 跳到同设备地址的新录制，1 隔离中，-1 块已复用）
 
 // 缓冲 512：最长的中文前缀约 150 字节 + 原因串最多 191 字节；256 时 gcc -O2 -Werror=format-truncation 在 Linux 容器编译红
 static void red(const char *fmt, const char *why) { char b[512]; snprintf(b, sizeof b, fmt, why); nvn_plat_log(NVN_PLAT_LOG_RED, "replay", b); }
 // 弱链接[replay]：rp_res_byte_upload_failed
 #pragma weak rp_res_byte_upload_failed
+// 弱链接[replay]：rp_tex_upload_diag_enabled
+// 弱链接[replay]：rp_tex_upload_diag_submit
+// 弱链接[replay]：rp_tex_upload_diag_done
+#pragma weak rp_tex_upload_diag_enabled
+#pragma weak rp_tex_upload_diag_submit
+#pragma weak rp_tex_upload_diag_done
+static inline int tex_upload_diag_enabled(void) {
+    return &rp_tex_upload_diag_enabled && __atomic_load_n(&rp_tex_upload_diag_enabled, __ATOMIC_RELAXED);
+}
 static void pre_done(void *user, const nvn_gpu_done *d) {
+    if (tex_upload_diag_enabled() && rp_tex_upload_diag_done) rp_tex_upload_diag_done(d);
     struct pre_note *p = user;
     if (d->status == NVN_GPU_DONE_FAILED) {
         if (rp_res_byte_upload_failed) rp_res_byte_upload_failed();
@@ -159,18 +208,63 @@ static void pre_done(void *user, const nvn_gpu_done *d) {
     free(p);
 }
 
-// 资源同步该录进哪一段。传输不能出现在渲染通道里，所以同步一律录进前置段，它在 GPU 上先于本次提交的全部通道执行。
-// 前提是「同步的内容对本次提交里每个使用点都成立」：回放发生在游戏提交之后，游戏对池内存的写在提交前已经做完，这个前提成立；
-// 例外是同一资源在本次提交里已经同步过又变了（命令流里按序的写、别的线程正在写下一帧）：那一次必须排在已录的绘制之后，
-// 于是结束当前通道、录进主段（通道在下一笔绘制时重开）。last_sub：该资源上次同步所在的提交序号，由调用方持有。
-nvn_gpu_cmd rp_xfer_cmd(uint64_t *last_sub) {
+// 弱链接[replay]：nvn_vk_load_dc_cmd_scope
+void nvn_vk_load_dc_cmd_scope(nvn_gpu_cmd, uint64_t, uint64_t, int) __attribute__((weak));
+
+nvn_gpu_cmd rp_xfer_cmd_pre_only(void) {
     if (!g_cmd) return NULL;
-    if (*last_sub == g_sub_serial) { if (rp_pass_is_open()) pf_add(RP_PERF_P_CUT_XFER, 1); rp_pass_end(g_cmd); rp_gpu_wr_gen++; return g_cmd; }
-    *last_sub = g_sub_serial;
-    if (!g_pre) { nvn_gpu_err err = {0}; nvn_gpu_cmd_desc d = {0, "nvn submit pre"};
-        if (!nvn_gpu_ok(nvn_gpu_cmd_begin(&d, &g_pre, &err))) { g_pre = NULL; rp_pass_end(g_cmd); rp_gpu_wr_gen++; return g_cmd; } }
+    if (!g_pre) {
+        nvn_gpu_err err = {0};
+        nvn_gpu_cmd_desc desc = {0, "nvn submit pre"};
+        if (!nvn_gpu_ok(nvn_gpu_cmd_begin(&desc, &g_pre, &err))) g_pre = NULL;
+        if (g_pre && nvn_vk_load_dc_cmd_scope) nvn_vk_load_dc_cmd_scope(g_pre, g_sub_serial, g_seg_serial, 1);
+    }
     return g_pre;
 }
+int rp_xfer_cmd_is_pre(nvn_gpu_cmd c) { return c && c == g_pre; }
+
+// 资源同步优先录进前置段。已经在本提交读过的资源必须在主段有序更新。
+// 弱链接[replay]：rp_pass_end_xfer
+#pragma weak rp_pass_end_xfer
+// 弱链接[replay]：rp_pass_end_xfer_tagged
+#pragma weak rp_pass_end_xfer_tagged
+nvn_gpu_cmd rp_xfer_cmd_tagged(uint64_t *last_sub, const struct rp_xfer_note *note) {
+    if (!g_cmd) return NULL;
+    int pre_failed = 0;
+    if (*last_sub != g_sub_serial) {
+        *last_sub = g_sub_serial;
+        nvn_gpu_cmd pre = rp_xfer_cmd_pre_only();
+        if (pre) return pre;
+        pre_failed = 1;
+    } else if (rp_pass_is_open()) {
+        pf_add(RP_PERF_P_CUT_XFER, 1);
+    }
+    uint64_t boundary = 0;
+    if (g_xfer_diag > 0 && rp_pass_is_open()) {
+        boundary = ++g_xfer_boundary;
+        const struct rp_xfer_note empty = {0};
+        if (!note) note = &empty;
+        char line[512];
+        snprintf(line, sizeof line,
+                 "xfer-boundary id=%llu event=cut frame=%llu sub=%llu seg=%llu reason=%s buffer=%p range=%llu-%llu conflict=%llu-%llu ordered=0x%x"
+                 " pool_epoch=%llu mapping_epoch=%llu producer_sub=%llu",
+                 (unsigned long long)boundary, (unsigned long long)rp_frame(),
+                 (unsigned long long)g_sub_serial, (unsigned long long)g_seg_serial,
+                 pre_failed ? "pre-unavailable" : note->reason ? note->reason : "ordered-transfer",
+                 (void *)note->buffer, (unsigned long long)note->begin, (unsigned long long)note->end,
+                 (unsigned long long)note->conflict_begin, (unsigned long long)note->conflict_end, note->ordered,
+                 (unsigned long long)note->pool_epoch, (unsigned long long)note->mapping_epoch,
+                 (unsigned long long)note->producer_sub);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "replay", line);
+        if (nvn_vk_replay_xfer_tag) nvn_vk_replay_xfer_tag(g_cmd, boundary, 0);
+    }
+    if (boundary && rp_pass_end_xfer_tagged) rp_pass_end_xfer_tagged(g_cmd, boundary);
+    else if (rp_pass_end_xfer) rp_pass_end_xfer(g_cmd);
+    else rp_pass_end(g_cmd);
+    rp_gpu_wr_gen++;
+    return g_cmd;
+}
+nvn_gpu_cmd rp_xfer_cmd(uint64_t *last_sub) { return rp_xfer_cmd_tagged(last_sub, NULL); }
 
 static uint64_t g_ts_fallbacks;
 uint64_t rp_timestamp_fallback_take(void) { return __atomic_exchange_n(&g_ts_fallbacks, 0, __ATOMIC_RELAXED); }
@@ -188,32 +282,65 @@ int nvn_gpu_readback_enabled(void) __attribute__((weak));
 int nvn_gpu_readback_cmd_enabled(nvn_gpu_cmd c) __attribute__((weak));
 // 弱链接[replay]：nvn_gpu_readback_record
 uint64_t nvn_gpu_readback_record(nvn_gpu_cmd c, nvn_gpu_readback_span *spans, uint32_t count) __attribute__((weak));
+// 弱链接[replay]：nvn_gpu_mirror_visibility_enabled
+int nvn_gpu_mirror_visibility_enabled(void) __attribute__((weak));
+// 弱链接[replay]：nvn_gpu_mirror_visibility_record
+void nvn_gpu_mirror_visibility_record(nvn_gpu_cmd c, const nvn_gpu_readback_span *spans, uint32_t count) __attribute__((weak));
 
 static int compare_write_ref(const void *a, const void *b) {
     const struct rp_gpu_write_ref *x = a, *y = b;
     if (x->pool_key != y->pool_key) return x->pool_key < y->pool_key ? -1 : 1;
     return (x->id > y->id) - (x->id < y->id);
 }
+// 弱链接[replay]：rp_buf_land_guard_active
+// 弱链接[replay]：rp_buf_land_seal
+// 弱链接[replay]：rp_buf_gpu_write_note_tagged
+int rp_buf_land_guard_active(void) __attribute__((weak));
+void rp_buf_land_seal(const struct rp_gpu_write_ref *, uint32_t, uint64_t) __attribute__((weak));
+// 弱链接[replay]：rp_buf_record_rot_on
+int rp_buf_record_rot_on(void) __attribute__((weak));
+// 弱链接[replay]：rp_buf_record_rot_submitted
+void rp_buf_record_rot_submitted(uint64_t, uint64_t) __attribute__((weak));
+uint64_t rp_buf_gpu_write_note_tagged(uint64_t, uint64_t, uint64_t, uint64_t *, int *,
+                                     enum rp_land_origin, unsigned) __attribute__((weak));
+
 static void sub_record_readback(struct sub *s, nvn_gpu_cmd c) {
-    if (!s || !s->ngw || !nvn_gpu_readback_record) return;
-    if (nvn_gpu_readback_cmd_enabled ? !nvn_gpu_readback_cmd_enabled(c) :
-        (!nvn_gpu_readback_enabled || !nvn_gpu_readback_enabled())) return;
+    if (!s || !s->ngw) return;
+    const int visibility = nvn_gpu_mirror_visibility_record && nvn_gpu_mirror_visibility_enabled &&
+                           nvn_gpu_mirror_visibility_enabled();
+    const int staging = nvn_gpu_readback_record && (nvn_gpu_readback_cmd_enabled ?
+                        nvn_gpu_readback_cmd_enabled(c) : nvn_gpu_readback_enabled && nvn_gpu_readback_enabled());
+    const int guard = rp_buf_land_guard_active && rp_buf_land_seal && rp_buf_land_guard_active();
+    if (!visibility && !staging && !guard) return;
     const uint32_t count = (uint32_t)s->ngw;
+    if (count > UINT32_MAX / RP_GPU_WRITE_COPY_MAX) {
+        if (visibility) nvn_gpu_mirror_visibility_record(c, NULL, count);
+        return;
+    }
+    const uint32_t slots = count * RP_GPU_WRITE_COPY_MAX;
     struct rp_gpu_write_ref local_refs[16];
-    nvn_gpu_readback_span local_spans[16] = {0};
+    nvn_gpu_readback_span local_spans[16 * RP_GPU_WRITE_COPY_MAX] = {0};
     struct rp_gpu_write_ref *refs = count <= 16 ? local_refs : calloc(count, sizeof *refs);
-    nvn_gpu_readback_span *spans = count <= 16 ? local_spans : calloc(count, sizeof *spans);
-    if (!refs || !spans) red("%s", "回写暂存：复制表分配失败，使用镜像回写");
+    nvn_gpu_readback_span *spans = !visibility && !staging ? NULL : count <= 16 ? local_spans : calloc(slots, sizeof *spans);
+    if (!refs || ((visibility || staging) && !spans)) {
+        if (visibility) nvn_gpu_mirror_visibility_record(c, NULL, count);
+        else red("%s", "回写暂存：复制表分配失败，使用镜像回写");
+    }
     else {
         for (uint32_t i = 0; i < count; i++)
             refs[i] = (struct rp_gpu_write_ref){s->gw[i].pool_key, s->gw[i].id, i};
         qsort(refs, count, sizeof *refs, compare_write_ref);
-        rp_buf_gpu_write_snapshot(refs, count, spans);
-        s->readback_bytes = nvn_gpu_readback_record(c, spans, count);
+        if (guard) rp_buf_land_seal(refs, count, s->fence);
+        if (spans) rp_buf_gpu_write_snapshot(refs, count, spans);
+        if (visibility) nvn_gpu_mirror_visibility_record(c, spans, slots);
+        if (staging) s->readback_bytes = nvn_gpu_readback_record(c, spans, slots);
         if (s->readback_bytes)
-            for (uint32_t i = 0; i < count; i++)
-                if (spans[i].src && spans[i].readback_offset != UINT64_MAX)
-                    s->gw[i].readback_plus_one = spans[i].readback_offset + 1;
+            for (uint32_t i = 0; i < count; i++) {
+                const nvn_gpu_readback_span *group = spans + i * RP_GPU_WRITE_COPY_MAX;
+                for (unsigned j = 0; j < RP_GPU_WRITE_COPY_MAX && group[j].src; j++)
+                    if (group[j].readback_offset != UINT64_MAX)
+                        s->gw[i].readback_plus_one[j] = group[j].readback_offset + 1;
+            }
     }
     if (spans != local_spans) free(spans);
     if (refs != local_refs) free(refs);
@@ -221,9 +348,11 @@ static void sub_record_readback(struct sub *s, nvn_gpu_cmd c) {
 
 static void sub_release(struct sub *s);
 static void sub_done(void *user, const nvn_gpu_done *d) {
+    if (tex_upload_diag_enabled() && rp_tex_upload_diag_done) rp_tex_upload_diag_done(d);
     if (d->status == NVN_GPU_DONE_FAILED && rp_res_byte_upload_failed) rp_res_byte_upload_failed();
     struct sub *s = user;
     if (!s) return;
+    struct nvn_wait_trace_sub trace = {.begin=nvn_wait_trace_stamp()};
     nvn_gpu_done failure;
     const int prior_violation = __atomic_load_n(&g_bad_readback_fence, __ATOMIC_ACQUIRE) != 0;
     const int backend_failed = d->status == NVN_GPU_DONE_FAILED;
@@ -240,12 +369,12 @@ static void sub_done(void *user, const nvn_gpu_done *d) {
     if (s->t_commit) { pf_add(RP_PERF_DONE_NS, t_done - s->t_commit); pf_add(RP_PERF_DONE_N, 1); }
     if (d->status != NVN_GPU_DONE_FAILED) busy_done(s->t_commit, t_done);   // 失败段没执行：不算显卡忙
     // 先落 GPU 写，再发布事件和完成序号：等待事件的 CPU 不能先看见旧内存。
-    const int executed = d->status != NVN_GPU_DONE_FAILED;
+    if (trace.begin) trace.land_begin = nvn_wait_trace_stamp();
     for (int i = 0; i < s->ngw; i++) {
         const struct gw_ev *w = &s->gw[i];
-        const uint8_t *staged = executed && w->readback_plus_one ? d->readback + (w->readback_plus_one - 1) : NULL;
-        rp_buf_gpu_write_land_from(w->pool_key, w->id, executed, staged);
+        rp_buf_gpu_write_land_from(w->pool_key, w->id, d->status, d->readback, w->readback_plus_one);
     }
+    if (trace.begin) trace.land_end = nvn_wait_trace_stamp();
     if (d->status != NVN_GPU_DONE_FAILED)   // 没执行的段不做任何成功回写
         for (int i = 0; i < s->n; i++) {
             if (s->p[i].report) {   // 计数器记录 = {计数值, 时间}（各 8 字节）。时间戳类优先取报告位置的校准 GPU 时刻；
@@ -289,8 +418,14 @@ static void sub_done(void *user, const nvn_gpu_done *d) {
           if (i >= n && e >= s->noe) break;
       }
       g_occ_acc = acc; }
+    if (trace.begin) trace.effects_end = nvn_wait_trace_stamp();
     if (s->fence) { uint64_t f = __atomic_load_n(&g_done_fence, __ATOMIC_RELAXED); if (s->fence > f) __atomic_store_n(&g_done_fence, s->fence, __ATOMIC_RELEASE); }
+    if (trace.begin) trace.replay_publish = nvn_wait_trace_stamp();
     sub_release(s);
+    if (trace.begin) {
+        trace.end = nvn_wait_trace_stamp();
+        nvn_wait_trace_emit_sub(&trace);
+    }
 }
 // 最后一段没交成的提交（开段失败）：它的回写、事件、计数器都不做（同「提交段失败」），登记过的 GPU 写按失败落地。
 // 中途回调与录制者各持引用，原子减到零者释放，避免 orphan 发布后再读已释放内存。
@@ -392,13 +527,26 @@ int rp_cold_submit_scope(nvn_gpu_cmd cmd, nvn_gpu_cmd *pre) {
     return 1;
 }
 
+int rp_discard_submit_reject(nvn_gpu_cmd cmd) {
+    if (!g_sub || !cmd || cmd != g_cmd) return RP_PERF_DC_NON_PRIMARY;
+    if (g_rc_active || g_occ_counting || g_occ_seg) return RP_PERF_DC_COND_QUERY;
+    return 0;
+}
+
 void rp_exec_reset(void) {   // 会话收尾：遮挡计数与条件渲染的账清掉
+    g_xfer_diag = -1;
     __atomic_store_n(&g_bad_readback_fence, 0, __ATOMIC_RELEASE);
     g_occ_used = g_occ_counting = g_occ_seg = g_occ_pass = 0; g_occ_cur = -1; g_occ_next = 0; g_occ_acc = 0;
     g_rc_skip = g_rc_active = 0; g_rc_npend = g_rc_nsub = 0; if (g_rc_occ) memset(g_rc_occ, 0, (size_t)g_rc_ocap * 8); g_rc_on = 0;
+    memset(g_lookahead_stops, 0, sizeof g_lookahead_stops);
+    pthread_mutex_lock(&pipe_scan_mu);
+    memset(&pipe_window, 0, sizeof pipe_window);
+    pthread_mutex_unlock(&pipe_scan_mu);
 }
 
 void nvn_be_sub_begin(void) {
+    g_list_has_next = 0;
+    if (g_xfer_diag < 0) g_xfer_diag = nvn_plat_flag("nvk_xfer_boundary_diag", 0) != 0;
     rp_buf_hold_begin();   // 回放窗口开：到 nvn_be_sub_commit 收尾之前，别的线程销毁池不当场放镜像缓冲（rp_buf.c）
     g_sub = calloc(1, sizeof *g_sub);
     if (g_sub) g_sub->refs = 1;
@@ -407,11 +555,13 @@ void nvn_be_sub_begin(void) {
     nvn_gpu_err err = {0}; nvn_gpu_cmd_desc d = {g_occ_seg ? OCC_SLOTS : 0, "nvn submit"};
     g_cmd = NULL; g_pre = NULL; g_sub_serial++; g_seg_serial++; g_mid = 0; g_pass_cuts = 0; { uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns); g_split_base = nd; }
     if (!nvn_gpu_ok(nvn_gpu_cmd_begin(&d, &g_cmd, &err))) { g_cmd = NULL; static int said; if (!said++) red("开提交段失败（之后同样的失败不再逐条报）：%s", err.why); }
+    if (g_cmd && nvn_vk_load_dc_cmd_scope) nvn_vk_load_dc_cmd_scope(g_cmd, g_sub_serial, g_seg_serial, 0);
     rp_dirty_all();   // 新段：已发给后端的状态全部重发；rp_S / rp_R 不动
 }
 
 struct mid { struct ts_segment *ts; struct sub *s; uint32_t base; uint8_t counted; uint64_t t_commit; };   // counted：这次中途段持 s 的引用（完成回调里释放）；t_commit：提交时刻（算 GPU 忙）
 static void mid_done(void *user, const nvn_gpu_done *d) {   // 中途交的段完成：遮挡槽的结果先攒进所属提交（它的最后一段还没完成：段按提交顺序完成）
+    if (tex_upload_diag_enabled() && rp_tex_upload_diag_done) rp_tex_upload_diag_done(d);
     struct mid *m = user;
     if (m) ts_capture(m->ts, d);
     if (d->status == NVN_GPU_DONE_FAILED) {
@@ -457,17 +607,23 @@ static void pass_split(void) {
     if (!g_cmd || !g_sub || g_mid >= SUB_STEP - 4 || g_pass_cuts >= rp_split_pass_max || g_occ_used || g_occ_seg) return;
     int thr = nvn_plat_flag("nvk_split_pass", rp_split_pass_draws);
     if (thr <= 0 || rp_pass_draws() < thr || !rp_pass_split_ok()) return;
-    rp_pass_end(g_cmd);
+    rp_pass_end_tag(g_cmd, "long-pass-submit");
     pf_add(RP_PERF_P_CUT_LONG, 1); g_pass_cuts++;
     { uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns); g_split_base = nd; }
     seg_cut(0);
 }
+// 弱链接[replay]：rp_buf_record_rot_segment_failed
+void rp_buf_record_rot_segment_failed(uint64_t sub) __attribute__((weak));
+
 static void submit_pre(nvn_gpu_err *err) {
     if (!g_pre) return;
     nvn_gpu_cmd pc = g_pre;
     g_pre = NULL;
-    if (!nvn_gpu_ok(nvn_gpu_cmd_commit(pc, g_fence + ++g_mid, pre_done, pre_note_make(), err))) {
+    const uint64_t f = g_fence + ++g_mid;
+    if (tex_upload_diag_enabled() && rp_tex_upload_diag_submit) rp_tex_upload_diag_submit(pc, f);
+    if (!nvn_gpu_ok(nvn_gpu_cmd_commit(pc, f, pre_done, pre_note_make(), err))) {
         rp_res_xfer_aborted(g_sub_serial);
+        if (rp_buf_record_rot_segment_failed) rp_buf_record_rot_segment_failed(g_sub_serial);
         red("前置段提交失败：%s", err->why);
     }
 }
@@ -484,13 +640,31 @@ static void seg_cut(int next_occ) {
     if (g_occ_seg && !g_sub->oc) g_sub->oc = calloc(2048, sizeof *g_sub->oc);
     __atomic_add_fetch(&g_sub->refs, 1, __ATOMIC_ACQ_REL); m->counted = 1;
     g_sub->ts_current = NULL;
-    if (!nvn_gpu_ok(nvn_gpu_cmd_commit(c, g_fence + ++g_mid, mid_done, m, &err))) red("中途交段失败：%s", err.why);
+    const uint64_t f = g_fence + ++g_mid;
+    if (tex_upload_diag_enabled() && rp_tex_upload_diag_submit) rp_tex_upload_diag_submit(c, f);
+    if (!nvn_gpu_ok(nvn_gpu_cmd_commit(c, f, mid_done, m, &err))) {
+        if (rp_buf_record_rot_segment_failed) rp_buf_record_rot_segment_failed(g_sub_serial);
+        red("中途交段失败：%s", err.why);
+    }
     pf_add(RP_PERF_SUBS, 1);
     g_occ_base = g_occ_next; g_occ_cur = -1; g_seg_serial++;
     g_occ_seg = next_occ;
     nvn_gpu_cmd_desc d = {g_occ_seg ? OCC_SLOTS : 0, "nvn submit"};
     if (!nvn_gpu_ok(nvn_gpu_cmd_begin(&d, &g_cmd, &err))) { g_cmd = NULL; red("中途交段后开新段失败：%s", err.why); }
+    if (g_cmd && nvn_vk_load_dc_cmd_scope) nvn_vk_load_dc_cmd_scope(g_cmd, g_sub_serial, g_seg_serial, 0);
     rp_dirty_all();
+}
+
+// 慢路径先把读回拷贝录在当前段，通过回放器自己的段和栅栏提交。返回新段，不再用旧命令。
+int rp_mdi_checkpoint(nvn_gpu_cmd *cmd) {
+    if (!cmd || !g_cmd || *cmd != g_cmd || !g_sub || rp_pass_is_open() ||
+        g_mid + 1 + (g_pre != NULL) >= SUB_STEP) return 0;
+    const uint64_t before = g_seg_serial;
+    seg_cut(g_occ_seg);
+    *cmd = g_cmd;
+    nvn_gpu_err err = {0};
+    return g_seg_serial != before && g_cmd &&
+        nvn_gpu_ok(nvn_gpu_fence_wait(g_fence + g_mid, 5000000000ull, &err));
 }
 
 static uint64_t sub_commit_body(void);
@@ -501,10 +675,11 @@ uint64_t nvn_be_sub_commit(void) {
 }
 static uint64_t sub_commit_body(void) {
     struct sub *s = g_sub; g_sub = NULL;
-    rp_pass_flush(g_cmd);   // 打开的通道与待折清除不跨提交
+    rp_pass_flush_tag(g_cmd, "submit");   // 打开的通道与待折清除不跨提交
     if (!g_cmd) {   // 没有段（开段失败，或中途交段之后开新段失败）：副作用无处挂，按失败丢弃（不写假成功）
         if (s) sub_orphan(s);
         if (g_pre) {
+            if (tex_upload_diag_enabled() && rp_tex_upload_diag_submit) rp_tex_upload_diag_submit(g_pre, 0);
             nvn_gpu_cmd_abort(g_pre);
             g_pre = NULL;
             rp_res_xfer_aborted(g_sub_serial);
@@ -534,7 +709,10 @@ static uint64_t sub_commit_body(void) {
     if (s && (s->n || s->noe || s->ngw)) { pf_add(RP_PERF_FX_SUBS, 1); pf_add(RP_PERF_FX_OCC, (uint64_t)s->noe); pf_add(RP_PERF_FX_GW, (uint64_t)s->ngw); }   // 这次提交做完时有东西要写回游戏内存（事件、计数器报告、遮挡结果、GPU 写的缓冲）
     rc_commit(f);
     sub_record_readback(s, c);
+    if (tex_upload_diag_enabled() && rp_tex_upload_diag_submit) rp_tex_upload_diag_submit(c, f);
+    const int rot_note = s && s->ngw && rp_buf_record_rot_on && rp_buf_record_rot_submitted && rp_buf_record_rot_on();
     if (!nvn_gpu_ok(nvn_gpu_cmd_commit(c, f, sub_done, s, &err))) red("提交失败：%s", err.why);
+    else if (rot_note) rp_buf_record_rot_submitted(g_sub_serial, f);
     pf_add(RP_PERF_COMMIT_NS, now_ns() - t0); pf_add(RP_PERF_SUBS, 1);
     g_fence = f;
     rp_debug_dump_poll(&g_fence);   // 调试开关 nvk_dump：有登记才做事
@@ -554,6 +732,7 @@ uint64_t nvn_be_last_fence(void) { return g_fence; }
 static _Thread_local int g_in_submit;   // 本线程正在 nvn_be_submit 里（持着提交锁）
 int rp_in_submit(void) { return g_in_submit; }
 static void side_done(void *user, const nvn_gpu_done *d) {
+    if (tex_upload_diag_enabled() && rp_tex_upload_diag_done) rp_tex_upload_diag_done(d);
     const uint64_t f = (uint64_t)(uintptr_t)user;
     if (d->status == NVN_GPU_DONE_FAILED) { red("旁路段失败：%s", d->why ? d->why : "?"); return; }
     uint64_t done = __atomic_load_n(&g_done_fence, __ATOMIC_RELAXED); if (f > done) __atomic_store_n(&g_done_fence, f, __ATOMIC_RELEASE);
@@ -569,6 +748,7 @@ uint64_t rp_side_commit(nvn_gpu_cmd c) {
     const uint64_t f = g_fence + SUB_STEP;
     nvn_gpu_err err = {0};
     g_fence = f;   // 先推进：提交失败时后端也已按这个值记了失败段，下一次提交必须取更大的值
+    if (tex_upload_diag_enabled() && rp_tex_upload_diag_submit) rp_tex_upload_diag_submit(c, f);
     if (!nvn_gpu_ok(nvn_gpu_cmd_commit(c, f, side_done, (void *)(uintptr_t)f, &err))) { red("旁路段提交失败：%s", err.why); return 0; }
     return f;
 }
@@ -607,10 +787,19 @@ void nvn_be_finish_wait(uint64_t fence) {
 // WAIT_* 记的是游戏主动等同步对象的次数 / 耗时。入口先看这段活是不是早就做完（rp_fence_done）：是的话不必再下去等，
 // 但仍照旧记一次 WAIT_N / WAIT_NS（耗时只含这次判定），另记一个 WAIT_ALREADY_N——它不为 0 说明我们把已完成的等待也当成了阻塞在等。
 static int g_wrote_since_wait;   // 本轮等待之后有没有「显卡写游戏缓冲」的活（定义在 rp_post_gpu_write_rows 上面）
+static inline void trace_wait_fast(uint64_t fence, uint64_t timeout, int allowed) {
+#if defined(__ANDROID__) || defined(S2A_WAIT_TRACE_TEST)
+    if (s2a_nvk_wait_trace_fast)
+        s2a_nvk_wait_trace_fast(fence, __atomic_load_n(&g_done_fence, __ATOMIC_ACQUIRE), timeout,
+                               allowed ? NVN_WAIT_TRACE_ALLOWED : NVN_WAIT_TRACE_READY);
+#else
+    (void)fence; (void)timeout; (void)allowed;
+#endif
+}
 int nvn_be_wait(uint64_t fence, uint64_t timeout_ns) {
     if (!fence) return 1;
     uint64_t t0 = now_ns();
-    if (rp_fence_done(fence)) { uint64_t w = now_ns() - t0; pf_add(RP_PERF_WAIT_NS, w); pf_add(RP_PERF_WAIT_N, 1); pf_add(RP_PERF_WAIT_ALREADY_N, 1); fl_fence(w); return 1; }
+    if (rp_fence_done(fence)) { uint64_t w = now_ns() - t0; pf_add(RP_PERF_WAIT_NS, w); pf_add(RP_PERF_WAIT_N, 1); pf_add(RP_PERF_WAIT_ALREADY_N, 1); fl_fence(w); trace_wait_fast(fence, timeout_ns, 0); return 1; }
     {   // 开关 debug.s2a.nvk_sync_lag（缺省 0 = 旧行为：真等）：
         //   1 = 允许「最多一次提交还在显卡上飞」：等的时候若这一栅栏只领先已完成值一格就不真等（返回已满足），
         //       下一次提交前换一份池镜像（照 nvk_finish_lag 的做法，见 rp_buf_frame_flip），让 CPU 回放与显卡执行重叠。
@@ -644,7 +833,7 @@ int nvn_be_wait(uint64_t fence, uint64_t timeout_ns) {
                 }
                 allow = 0;
             }
-            if (allow) { rp_buf_frame_flip(); uint64_t w = now_ns() - t0; pf_add(RP_PERF_WAIT_NS, w); pf_add(RP_PERF_WAIT_N, 1); pf_add(RP_PERF_WAIT_FAKED_N, 1); fl_fence(w); return 1; }
+            if (allow) { rp_buf_frame_flip(); uint64_t w = now_ns() - t0; pf_add(RP_PERF_WAIT_NS, w); pf_add(RP_PERF_WAIT_N, 1); pf_add(RP_PERF_WAIT_FAKED_N, 1); fl_fence(w); trace_wait_fast(fence, timeout_ns, 1); return 1; }
         } }
     nvn_gpu_rc r = nvn_gpu_fence_wait(fence, timeout_ns, NULL);
     __atomic_store_n(&g_wrote_since_wait, 0, __ATOMIC_RELEASE);   // 真等过：显卡写的缓冲已经落地
@@ -664,7 +853,8 @@ static void post_event(volatile uint32_t *val, uint32_t mode, uint32_t v) {
 // 仅登记真正写到的行，不把行间 / 片间填充覆盖回游戏内存。
 // 数据相关重叠（nvk_sync_lag=4）：这一栅栏之后是否有「显卡会写游戏缓冲」的活。有 → 真等（游戏接下来要读它）；
 // 没有（只画不写）→ 放行，让 CPU 回放与显卡执行重叠。计算派发写存储缓冲 / 存储图像时走 rp_post_gpu_write* 登记，这里就是信号源。
-static int post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t copy_bytes, uint64_t row, uint64_t image, uint32_t rows, uint32_t images) {
+int rp_post_gpu_write_tagged(uint64_t addr, uint64_t bytes, uint64_t copy_bytes, uint64_t row, uint64_t image,
+                             uint32_t rows, uint32_t images, enum rp_land_origin origin, unsigned stage) {
     __atomic_store_n(&g_wrote_since_wait, 1, __ATOMIC_RELEASE);
     struct sub *s = g_sub; uint64_t count = (uint64_t)rows * images;
     if (!s || !bytes || !count || count > (uint64_t)(INT_MAX - s->ngw)) return 0;
@@ -681,7 +871,12 @@ static int post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t copy_byte
     // 只有单笔（存储缓冲写）才允许并进本次提交里已有的登记：多行的失败回滚只能撤掉「这一次新记的」，已有那条被扩大后缩不回去
     // （扩出去的字节从没被显卡写过，落地会拿镜像里可能偏旧的内容盖掉游戏内存）。
     for (uint32_t z = 0; z < images; z++) for (uint32_t y = 0; y < rows; y++) {
-        int merged = 0; uint64_t key = 0, id = rp_buf_gpu_write_note_prefix(addr + (uint64_t)z * image + (uint64_t)y * row, bytes, copy_bytes, &key, count == 1 ? &merged : NULL);
+        int merged = 0;
+        uint64_t key = 0, start_addr = addr + (uint64_t)z * image + (uint64_t)y * row;
+        int *may_merge = count == 1 ? &merged : NULL;
+        uint64_t id = rp_buf_gpu_write_note_tagged ?
+            rp_buf_gpu_write_note_tagged(start_addr, bytes, copy_bytes, &key, may_merge, origin, stage) :
+            rp_buf_gpu_write_note_prefix(start_addr, bytes, copy_bytes, &key, may_merge);
         if (!id) {
             while (s->ngw > start) { struct gw_ev v = s->gw[--s->ngw]; rp_buf_gpu_write_land(v.pool_key, v.id, 0); }
             return 0;
@@ -692,10 +887,10 @@ static int post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t copy_byte
     return 1;
 }
 int rp_post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t row, uint64_t image, uint32_t rows, uint32_t images) {
-    return post_gpu_write_rows(addr, bytes, bytes, row, image, rows, images);
+    return rp_post_gpu_write_tagged(addr, bytes, bytes, row, image, rows, images, RP_LAND_UNKNOWN, 0);
 }
 int rp_post_gpu_write_prefix(uint64_t addr, uint64_t len, uint64_t copy_len) {
-    return post_gpu_write_rows(addr, len, copy_len, len, len, 1, 1);
+    return rp_post_gpu_write_tagged(addr, len, copy_len, len, len, 1, 1, RP_LAND_UNKNOWN, 0);
 }
 int rp_post_gpu_write(uint64_t addr, uint64_t len) { return rp_post_gpu_write_rows(addr, len, len, len, 1, 1); }
 
@@ -727,11 +922,371 @@ static void post_report(uint64_t addr, uint32_t type) {
     s->p[s->n++] = p; if (type != NVN_COUNTER_TYPE_TIMESTAMP && type != NVN_COUNTER_TYPE_TIMESTAMP_TOP) s->nfx++; pf_add(RP_PERF_FX_REPORT, 1); __atomic_fetch_or(&g_fx_types, 1ull << (type & 63), __ATOMIC_RELAXED);
 }
 
-void nvn_be_sub_index(const uint64_t *h, int n) { (void)h; (void)n; }     // 存储前瞻索引：通道规划接上时再建
-void nvn_be_exec_rest(const uint64_t *h, int n) { (void)h; (void)n; }
+void nvn_be_exec_rest(const uint64_t *h, int n) {
+    (void)h;
+    g_list_has_next = n > 0;
+}
+
+int rp_discard_next_end(void) {
+    if (g_ret_n) return RP_PERF_DC_NEXT_END_CALL;
+    return g_list_has_next ? RP_PERF_DC_NEXT_END_HANDLE : RP_PERF_DC_NEXT_END_SUBMIT;
+}
 
 // ---------- 主循环 ----------
 static int rec_bad(op_hdr h) { return h.size < 8 || (h.size & 7) || h.op >= OP_NVN2_END_ || h.op == OP_BEGIN; }
+
+// 弱链接[replay]：rp_shader_lookahead_budget
+#pragma weak rp_shader_lookahead_budget
+// 弱链接[replay]：rp_shader_lookahead
+#pragma weak rp_shader_lookahead
+// 弱链接[replay]：rp_shader_lookahead_end
+#pragma weak rp_shader_lookahead_end
+
+static const char *const lookahead_reasons[RP_LOOKAHEAD_STOP_COUNT] = {
+        [RP_LOOKAHEAD_COMMAND] = "command", [RP_LOOKAHEAD_RECORD] = "record",
+        [RP_LOOKAHEAD_SCAN_LIMIT] = "scan_limit", [RP_LOOKAHEAD_SUBMIT_STATE] = "submit_state",
+        [RP_LOOKAHEAD_JUMP_CYCLE] = "jump_cycle",
+        [RP_LOOKAHEAD_DEFERRED_BINDING] = "deferred_binding",
+        [RP_LOOKAHEAD_TARGET] = "target", [RP_LOOKAHEAD_DRAW] = "draw",
+        [RP_LOOKAHEAD_TEX_POOL] = "tex_pool", [RP_LOOKAHEAD_PROGRAM] = "program",
+        [RP_LOOKAHEAD_DYNAMIC_UBO] = "dynamic_ubo", [RP_LOOKAHEAD_RESOURCE] = "resource",
+        [RP_LOOKAHEAD_CONTEXT] = "context", [RP_LOOKAHEAD_IDENTITY] = "identity",
+        [RP_LOOKAHEAD_DESCRIPTOR_CHANGED] = "descriptor_changed", [RP_LOOKAHEAD_SNAPSHOT] = "snapshot",
+        [RP_LOOKAHEAD_REQUEST] = "request", [RP_LOOKAHEAD_QUEUE] = "queue",
+    };
+
+size_t rp_pipe_scan_summary(char *out, size_t size) {
+    pthread_mutex_lock(&pipe_scan_mu);
+    unsigned top = 0;
+    for (unsigned i = 1; i < RP_LOOKAHEAD_STOP_COUNT; ++i)
+        if (pipe_window.stops[i] > pipe_window.stops[top]) top = i;
+    uint64_t draws = pipe_window.draws, count = pipe_window.stops[top];
+    uint32_t first = pipe_window.has_stop ? pipe_window.first_op : UINT32_MAX;
+    uint32_t op = count ? pipe_window.reason_op[top] : UINT32_MAX;
+    memset(&pipe_window, 0, sizeof pipe_window);
+    pthread_mutex_unlock(&pipe_scan_mu);
+    int n = snprintf(out, size, " scanned_draws=%llu top_stop_reason=%s stop_submits=%llu top_first_op=%u(%s) first_stop_op=%u(%s)",
+                     (unsigned long long)draws, count ? lookahead_reasons[top] : "none", (unsigned long long)count,
+                     op, op == UINT32_MAX ? "none" : rp_op_name(op), first, first == UINT32_MAX ? "none" : rp_op_name(first));
+    return n < 0 ? size : (size_t)n;
+}
+
+static void lookahead_note(enum rp_lookahead_stop reason, uint32_t op, int terminal) {
+    const uint32_t bucket = op < OP_NVN2_END_ ? op : OP_NVN2_END_;
+    const uint64_t count = ++g_lookahead_stops[reason][bucket];
+    // 每笔提交只记首个略过候选与首退；同类首笔立刻可见，重复时在 2 的幂次打印累计值。
+    if (count & (count - 1)) return;
+    char line[160];
+    snprintf(line, sizeof line, "前瞻%s reason=%s opcode=%s op=%u count=%llu",
+             terminal ? "首退" : "候选略过", lookahead_reasons[reason],
+             op == UINT32_MAX ? "none" : rp_op_name(op), (unsigned)op, (unsigned long long)count);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", line);
+}
+
+// Decode only the draw fields that reach shader selection. Indirect counts and
+// index/vertex data belong to real execution, including the multi-draw count.
+static int lookahead_draw_prim(const struct rp_state *state, uint32_t op, const void *payload,
+                               uint32_t size, uint32_t *shader_prim) {
+    const size_t bytes = size - sizeof(op_hdr);
+    uint32_t prim;
+    int indexed, itype = -1, indirect;
+    if (op == OP_DRAW) {
+        p_draw tmp;
+        if (bytes != offsetof(p_draw, ind) && bytes != sizeof(p_draw)) return -1;
+        const p_draw *d = draw_rec(payload, size, &tmp);
+        if (d->tfc || (!d->ind && d->count <= 0)) return 0;
+        prim = (uint32_t)d->prim;
+        indexed = 0;
+        indirect = d->ind != 0;
+    } else if (op == OP_DRAW_IDX) {
+        p_draw_idx tmp;
+        if (bytes != sizeof(p_draw_idx_single) && bytes != offsetof(p_draw_idx, ind) &&
+            bytes != sizeof(p_draw_idx)) return -1;
+        const p_draw_idx *d = draw_idx_rec(payload, size, &tmp);
+        if (!d->ind && d->count <= 0) return 0;
+        prim = (uint32_t)d->prim;
+        indexed = 1;
+        itype = d->itype;
+        indirect = d->ind != 0;
+    } else {
+        if (bytes < sizeof(p_multi_draw)) return -1;
+        const p_multi_draw *d = payload;
+        if (!d->ind || d->max <= 0 || d->stride <= 0) return 0;
+        prim = (uint32_t)d->prim;
+        indexed = d->itype >= 0;
+        itype = d->itype;
+        indirect = 1;
+    }
+    const int gs = state->bser[2] != 0;
+    if (state->tf_on || prim > NVN_DRAW_PRIMITIVE_PATCHES ||
+        (indexed && (itype < 0 || itype > 2))) return 0;
+    *shader_prim = rp_draw_shader_prim(prim, gs, indexed && state->restart.on, indirect);
+    return 1;
+}
+
+static struct rp_pipe_scan preview_scan;
+static void scan_submit(const uint64_t *handles, int n, unsigned left, int pipeline) {
+    unsigned ordinal = 0;
+    if (!left) return;
+    enum rp_lookahead_stop stopped = RP_LOOKAHEAD_SUBMIT_STATE;
+    uint32_t op = UINT32_MAX;
+    if (!g_cmd) goto stop;
+    struct rp_state state = rp_S;
+    struct rp_lookahead_unknown unknown = {0};
+    const p_set_rt *targets = rp_pass_target();
+    p_set_rt captured;
+    if (targets) { captured = *targets; targets = &captured; }
+    enum { LOOKAHEAD_RECORDS = 512, LOOKAHEAD_CALLS = 64 };
+    unsigned records = LOOKAHEAD_RECORDS;
+    int skip_draw = pipeline && g_rc_skip, noted_candidate = 0;
+    for (int i = 0; i < n; i++) {
+        const uint8_t *p = (const uint8_t *)(uintptr_t)handles[i];
+        op = UINT32_MAX;
+        if (!p || (uintptr_t)p % 8) goto bad_record;
+        const uint8_t *visited[LOOKAHEAD_RECORDS];
+        struct { const uint8_t *next; unsigned visited; } calls[LOOKAHEAD_CALLS];
+        unsigned nvisited = 0, depth = 0;
+        for (;;) {
+            if (!left) {
+                if (!pipeline) return;
+                stopped = RP_LOOKAHEAD_SCAN_LIMIT;
+                op = UINT32_MAX;
+                goto stop;
+            }
+            if (!records--) { stopped = RP_LOOKAHEAD_SCAN_LIMIT; op = UINT32_MAX; goto stop; }
+            visited[nvisited++] = p;
+            op_hdr h;
+            memcpy(&h, p, sizeof h);
+            op = h.op;
+            if (pipeline && h.op >= OP_NVN2_END_) goto unsafe_op;
+            if (rec_bad(h) || (uintptr_t)p > UINTPTR_MAX - h.size) goto bad_record;
+            const void *payload = p + sizeof h;
+            p += h.size;
+            const size_t bytes = h.size - sizeof h;
+            const p_dispatch *dispatch;
+            struct rp_shader_req q = {0};
+            int accepted;
+            if (pipeline) {
+                // The scanner below checks record sizes and updates its private snapshot.
+                // Stream layout and binding facts must go through it even when buffer
+                // *contents* are irrelevant. Indirect guest bindings remain unknown.
+                switch (op) {
+                case OP_END: case OP_CALL: case OP_JUMP: case OP_DRAW: case OP_DRAW_IDX:
+                case OP_SET_RT: case OP_BIND_STATE: case OP_BIND_PROGRAM: case OP_BIND_VATTR:
+                case OP_BIND_VSTREAM: case OP_BIND_VBUF: case OP_BIND_TEX: case OP_BIND_TEX1:
+                case OP_BIND_SAMP: case OP_BIND_IMG: case OP_BIND_UBO: case OP_BIND_SSBO:
+                case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_PRIM_RESTART:
+                case OP_ALPHA_REF: case OP_TF_STATE:
+                    break;
+                // Dynamic values, attachment contents, query bookkeeping and texture
+                // copies do not change format/layout. Debug markers have no record.
+                case OP_VIEWPORTS: case OP_SCISSOR: case OP_DEPTH_RANGE: case OP_POLY_OFFSET:
+                case OP_BLEND_COLOR: case OP_PUSH_CONST: case OP_PUSH_CONST_PTR: case OP_TF_BIND:
+                case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_CLEAR_TEX: case OP_DRAW_TEX:
+                case OP_DISCARD_COLOR: case OP_DISCARD_DS: case OP_COPY_T2T: case OP_COPY_B2T:
+                case OP_RESET_COUNTER: case OP_REPORT_COUNTER: case OP_FENCE_SYNC: case OP_BARRIER:
+                case OP_SIGNAL_EVENT:
+                    break;
+                case OP_DISPATCH:
+                    if (bytes < sizeof(p_dispatch)) goto bad_record;
+                    // Direct and indirect dispatch can change resource contents, not
+                    // recorded graphics state. Draw preview declines deferred bindings
+                    // and uses neither buffer contents nor indirect group counts.
+                    continue;
+                case OP_STENCIL:
+                    if (bytes < sizeof(p_stencil)) goto bad_record;
+                    if ((unsigned)((const p_stencil *)payload)->which > 2) goto unsafe_op;
+                    break;
+                case OP_RENDER_COND:
+                    if (bytes < sizeof(p_render_cond)) goto bad_record;
+                    if (((const p_render_cond *)payload)->mode < 2) goto unsafe_op;
+                    break;
+                default:
+                    // Includes guest-memory writes with untracked aliases (buffer
+                    // copy/update/clear/readback, external waits), and unmodelled
+                    // key changes such as viewport swizzle, clamp and sample mask.
+                    goto unsafe_op;
+                }
+            }
+            switch (h.op) {
+            case OP_END:
+                if (bytes) goto bad_record;
+                if (!depth) goto next_handle;
+                depth--;
+                p = calls[depth].next;
+                nvisited = calls[depth].visited;
+                continue;
+            case OP_JUMP: case OP_CALL: {
+                uint64_t dest;
+                if (bytes != sizeof dest) goto bad_record;
+                memcpy(&dest, payload, sizeof dest);
+                if (op == OP_CALL) {
+                    if (depth == LOOKAHEAD_CALLS) { stopped = RP_LOOKAHEAD_SCAN_LIMIT; goto stop; }
+                    if (nvn_cmd_call_resolve(dest, &dest) < 0) goto bad_record;
+                }
+                if (!dest || dest % 8) goto bad_record;
+                const uint8_t *target = (const uint8_t *)(uintptr_t)dest;
+                for (unsigned j = 0; j < nvisited; j++)
+                    if (visited[j] == target) { stopped = RP_LOOKAHEAD_JUMP_CYCLE; goto stop; }
+                if (op == OP_CALL) {
+                    calls[depth].next = p;
+                    calls[depth].visited = nvisited;
+                    depth++;
+                }
+                p = target;
+                continue;
+            }
+            case OP_REPORT_COUNTER:
+                if (bytes < 2 * sizeof(uint64_t)) goto bad_record;
+                continue;
+            case OP_RESET_COUNTER: case OP_FENCE_SYNC: case OP_WAIT_SYNC:
+                if (bytes < sizeof(uint64_t)) goto bad_record;
+                continue;
+            case OP_SIGNAL_EVENT:
+                if (bytes < sizeof(uint64_t) + 2 * sizeof(uint32_t)) goto bad_record;
+                if (pipeline) {
+                    uint32_t mode;
+                    memcpy(&mode, (const uint8_t *)payload + sizeof(uint64_t), sizeof mode);
+                    if (mode > 1) goto unsafe_op;  // Unknown event mode or cross-queue wait.
+                }
+                continue;
+            case OP_RENDER_COND: {
+                if (bytes < sizeof(p_render_cond)) goto bad_record;
+                const int mode = ((const p_render_cond *)payload)->mode;
+                if (mode < 0 || mode > 3) goto bad_record;
+                skip_draw = mode == 3;   // 动态条件可以绘制，前瞻不读计数器
+                continue;
+            }
+            case OP_SET_RT: {
+                const p_set_rt_c *head = payload;
+                if (bytes < sizeof *head || head->n > 8 || bytes < set_rt_payload(head)) goto bad_record;
+                targets = set_rt_rec(payload, h.size, &captured);
+                continue;
+            }
+            case OP_DISCARD_COLOR:
+                if (bytes != sizeof(p_discard_color)) goto bad_record;
+                continue;
+            case OP_DISCARD_DS:
+                if (bytes != 0) goto bad_record;
+                continue;
+            case OP_COPY_B2B:
+                if (bytes < 3 * sizeof(uint64_t)) goto bad_record;
+                continue;
+            case OP_UPDATE_UB: {
+                uint64_t count;
+                if (bytes < 2 * sizeof(uint64_t)) goto bad_record;
+                memcpy(&count, (const uint8_t *)payload + sizeof(uint64_t), sizeof count);
+                if (count > bytes - 2 * sizeof(uint64_t)) goto bad_record;
+                continue;
+            }
+            case OP_COPY_T2B: case OP_COPY_B2T:
+                if (bytes < sizeof(p_copy_b2t)) goto bad_record;
+                continue;
+            case OP_COPY_T2T:   // 含 Downsample/Resolve，仍是同一载荷
+                if (bytes < sizeof(p_copy_t2t)) goto bad_record;
+                continue;
+            case OP_CLEAR_TEX:
+                if (bytes < sizeof(p_clear_tex)) goto bad_record;
+                continue;
+            case OP_CLEAR_BUF:
+                if (bytes < sizeof(p_clear_buf)) goto bad_record;
+                continue;
+            case OP_DLSS:
+                if (bytes < sizeof(p_dlss)) goto bad_record;
+                continue;
+            case OP_DRAW_TEX:   // 后端固定着色器
+                if (bytes < sizeof(p_draw_tex)) goto bad_record;
+                continue;
+            case OP_DISPATCH:   // 直接与间接共用一条记录，组数不参与请求
+                if (bytes < sizeof(p_dispatch)) goto bad_record;
+                dispatch = payload;
+                if (!dispatch->ind && (dispatch->x <= 0 || dispatch->y <= 0 || dispatch->z <= 0)) continue;
+                accepted = rp_state_lookahead_dynamic(&state, &unknown, 1) ? -RP_LOOKAHEAD_DEFERRED_BINDING :
+                    rp_shader_lookahead(&state, NULL, NULL);
+                break;
+            case OP_DRAW: case OP_DRAW_IDX: case OP_MULTI_DRAW: {
+                ++ordinal;
+                if (pipeline) preview_scan.draws = ordinal;
+                const int wanted = lookahead_draw_prim(&state, op, payload, h.size, &q.prim);
+                if (wanted < 0) goto bad_record;
+                if (!wanted || skip_draw) continue;
+                if (!targets || targets->n < 0 || targets->n > 8) {
+                    accepted = -RP_LOOKAHEAD_TARGET;
+                    break;
+                }
+                q.rt_count = targets->n;
+                for (int j = 0; j < targets->n; j++) {
+                    if (targets->color[j])
+                        q.rt_format[j] = (uint32_t)(targets->has_cview[j] && targets->cview[j].set_format
+                                                  ? targets->cview[j].format : targets->color[j]->d.format);
+                }
+                if (pipeline) {
+                    rp_pipe_preview_draw(&state, &q, targets, p - h.size, ordinal,
+                                         rp_state_lookahead_dynamic(&state, &unknown, 0));
+                    --left;
+                    continue;
+                }
+                accepted = rp_state_lookahead_dynamic(&state, &unknown, 0) ? -RP_LOOKAHEAD_DEFERRED_BINDING :
+                    rp_shader_lookahead(&state, &q, targets);
+                break;
+            }
+            default:
+                if (!rp_state_lookahead(&state, &unknown, h.op, payload, h.size)) goto bad_record;
+                continue;
+            }
+            if (accepted < 0) {
+                if (!pipeline && !noted_candidate) lookahead_note(-accepted, op, 0);
+                noted_candidate = 1;
+            } else left -= (unsigned)accepted;
+        }
+next_handle:;
+    }
+    if (pipeline) {
+        pthread_mutex_lock(&pipe_scan_mu);
+        pipe_window.draws += ordinal;
+        pthread_mutex_unlock(&pipe_scan_mu);
+    }
+    return;
+unsafe_op:
+    stopped = RP_LOOKAHEAD_COMMAND;
+    goto stop;
+bad_record:
+    stopped = RP_LOOKAHEAD_RECORD;
+stop:
+    if (pipeline) {
+        if (stopped == RP_LOOKAHEAD_SCAN_LIMIT) preview_scan.tail_reason = RP_PERF_MISS_LIMIT;
+        pthread_mutex_lock(&pipe_scan_mu);
+        pipe_window.draws += ordinal;
+        if (!pipe_window.has_stop) { pipe_window.first_op = op; pipe_window.has_stop = 1; }
+        if (!pipe_window.stops[stopped]++) pipe_window.reason_op[stopped] = op;
+        pthread_mutex_unlock(&pipe_scan_mu);
+    }
+    if (!pipeline) lookahead_note(stopped, op, 1);
+}
+
+// 弱链接[replay]：nvn_vk_pipe_preview_mode
+int nvn_vk_pipe_preview_mode(void) __attribute__((weak));
+static int pipe_mode = -1;
+static unsigned preview_ordinal;
+static unsigned preview_current_draw;
+
+void nvn_be_sub_index(const uint64_t *handles, int n) {
+    if (pipe_mode < 0) pipe_mode = nvn_vk_pipe_preview_mode ? nvn_vk_pipe_preview_mode() : 0;
+    if (pipe_mode == 1 || pipe_mode == 2) {
+        const uint64_t start = now_ns();
+        preview_ordinal = preview_current_draw = 0;
+        preview_scan = (struct rp_pipe_scan){.tail_reason = RP_PERF_MISS_STOP};
+        rp_pipe_preview_begin(&g_sub_serial, &preview_current_draw, &preview_scan, pipe_mode);
+        scan_submit(handles, n, 16, 1);
+        rp_perf_add(RP_PERF_PREVIEW_SUB, 1);
+        rp_perf_add(RP_PERF_PREVIEW_NS, now_ns() - start);
+    }
+    if (rp_shader_lookahead_budget && rp_shader_lookahead) {
+        const unsigned budget = rp_shader_lookahead_budget();
+        if (budget) scan_submit(handles, n, budget, 0);
+    }
+}
+
 
 // 逐命令类型的耗时（开关 nvk_exec_tm 打开时才记）：窗口末尾由 rp_exec_dump_ops 取前几名，看「其余」那部分到底是哪些命令占的。
 static uint64_t g_op_ns[64];
@@ -786,11 +1341,14 @@ int rp_hitch_line(char *b, size_t n, uint64_t gap_ns, uint64_t exec_ns, uint64_t
 // 生命周期：无（只读命令流，写帧级账 / 逐命令账两个全局计数器）。
 // 出错：没有失败路径；坏记录与深度超限按未接登记后照常结束本列表（不返回假成功）。
 // #658：仅保存正式解码后的第一条及标量元数据，不读取 GPU 参数/count 内容。
-struct rp_count_group { p_draw dr; p_draw_idx di; const void *rec; uint32_t n; int indexed; uint64_t stride; };
+struct rp_count_group { p_draw dr; p_draw_idx di; const void *rec; uint32_t n; int indexed; uint64_t stride; unsigned ordinal; };
 static void count_flush(struct rp_count_group *g, int tm) {
     if (!g->n) return;
     uint64_t t = tm ? now_ns() : 0;
+    unsigned saved = 0;
+    if (pipe_mode > 0) { saved = preview_current_draw; preview_current_draw = g->ordinal; }
     rp_draw_count_batch(g_cmd, g->indexed ? NULL : &g->dr, g->indexed ? &g->di : NULL, g->rec, g->n, g->stride);
+    if (pipe_mode > 0) preview_current_draw = saved;
     if (tm) pf_add(RP_PERF_EXEC_DRAW_NS, now_ns() - t);
     g->n = 0;
 }
@@ -804,12 +1362,12 @@ static void count_feed(struct rp_count_group *g, const p_draw *dr, const p_draw_
     int same = g->n && g->n < 1024 && ix == g->indexed && cnt == oldcnt && seq == (int32_t)g->n;
     if (same) same = ix ? di->prim == g->di.prim && di->itype == g->di.itype && di->ibuf == g->di.ibuf : dr->prim == g->dr.prim && dr->tfc == g->dr.tfc;
     uint64_t stride = g->stride;
-    if (same && g->n == 1) { if (ind <= first) same = 0; else stride = ind - first; }
-    if (same && (stride < (ix ? 20u : 16u) || (stride & 3) || stride > UINT32_MAX)) same = 0;
-    if (same && ((uint64_t)g->n > (UINT64_MAX - first) / stride || ind != first + g->n * stride)) same = 0;
+    if (same && g->n == 1) { if (ind < first) same = 0; else stride = ind - first; }
+    if (same && ((stride && (uint64_t)g->n > (UINT64_MAX - first) / stride) || ind != first + g->n * stride)) same = 0;
     if (same) { g->n++; g->stride = stride; if (g->n == 1024) count_flush(g, 0); return; }
     count_flush(g, 0);   // 调用处 t_cmd 已覆盖本次绘制，避免重复计时。
     if (!cnt || seq != 0) { rp_draw(g_cmd, dr, di, rec); return; }
+    if (pipe_mode > 0) g->ordinal = preview_current_draw;
     g->indexed = ix; g->rec = rec; g->n = 1; g->stride = ix ? 20 : 16;
     if (ix) g->di = *di; else g->dr = *dr;
 }
@@ -869,18 +1427,30 @@ static uint64_t exec_list(const uint8_t *p) {
                 break; }
             case OP_RESET_COUNTER: { uint64_t t; memcpy(&t, a, 8); if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) occ_reset(g_cmd); break; }   // 其余计数器的报告值本来就写 0，复位无事可做
             case OP_RENDER_COND: rc_cond(a); break;
-            case OP_DRAW: { if (g_rc_skip) break; if (!count_group.n) pass_split(); p_draw t; rp_draw_stream = p; count_feed(&count_group, draw_rec(a, h.size, &t), NULL, p, tm); rp_draw_stream = NULL; break; }
-            case OP_DRAW_IDX: { if (g_rc_skip) break; if (!count_group.n) pass_split(); p_draw_idx t; rp_draw_stream = p; count_feed(&count_group, NULL, draw_idx_rec(a, h.size, &t), p, tm); rp_draw_stream = NULL; break; }
-            case OP_MULTI_DRAW: { if (g_rc_skip) break; if (!count_group.n) pass_split(); p_multi_draw m; if (h.size - 8 < sizeof m) { nvn_unimpl("rec", "multi_draw_short", p); break; } memcpy(&m, a, sizeof m); rp_multi_draw(g_cmd, &m, p); break; }
+            case OP_DRAW: { if (pipe_mode > 0) preview_current_draw = ++preview_ordinal; if (g_rc_skip) break; if (!count_group.n) pass_split(); p_draw t; rp_draw_stream = p; count_feed(&count_group, draw_rec(a, h.size, &t), NULL, p, tm); rp_draw_stream = NULL; break; }
+            case OP_DRAW_IDX: { if (pipe_mode > 0) preview_current_draw = ++preview_ordinal; if (g_rc_skip) break; if (!count_group.n) pass_split(); p_draw_idx t; rp_draw_stream = p; count_feed(&count_group, NULL, draw_idx_rec(a, h.size, &t), p, tm); rp_draw_stream = NULL; break; }
+            case OP_MULTI_DRAW: { if (pipe_mode > 0) preview_current_draw = ++preview_ordinal; if (g_rc_skip) break; if (!count_group.n) pass_split(); p_multi_draw m; if (h.size - 8 < sizeof m) { nvn_unimpl("rec", "multi_draw_short", p); break; } memcpy(&m, a, sizeof m); rp_multi_draw(g_cmd, &m, p); break; }
             case OP_SET_RT: { p_set_rt t; rp_pass_set_rt(g_cmd, set_rt_rec(a, h.size, &t)); sub_split(); break; }
             case OP_CLEAR_COLOR: if (!g_rc_skip) rp_pass_clear_color(g_cmd, a, p); break;
             case OP_CLEAR_DS: if (!g_rc_skip) rp_pass_clear_ds(g_cmd, a, p); break;
+            case OP_DISCARD_COLOR: {
+                p_discard_color dc;
+                if (h.size != sizeof h + sizeof dc) { nvn_unimpl("rec", "discard_color_size", p); break; }
+                memcpy(&dc, a, sizeof dc);
+                if ((unsigned)dc.slot >= 8) { nvn_unimpl("pass", "discard_color_slot", p); break; }
+                if (!g_rc_skip && rp_pass_discard_hint) rp_pass_discard_hint(dc.slot, p);
+                break;
+            }
+            case OP_DISCARD_DS:
+                if (h.size != sizeof h) { nvn_unimpl("rec", "discard_ds_size", p); break; }
+                if (!g_rc_skip && rp_pass_discard_hint) rp_pass_discard_hint(-1, p);
+                break;
             case OP_BARRIER: { int32_t bits; memcpy(&bits, a, 4); rp_pass_barrier((uint32_t)bits); break; }
-            case OP_COPY_T2B: rp_pass_flush(g_cmd); rp_op_copy_t2b(g_cmd, a, p); break;
-            case OP_CLEAR_TEX: rp_pass_flush(g_cmd); rp_op_clear_tex(g_cmd, a, p); break;
+            case OP_COPY_T2B: rp_pass_flush_tag(g_cmd, "copy-texture-buffer"); rp_op_copy_t2b(g_cmd, a, p); break;
+            case OP_CLEAR_TEX: rp_pass_flush_tag(g_cmd, "clear-texture"); rp_op_clear_tex(g_cmd, a, p); break;
             case OP_DRAW_TEX: { if (g_rc_skip) break; p_draw_tex t; if (h.size - 8 < sizeof t) { nvn_unimpl("rec", "draw_tex_short", p); break; } memcpy(&t, a, sizeof t); rp_op_draw_tex(g_cmd, &t, p); break; }   // 通道内画，不收通道
-            case OP_COPY_B2T: rp_pass_flush(g_cmd); rp_op_copy_b2t(g_cmd, a, p); break;   // 传输在通道外
-            case OP_COPY_T2T: rp_pass_flush(g_cmd); rp_op_copy_t2t(g_cmd, a, p); break;   // 先落地待折清除：拷贝可能读写那些目标
+            case OP_COPY_B2T: rp_pass_flush_tag(g_cmd, "copy-buffer-texture"); rp_op_copy_b2t(g_cmd, a, p); break;   // 传输在通道外
+            case OP_COPY_T2T: rp_pass_flush_tag(g_cmd, "copy-texture"); rp_op_copy_t2t(g_cmd, a, p); break;   // 先落地待折清除：拷贝可能读写那些目标
             case OP_UPDATE_UB: if (!rp_op_update_ub_gpu(g_cmd, a, p)) rp_op_update_ub(a, p); break;   // 碰到还没落地的 GPU 写才走 GPU（#1022）
             case OP_COPY_B2B: if (!rp_op_copy_b2b_gpu(g_cmd, a, p)) rp_op_copy_b2b(a, p); break;
             case OP_CLEAR_BUF: if (!rp_op_clear_buf_gpu(g_cmd, a, p)) rp_op_clear_buf(a, p); break;
@@ -945,6 +1515,7 @@ void nvn_be_submit(void *q, const uint64_t *h, int n) {
     nvn_be_sub_index(h, n);
     for (int i = 0; i < n; i++) { nvn_be_exec_rest(h + i + 1, n - i - 1); nvn_be_exec((const uint8_t *)(uintptr_t)h[i]); }
     nvn_be_exec_rest(NULL, 0);
+    if (rp_shader_lookahead_end) rp_shader_lookahead_end();
     uint64_t t2 = now_ns();
     nvn_be_sub_commit();
     uint64_t t3 = now_ns();

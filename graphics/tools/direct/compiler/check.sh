@@ -85,6 +85,9 @@ echo "== offline CLI determinism =="
 dotnet run -c Release --project "$cli" -- compile --request "$out/requests/graphics.json" --output "$out/first" >/dev/null
 dotnet run -c Release --project "$cli" -- compile --request "$out/requests/graphics.json" --output "$out/second" >/dev/null
 cmp "$out/first/program.json" "$out/second/program.json"
+dotnet run -c Release --project "$cli" -- compile --request "$out/requests/graphics.json" --output "$out/optional" --cold-loop >/dev/null
+cmp "$out/first/program.json" "$out/optional/program.json"
+[ ! -e "$out/optional/cold-loop.json" ] || { echo "noneligible shader emitted a variant" >&2; exit 1; }
 echo "offline CLI: two runs byte-identical ($(wc -c < "$out/first/program.json") bytes)"
 
 echo "== CLI failure publishes nothing =="
@@ -96,6 +99,58 @@ fi
 echo "offline CLI: bad request rejected, no output directory"
 
 if command -v spirv-val >/dev/null 2>&1; then
+    if command -v spirv-as >/dev/null 2>&1; then
+        dotnet run -c Release --project "$tests" -- --cold-loop-fixtures "$out/cold-loop"
+        identity=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20
+        python3 - "$out/first/program.json" "$out/cold-loop" <<'PY'
+from base64 import b64encode
+from hashlib import sha256
+import json
+from pathlib import Path
+import sys
+
+original, work = Path(sys.argv[1]), Path(sys.argv[2])
+program = json.loads(original.read_bytes())
+content = program['content']
+content['stages'][1]['spirv'] = b64encode((work / 'cold-loop.spv').read_bytes()).decode()
+content['bindings'] = [{'stage': 'fs', 'kind': 'storage', 'source': 'guestSSBO[2]',
+                        'set': 1, 'binding': 5, 'count': 1, 'nvnSlot': 3}]
+compact = lambda value: json.dumps(value, separators=(',', ':'))
+program['contentHash'] = 'sha256-' + sha256(compact(content).encode()).hexdigest()
+(work / 'program.json').write_text(compact(program))
+content['bindings'][0]['nvnSlot'] = 4
+(work / 'changed-program.json').write_text(compact(program))
+PY
+        dotnet run -c Release --no-build --project "$cli" -- cold-asset --program "$out/cold-loop/program.json" \
+            --program-identity "$identity" --output "$out/asset"
+        if dotnet run -c Release --no-build --project "$cli" -- cold-asset --program "$out/cold-loop/changed-program.json" \
+            --program-identity "$identity" --output "$out/changed-asset" >/dev/null 2>&1; then
+            echo "cold asset accepted changed program content" >&2; exit 1
+        fi
+        [ ! -e "$out/changed-asset" ] || { echo "rejected cold asset left output behind" >&2; exit 1; }
+        python3 - "$out/asset" "$identity" "$out/cold-loop" <<'PY'
+from hashlib import sha256
+import json
+from pathlib import Path
+import struct
+import sys
+
+emitted, identity, source = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+record = (emitted / 's2a-cold-guard-v1' / (identity + '.bin')).read_bytes()
+original = (source / 'cold-loop.spv').read_bytes()
+variant = (source / 'cold-loop-fast.spv').read_bytes()
+certificate = json.loads((emitted / 'cold-loop.json').read_bytes())['certificate']
+assert record[:8] == b'S2ACOLD2' and record[16:48].hex() == identity
+assert record[48:80] == sha256(original).digest() and record[80:112] == sha256(variant).digest()
+assert struct.unpack_from('<14I', record, 112) == (1, 5, 3, 0, 7, 32, 20, 248, 0, 0, 0, 0, 0, 0)
+assert record[168:200].hex() == certificate['layoutSha256']
+assert record[200:232] == sha256(json.dumps(certificate, separators=(',', ':')).encode()).digest()
+assert record[232:264] == sha256(record[:232] + variant).digest() and record[264:] == variant
+print("PASS cold asset CLI authenticated program, certificate, reflected domain and SPIR-V")
+PY
+    else
+        echo "cold loop IR fixtures: skipped (spirv-as unavailable)"
+    fi
     (cd "$tests" && dotnet run -c Release -- --emit-gs "$out/geometry")
     for stage in vs gs fs gs-Points gs-Lines gs-Triangles; do
         spirv-val --target-env vulkan1.1 "$out/geometry/$stage.spv"

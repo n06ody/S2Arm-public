@@ -84,10 +84,37 @@ static int cold_guard_pipes(const struct nvn_gpu_pipe_s *a, const struct nvn_gpu
     return same_pipe_desc(&a->key, &key);
 }
 
+// Aliases keep the logical graphics state, while the canonical owner holds the VkPipeline.
+// Pin both resident owners before recording the scan. An evicted alternative can be retried
+// on a later draw without synchronously recompiling it on this one.
+static int cold_guard_pin_pair(nvn_gpu_cmd c, nvn_gpu_pipe a, nvn_gpu_pipe b) {
+    a = pipe_canonical(a);
+    b = pipe_canonical(b);
+    if (a == b) return 0;
+    if (!g.graphics_pipe_limit) return a->pipe && b->pipe && a->pipe != b->pipe;
+    cmd_ref(c, a, REF_PIPE);
+    cmd_ref(c, b, REF_PIPE);
+    if (!rc_is(c->sticky, NVN_GPU_OK)) return 0;
+    gmu_lock_rt();
+    const int ready = a->pipe && b->pipe && a->pipe != b->pipe;
+    if (ready) {
+        pipe_lru_touch_locked(a);
+        pipe_lru_touch_locked(b);
+    }
+    pthread_mutex_unlock(&g_mu);
+    return ready;
+}
+
 static int cold_guard_prefix(const struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p,
                              const struct nvn_gpu_cold_prefix *prefix, uint32_t *value) {
     *value = 0;
-    if (!prefix->buf) return 1;
+    // Replay zero-initializes the whole prefix when the certified domain is static.
+    // A dynamic descriptor with a missing buffer cannot supply a zero prefix.
+    if (!prefix->buf)
+        return !prefix->mask && !prefix->byte && !prefix->fragment_ent &&
+               !prefix->binding.storage && !prefix->binding.off && !prefix->binding.bytes &&
+               !prefix->binding.aspects && !prefix->binding.level && !prefix->binding.levels &&
+               !prefix->binding.layer && !prefix->binding.layers;
     if (prefix->fragment_ent >= p->stage_nent[NVN_GPU_SH_FS] || !prefix->mask || prefix->mask > 255 ||
         (prefix->mask & (prefix->mask + 1)) || (prefix->byte & 3) || prefix->binding.aspects ||
         (uint64_t)prefix->byte + sizeof *value > prefix->binding.bytes ||
@@ -187,7 +214,7 @@ static int cold_guard_scan(nvn_gpu_cmd c, nvn_gpu_pipe a, nvn_gpu_pipe b, const 
     VkAccessFlags producer_access = 0;
     VkDeviceSize first, bytes;
     if (!cold_guard_coverage(d, first_word, pub, n, &producer_stages, &producer_access, &first, &bytes) ||
-        !cold_guard_open()) return 0;
+        !cold_guard_pin_pair(c, a, b) || !cold_guard_open()) return 0;
     if (g.dev->properties.limits.minStorageBufferOffsetAlignment > UINT32_MAX) return 0;
     const uint32_t align = (uint32_t)g.dev->properties.limits.minStorageBufferOffsetAlignment;
     // Rebase the private descriptor to the smallest aligned interval that
@@ -215,30 +242,42 @@ static int cold_guard_scan(nvn_gpu_cmd c, nvn_gpu_pipe a, nvn_gpu_pipe b, const 
             .pBufferInfo = &buffers[i]};
     }
     vkUpdateDescriptorSets(g.d, 2, writes, 0, NULL);
-    const VkBufferMemoryBarrier read = {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = producer_access,
-        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .buffer = d->buf->buffer, .offset = read_off, .size = read_bytes,
-    };
-    vkCmdPipelineBarrier(c->cb, producer_stages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 1, &read, 0, NULL);
+    if (g.sync2_on) {
+        buf_barrier2(c, d->buf->buffer, read_off, read_bytes,
+                     sync2_stage_from_v1(producer_stages, producer_access), (VkAccessFlags2)producer_access,
+                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_STORAGE_READ_BIT_KHR);
+    } else {
+        const VkBufferMemoryBarrier read = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = producer_access,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = d->buf->buffer, .offset = read_off, .size = read_bytes,
+        };
+        CLOSED_BARRIER1(c, c->cb, producer_stages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 1, &read, 0, NULL);
+    }
     const struct cold_push push = {(uint32_t)((first - read_off) / 4), d->stride_words, d->count, draw->count, draw->first};
     es_reset(c);
     if (c->desc_point == 2) c->desc_layout = VK_NULL_HANDLE;
     vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.cold_pipe);
     vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.cold_layout, 0, 1, &set, 0, NULL);
     vkCmdPushConstants(c->cb, g.cold_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
-    vkCmdDispatch(c->cb, 1, 1, 1);
-    const VkBufferMemoryBarrier indirect = {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .buffer = result.buf->buffer, .offset = result.off, .size = result_bytes,
-    };
+    CLOSED_WORK(c, CLOSED_COMPUTE, vkCmdDispatch(c->cb, 1, 1, 1));
     // The execution dependency also orders any later writes to the scanned
     // source after the compute read, including when the result is abandoned.
-    vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                         0, 0, NULL, 1, &indirect, 0, NULL);
+    if (g.sync2_on) {
+        buf_barrier2(c, result.buf->buffer, result.off, result_bytes,
+                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT_KHR);
+    } else {
+        const VkBufferMemoryBarrier indirect = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = result.buf->buffer, .offset = result.off, .size = result_bytes,
+        };
+        CLOSED_BARRIER1(c, c->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 0, NULL, 1, &indirect, 0, NULL);
+    }
     c->cold.original = a;
     c->cold.variant = b;
     c->cold.domain = *d;
@@ -314,10 +353,12 @@ int nvn_vk_cold_guard_draw(nvn_gpu_cmd c, const nvn_gpu_draw_args *draw) {
     // The layouts are compatible. Reuse the encoded descriptors, push data
     // and dynamic state. A second prepare pass could reopen a feedback pass.
     nvn_gpu_pipe b = c->cold.variant;
-    vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, b->pipe);
-    c->es.gpipe = b->pipe;
+    const VkPipeline selected = pipe_canonical(b)->pipe;
+    vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, selected);
+    c->es.gpipe = selected;
     c->es_count[ES_PIPE]++;
     vkCmdDrawIndirect(c->cb, act.ind->buffer, act.ind_off + act.stride, 1, act.stride);
+    if (g.load_dc_diag_on && c->load_dc.slots) load_dc_unknown_draw(c);
     loss_note_program(c, b);
     atomic_fetch_add_explicit(&g.cold_pairs, 1, memory_order_relaxed);
     return 1;
@@ -344,7 +385,8 @@ int nvn_vk_cold_guard_scan(nvn_gpu_cmd c, nvn_gpu_pipe a, nvn_gpu_pipe b, const 
 }
 
 void nvn_gpu_vk_test_cold_overwrite(nvn_gpu_cmd c, nvn_gpu_buf dst, uint64_t off) {
-    vkCmdFillBuffer(c->cb, dst->buffer, off, sizeof(uint32_t), 0);
+    CLOSED_COPY_WORK(c, COPY_CLEAR_RESOLVE, ((struct closed_copy){.bytes = sizeof(uint32_t), .regions = 1}),
+        vkCmdFillBuffer(c->cb, dst->buffer, off, sizeof(uint32_t), 0));
 }
 void nvn_gpu_vk_test_cold_args(nvn_gpu_cmd c, nvn_gpu_buf dst, uint64_t off) {
     nvn_gpu_copy_buf(c, c->cold.result.buf, c->cold.result.off, dst, off, 2 * sizeof(VkDrawIndirectCommand));
