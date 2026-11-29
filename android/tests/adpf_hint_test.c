@@ -2,6 +2,7 @@
 // 生产的 system_tuning.c（本局最短周期）原样链入；/proc/self/task 读数、可选 API 能力位、日志由下面的替身给。
 #include "adpf_hint.h"
 #include "system_tuning.h"
+#include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,11 +23,35 @@ int32_t s2a_adpf_test_tid(void) { return thread_id; }
 static int caps;                                   // 位：1 setThreads、2 report2、4 notifyWorkloadIncrease、8 图形管线会话
 int s2a_adpf_test_caps(void) { return caps; }
 static int32_t created_tids[8]; static size_t created_n; static int created_pipeline;
-void *s2a_adpf_test_create(const int32_t *tids, size_t n, int64_t target, int *pipeline) {
-    creates++; created_tid=n ? tids[0] : 0; created_target=target;
-    created_n = n; memcpy(created_tids, tids, sizeof tids[0] * (n < 8 ? n : 8));
-    *pipeline = created_pipeline = (caps & 8) != 0;
+static int pipeline_max = 5, pipeline_rc, pipeline_returns_session = 1;
+static int pipeline_creates, plain_creates, limit_queries, closes_at_plain;
+static void *last_closed;
+int s2a_adpf_test_pipeline_limit(void *manager) {
+    (void)manager;
+    limit_queries++;
+    return pipeline_max;
+}
+static void record_create(const int32_t *tids, size_t n, int64_t target, int pipeline) {
+    creates++;
+    created_tid = n ? tids[0] : 0;
+    created_target = target;
+    created_n = n;
+    memcpy(created_tids, tids, sizeof tids[0] * n);
+    created_pipeline = pipeline;
+}
+void *s2a_adpf_test_create_plain(void *manager, const int32_t *tids, size_t n, int64_t target) {
+    (void)manager;
+    plain_creates++;
+    closes_at_plain = closes;
+    record_create(tids, n, target, 0);
     return fail_create ? NULL : (void *)(uintptr_t)1;
+}
+int s2a_adpf_test_create_pipeline(void *manager, const int32_t *tids, size_t n, int64_t target, void **out) {
+    (void)manager;
+    pipeline_creates++;
+    record_create(tids, n, target, 1);
+    *out = pipeline_returns_session ? (void *)(uintptr_t)2 : NULL;
+    return pipeline_rc;
 }
 static int set_threads_n, set_threads_fail; static int32_t set_tids[8]; static size_t set_n;
 int s2a_adpf_test_set_threads(void *s, const int32_t *tids, size_t n) {
@@ -57,7 +82,7 @@ int s2a_adpf_test_report(void *s, int64_t ns) {
     active_during_report = s2a_adpf_session_active();
     reports++; actual=ns; return fail_report;
 }
-void s2a_adpf_test_close(void *s) { (void)s; closes++; }
+void s2a_adpf_test_close(void *s) { last_closed = s; closes++; }
 static void test_lifecycle(void) {
     s2a_adpf_test_reset(); s2a_android_session_period_reset(); caps = 0;
     CHECK(!s2a_adpf_session_active());
@@ -306,6 +331,78 @@ static void test_full(void) {
     s2a_adpf_stop();
 }
 
+static void test_pipeline_limits(void) {
+    for (int max = 0; max <= 2; max++) {
+        s2a_adpf_test_reset();
+        caps = 15;
+        pipeline_max = max;
+        logbuf[0] = 0;
+        const int pipes = pipeline_creates, plains = plain_creates, queries = limit_queries;
+        s2a_adpf_set_foreground(1); s2a_adpf_set_surface(1);
+        thread_id = 77; s2a_adpf_pin_self(); thread_id = 42;
+        frame(30000, 12, 16666667);
+        CHECK(limit_queries == queries + 1);
+        char expected[64];
+        snprintf(expected, sizeof expected, "graphics pipeline max threads=%d", max);
+        CHECK(log_count(expected) == 1);
+        CHECK(pipeline_creates == pipes + (max > 0));
+        CHECK(plain_creates == plains + (max == 0));
+        CHECK(created_pipeline == (max > 0) && created_n == (size_t)(max ? max : 2));
+        CHECK(created_tids[0] == 42 && (created_n == 1 || created_tids[1] == 77));
+        CHECK(s2a_adpf_session_active());
+
+        // 会话成员更新仍须遵守同一设备上限。
+        if (max == 1) {
+            const int updates_before = set_threads_n;
+            thread_id = 78; s2a_adpf_pin_self(); thread_id = 42;
+            frame(30020, 12, 16666667);
+            CHECK(set_threads_n == updates_before);
+        }
+        s2a_adpf_stop();
+    }
+}
+static void test_pipeline_ebusy(void) {
+    for (int with_handle = 0; with_handle <= 1; with_handle++) {
+        s2a_adpf_test_reset();
+        caps = 15;
+        pipeline_max = 1;
+        pipeline_rc = EBUSY;
+        pipeline_returns_session = with_handle;
+        const int pipes = pipeline_creates, plains = plain_creates, closed = closes;
+        s2a_adpf_set_foreground(1); s2a_adpf_set_surface(1);
+        thread_id = 77; s2a_adpf_pin_self(); thread_id = 42;
+        frame(40000, 12, 16666667);
+        CHECK(pipeline_creates == pipes + 1 && plain_creates == plains + 1);
+        CHECK(closes_at_plain == closed + with_handle && closes == closed + with_handle);
+        if (with_handle) CHECK(last_closed == (void *)(uintptr_t)2);
+        CHECK(!created_pipeline && created_n == 2 && created_tids[0] == 42 && created_tids[1] == 77);
+        CHECK(s2a_adpf_session_active());
+        s2a_adpf_stop();
+    }
+    pipeline_rc = 0;
+    pipeline_returns_session = 1;
+    pipeline_max = 5;
+}
+
+static void test_gpu_workload(void) {
+    s2a_adpf_test_reset();
+    caps = 15;
+    report2_n = increase_n = 0;
+    s2a_adpf_set_foreground(1); s2a_adpf_set_surface(1);
+    thread_id = 42;
+    frame(50000, 12, 16666667);
+    for (int i = 1; i <= 3; i++) {
+        s2a_adpf_gpu_segment(7000000);
+        s2a_adpf_gpu_segment(11000000);
+        s2a_adpf_gpu_frame_end();
+        frame(50000 + 20 * i, 12, 16666667);
+        CHECK(report2_n == i && r2_gpu == 18000000 && r2_cpu == 12000000);
+        CHECK(increase_n == (i == 3));
+    }
+    CHECK(inc_gpu == 1);
+    s2a_adpf_stop();
+}
+
 // API 33（没有 setThreads）：常驻线程登记后只能重建会话带上它；不扫线程、不走 report2 / 负载信号
 static void test_api33(void) {
     s2a_adpf_test_reset(); s2a_android_session_period_reset(); caps = 0; logbuf[0] = 0;
@@ -329,6 +426,9 @@ int main(void) {
     test_pick();
     test_load();
     test_full();
+    test_pipeline_limits();
+    test_pipeline_ebusy();
+    test_gpu_workload();
     test_api33();
     if (failed) { fprintf(stderr, "adpf: %d checks failed\n", failed); return 1; }
     printf("adpf host lifecycle: passed\n"); return 0;

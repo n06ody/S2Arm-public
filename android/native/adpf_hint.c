@@ -8,6 +8,7 @@
 // （API 36 ASessionCreationConfig_setGraphicsPipeline）。符号全部运行时查，缺哪个就退回现状那一步，不报错不拦。
 #include "adpf_hint.h"
 #include "system_tuning.h"
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdatomic.h>
@@ -28,7 +29,6 @@
 enum { ADPF_MAX_THREADS = 5, ADPF_MAX_PINNED = 4, ADPF_SCAN_FRAMES = 300, ADPF_MAX_TASKS = 512 };
 // 运行时探到的可选能力（backend_caps）：缺哪一位就走那一步的旧行为
 enum { CAP_THREADS = 1, CAP_REPORT2 = 2, CAP_INCREASE = 4, CAP_PIPELINE = 8 };
-typedef void *(*create_fn)(const int32_t *, size_t, int64_t, int *);
 typedef int (*duration_fn)(void *, int64_t);
 typedef void (*close_fn)(void *);
 typedef int (*threads_fn)(void *, const int32_t *, size_t);
@@ -37,7 +37,9 @@ typedef int (*increase_fn)(void *, int, int);
 #ifdef S2A_ADPF_TEST
 extern uint64_t s2a_adpf_test_now(void);
 extern int32_t s2a_adpf_test_tid(void);
-extern void *s2a_adpf_test_create(const int32_t *, size_t, int64_t, int *);
+extern int s2a_adpf_test_pipeline_limit(void *);
+extern void *s2a_adpf_test_create_plain(void *, const int32_t *, size_t, int64_t);
+extern int s2a_adpf_test_create_pipeline(void *, const int32_t *, size_t, int64_t, void **);
 extern int s2a_adpf_test_update(void *, int64_t);
 extern int s2a_adpf_test_report(void *, int64_t);
 extern void s2a_adpf_test_close(void *);
@@ -51,7 +53,10 @@ extern void s2a_adpf_test_log(const char *, ...) __attribute__((format(printf, 1
 #define ADPF_LOG(...) s2a_adpf_test_log(__VA_ARGS__)
 static uint64_t monotonic_ns(void) { return s2a_adpf_test_now(); }
 static int32_t current_tid(void) { return s2a_adpf_test_tid(); }
-static create_fn backend_create = s2a_adpf_test_create;
+static void *backend_manager(void) { return (void *)(uintptr_t)1; }
+#define backend_pipeline_limit s2a_adpf_test_pipeline_limit
+#define backend_create_plain s2a_adpf_test_create_plain
+#define backend_create_pipeline s2a_adpf_test_create_pipeline
 static duration_fn backend_update = s2a_adpf_test_update, backend_report = s2a_adpf_test_report;
 static close_fn backend_close = s2a_adpf_test_close;
 static threads_fn backend_set_threads = s2a_adpf_test_set_threads;
@@ -85,6 +90,7 @@ static void (*cfg_release)(struct ASessionCreationConfig *),
             (*cfg_tids)(struct ASessionCreationConfig *, const pid_t *, size_t),
             (*cfg_target)(struct ASessionCreationConfig *, int64_t),
             (*cfg_pipeline)(struct ASessionCreationConfig *, _Bool);
+static int (*get_pipeline_limit)(struct APerformanceHintManager *);
 static int (*create_with_cfg)(struct APerformanceHintManager *, struct ASessionCreationConfig *, struct APerformanceHintSession **);
 static int caps;
 static struct AWorkDuration *work_duration;   // 复用的 AWorkDuration（只在 mu 里用）
@@ -109,24 +115,20 @@ static int32_t current_tid(void) {
     return (int32_t)syscall(SYS_gettid);
 #endif
 }
-// API 36 先建「图形管线」会话（平台把上报的 GPU 时长也当 GPU 调频输入，参照 BananaNative vka_perf.c），被拒就建普通会话
-static void *backend_create_real(const int32_t *tids, size_t n, int64_t target, int *pipeline) {
-    struct APerformanceHintManager *manager = get_manager();
-    *pipeline = 0;
-    if (!manager) return NULL;
-    if (caps & CAP_PIPELINE) {
-        struct ASessionCreationConfig *c = cfg_create();
-        if (c) {
-            struct APerformanceHintSession *s = NULL;
-            cfg_tids(c, tids, n); cfg_target(c, target); cfg_pipeline(c, 1);
-            const int r = create_with_cfg(manager, c, &s);
-            cfg_release(c);
-            if (!r && s) { *pipeline = 1; return s; }
-            static int logged;
-            if (logged++ < 2) ADPF_LOG("[s2a-adpf] graphics pipeline session refused (%d); plain session", r);
-        }
-    }
+static void *backend_manager(void) { return get_manager(); }
+static int backend_pipeline_limit(void *manager) { return get_pipeline_limit(manager); }
+static void *backend_create_plain(void *manager, const int32_t *tids, size_t n, int64_t target) {
     return create_session(manager, tids, n, target);
+}
+static int backend_create_pipeline(void *manager, const int32_t *tids, size_t n, int64_t target, void **out) {
+    struct ASessionCreationConfig *c = cfg_create();
+    if (!c) return ENOMEM;
+    struct APerformanceHintSession *s = NULL;
+    cfg_tids(c, tids, n); cfg_target(c, target); cfg_pipeline(c, 1);
+    const int r = create_with_cfg(manager, c, &s);
+    cfg_release(c);
+    *out = s;
+    return r;
 }
 static int backend_update_real(void *s, int64_t ns) { return update_session(s, ns); }
 static int backend_report_real(void *s, int64_t ns) { return report_session(s, ns); }
@@ -140,7 +142,6 @@ static int backend_report2_real(void *s, int64_t start, int64_t total, int64_t c
 // 停局：释放复用的 AWorkDuration（mu 里调）
 static void backend_release(void) { if (work_duration && wd_release) wd_release(work_duration); work_duration = NULL; }
 static int backend_increase_real(void *s, int cpu, int gpu) { return increase_session(s, cpu != 0, gpu != 0, "s2a frame over period"); }
-static create_fn backend_create = backend_create_real;
 static duration_fn backend_update = backend_update_real, backend_report = backend_report_real;
 static close_fn backend_close = backend_close_real;
 static threads_fn backend_set_threads = backend_set_threads_real;
@@ -220,14 +221,45 @@ static int backend_init(void) {
     ADPF_LOAD_36(cfg_target, ASessionCreationConfig_setTargetWorkDurationNanos);
     ADPF_LOAD_36(cfg_pipeline, ASessionCreationConfig_setGraphicsPipeline);
     ADPF_LOAD_36(create_with_cfg, APerformanceHint_createSessionUsingConfig);
+    ADPF_LOAD_36(get_pipeline_limit, APerformanceHint_getMaxGraphicsPipelineThreadsCount);
     ADPF_LOAD(wd_release, AWorkDuration_release);
     caps = (set_threads_session ? CAP_THREADS : 0)
          | (report2_session && wd_create && wd_start && wd_total && wd_cpu && wd_gpu ? CAP_REPORT2 : 0)
          | (increase_session ? CAP_INCREASE : 0)
-         | (cfg_create && cfg_release && cfg_tids && cfg_target && cfg_pipeline && create_with_cfg ? CAP_PIPELINE : 0);
+         | (cfg_create && cfg_release && cfg_tids && cfg_target && cfg_pipeline && create_with_cfg && get_pipeline_limit ? CAP_PIPELINE : 0);
     return api_supported;
 }
 #endif
+// API 36 优先建图形管线会话，失败时按原线程表建普通会话。
+static int logged_pipeline_limit;
+static void *backend_create(const int32_t *tids, int *n, int64_t target, int *pipeline_limit) {
+    void *manager = backend_manager();
+    *pipeline_limit = 0;
+    if (!manager) return NULL;
+    if (backend_caps() & CAP_PIPELINE) {
+        const int limit = backend_pipeline_limit(manager);
+        if (!logged_pipeline_limit) {
+            logged_pipeline_limit = 1;
+            ADPF_LOG("[s2a-adpf] graphics pipeline max threads=%d", limit);
+        }
+        const int count = *n < limit ? *n : limit;
+        if (count > 0) {
+            void *s = NULL;
+            const int r = backend_create_pipeline(manager, tids, (size_t)count, target, &s);
+            if (!r && s) {
+                *n = count;
+                *pipeline_limit = limit;
+                return s;
+            }
+            // API 36 在 EBUSY 时也可能创建会话，必须先关闭它再回退。
+            if (s) backend_close(s);
+            static int logged;
+            if (logged++ < 2) ADPF_LOG("[s2a-adpf] graphics pipeline session refused (%d); plain session", r);
+        }
+    }
+    return backend_create_plain(manager, tids, (size_t)*n, target);
+}
+
 // ---- 纯函数 ----
 int64_t s2a_adpf_target_ns(int64_t frame_period_ns) {
     // 目标收紧到当前周期的 3/4（参照 BOTWRecompAndroid）：给满整个周期时，21 ms 的帧在 33 ms 目标下显得宽裕，调度器把频率压到
@@ -276,6 +308,7 @@ static int foreground, surface, stopping;
 static void *session;
 static _Atomic int session_active;
 static int32_t session_tid;
+static int session_pipeline_limit;
 static int64_t session_target;
 // One in-flight frame span: the sequence it belongs to, the CLOCK_MONOTONIC
 // instant its first job began, and the tid that ran that job.
@@ -322,7 +355,7 @@ static void clear_work_locked(void) {
 static void close_locked(void) {
     atomic_store_explicit(&session_active, 0, memory_order_relaxed);
     if (session) { ADPF_LOG("[s2a-adpf] close tid=%d", session_tid); backend_close(session); }
-    session = NULL; session_tid = 0; session_target = 0;
+    session = NULL; session_tid = 0; session_target = 0; session_pipeline_limit = 0;
     nextra = nmembers = 0;
     clear_work_locked();
 }
@@ -340,7 +373,9 @@ static int build_members_locked(int32_t presenter, int32_t *out) {
 }
 static void apply_members_locked(void) {
     int32_t list[ADPF_MAX_THREADS];
-    const int n = build_members_locked(session_tid, list);
+    int n = build_members_locked(session_tid, list);
+    // setThreads 同样受 API 36 每应用图形管线线程数约束。
+    if (session_pipeline_limit && n > session_pipeline_limit) n = session_pipeline_limit;
     threads_dirty = 0;
     int same = n == nmembers;
     for (int i = 0; same && i < n; i++) same = tid_in(members, nmembers, list[i]);
@@ -446,15 +481,14 @@ void s2a_adpf_frame_end(int64_t target_ns, uint64_t seq) {
     if (session && threads_dirty && !(cap & CAP_THREADS)) close_locked();   // API 33 没有 setThreads：换成员只能重建
     if (!session) {
         int32_t list[ADPF_MAX_THREADS];
-        const int n = build_members_locked(tid, list);
-        int pipeline = 0;
-        session = backend_create(list, (size_t)n, adpf_target, &pipeline);
+        int n = build_members_locked(tid, list);
+        session = backend_create(list, &n, adpf_target, &session_pipeline_limit);
         if (!session) { fail_locked(now); pthread_mutex_unlock(&mu); return; }
         session_tid = tid; session_target = adpf_target;
         memcpy(members, list, sizeof list[0] * (size_t)n); nmembers = n;
         session_gen++; threads_dirty = 0; scan_frames = ADPF_SCAN_FRAMES - 1;   // 本帧就记扫描基线
         memset(&load, 0, sizeof load);
-        ADPF_LOG("[s2a-adpf] session tid=%d threads=%d api=%d pipeline=%d target_ns=%lld", tid, n, api_level(cap), pipeline, (long long)adpf_target);
+        ADPF_LOG("[s2a-adpf] session tid=%d threads=%d api=%d pipeline=%d target_ns=%lld", tid, n, api_level(cap), session_pipeline_limit > 0, (long long)adpf_target);
     } else if (threads_dirty) apply_members_locked();
     if (session_target != adpf_target) {
         if (backend_update(session, adpf_target)) { fail_locked(now); pthread_mutex_unlock(&mu); return; }
@@ -491,6 +525,7 @@ void s2a_adpf_stop(void) { pthread_mutex_lock(&mu); stopping = 1; foreground = s
 void s2a_adpf_test_reset(void) {
     pthread_mutex_lock(&mu); close_locked(); foreground = surface = stopping = 0; retry_at = property_checked = 0; enabled = 1;
     npinned = threads_dirty = scan_frames = 0; logged_report2 = logged_increase = increase_fail_logs = thread_logs = 0;
+    logged_pipeline_limit = 0;
     memset(&load, 0, sizeof load);
     atomic_store(&gpu_acc, 0); atomic_store(&gpu_last, 0); atomic_store(&gpu_seen, 0);
     pthread_mutex_unlock(&mu);

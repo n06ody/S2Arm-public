@@ -23,9 +23,11 @@ const char *const *nvn_plat_vk_instance_exts(uint32_t *n){*n=0;return NULL;}
 VkResult nvn_plat_vk_surface_create(VkInstance i,void *w,VkSurfaceKHR *s){(void)i;(void)w;*s=VK_NULL_HANDLE;return VK_ERROR_EXTENSION_NOT_PRESENT;}
 int nvn_plat_window_size(void *w,uint32_t *x,uint32_t *y){(void)w;(void)x;(void)y;return 0;}
 void nvn_plat_safepoint(void){}
-static int disable_compute_access;
+static int disable_compute_access, extent_mode;
+static VkBuffer bound_indices;
 static int dq_mode;
 int nvn_plat_flag(const char *n,int d){
+ if(!strcmp(n,"nvk_ind_ibuf_extent"))return extent_mode;
  if(!strcmp(n,"nvk_cgr"))return !disable_compute_access;
  if(!strcmp(n,"nvk_dq")){const char *e=getenv("S2A_COMPUTE_READ_DQ");REQUIRE(!e||!strcmp(e,"0")||!strcmp(e,"1"));dq_mode=e?atoi(e):d;return dq_mode;}
  return d;
@@ -185,7 +187,13 @@ static void VKAPI_CALL count_draw(VkCommandBuffer cb,VkBuffer buffer,VkDeviceSiz
  if(ndispatch){if(!cross_segment)REQUIRE(cb==producer_cb);REQUIRE(atomic_load(&submits)-start_submits==(unsigned)cross_segment);REQUIRE(encoding_waits==start_encoding_waits);REQUIRE(atomic_load(&idles)==start_idles);}
  real_draw(cb,buffer,off,count,stride);trace_window=0;
 }
+static PFN_vkCmdBindIndexBuffer real_bind_index;
+static void VKAPI_CALL count_bind_index(VkCommandBuffer cmd, VkBuffer buf, VkDeviceSize off, VkIndexType type) {
+ bound_indices=buf;
+ real_bind_index(cmd,buf,off,type);
+}
 static void VKAPI_CALL count_indexed_draw(VkCommandBuffer cb,VkBuffer buffer,VkDeviceSize off,uint32_t count,uint32_t stride){
+ if(extent_mode==2) REQUIRE(bound_indices && buffer!=bound_indices);
  note_draw();printf("TRACE indexed_draw cb=%p buffer=%p offset=%llu count=%u stride=%u same_cb=%d\n",(void*)cb,(void*)buffer,(unsigned long long)off,count,stride,producer_cb==cb);
  REQUIRE(ndispatch&&cb==producer_cb);REQUIRE(atomic_load(&submits)==start_submits);REQUIRE(encoding_waits==start_encoding_waits);REQUIRE(atomic_load(&idles)==start_idles);
  real_indexed_draw(cb,buffer,off,count,stride);trace_window=0;
@@ -202,6 +210,7 @@ PFN_vkVoidFunction __wrap_vkGetDeviceProcAddr(VkDevice dev,const char *name){
  if(!strcmp(name,"vkCmdPipelineBarrier")){real_barrier=(PFN_vkCmdPipelineBarrier)f;return (PFN_vkVoidFunction)count_barrier;}
  if(!strcmp(name,"vkCmdDispatch")){real_dispatch=(PFN_vkCmdDispatch)f;return (PFN_vkVoidFunction)count_dispatch;}
  if(!strcmp(name,"vkCmdDrawIndirect")){real_draw=(PFN_vkCmdDrawIndirect)f;return (PFN_vkVoidFunction)count_draw;}
+ if(!strcmp(name,"vkCmdBindIndexBuffer")){real_bind_index=(PFN_vkCmdBindIndexBuffer)f;return (PFN_vkVoidFunction)count_bind_index;}
  if(!strcmp(name,"vkCmdDrawIndexedIndirect")){real_indexed_draw=(PFN_vkCmdDrawIndexedIndirect)f;return (PFN_vkVoidFunction)count_indexed_draw;}
  if(!strcmp(name,"vkCmdDraw")){real_direct_draw=(PFN_vkCmdDraw)f;return (PFN_vkVoidFunction)count_direct_draw;}
  if(!strcmp(name,"vkCmdDrawIndexed")){real_direct_indexed_draw=(PFN_vkCmdDrawIndexed)f;return (PFN_vkVoidFunction)count_direct_indexed_draw;}
