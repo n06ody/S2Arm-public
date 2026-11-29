@@ -2,6 +2,7 @@
 // Apple 宿主（16 KB 页）与 Linux 宿主都跑；安卓的回放核心按开关 debug.s2a.nvk_buf_dirtylog 消费这份日志（graphics/nvn/replay/rp_buf.c）。
 #include "../gfx/nvn/nvn_dirty.h"
 #include "s2a_t_result.h"
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -47,7 +48,7 @@ static void collect(void *user, uintptr_t a, uintptr_t b) {
 }
 static int read_log(const void *span, uint64_t id, uint64_t *cur) { memset(g_hit, 0, sizeof g_hit); g_events = 0; return nvn_dirty_log_read(span, id, cur, collect, NULL); }
 
-static sig_atomic_t g_guest_write;
+static volatile sig_atomic_t g_guest_write;
 static int is_guest_pc(void *context) { (void)context; return g_guest_write; }
 static enum nvn_dirty_log_source g_source;
 static void collect_source(void *user, uintptr_t a, uintptr_t b, enum nvn_dirty_log_source source) {
@@ -59,6 +60,70 @@ static int read_source(const void *span, uint64_t id, uint64_t *cur, enum nvn_di
     memset(g_hit, 0, sizeof g_hit);
     return nvn_dirty_log_read_source(span, id, cur, collect_source, NULL) &&
            g_events == 1 && g_hit[page] && g_source == expect;
+}
+
+static void test_protected_publish(size_t page) {
+    const size_t bytes = 3 * page;
+    char name[32];
+    snprintf(name, sizeof name, "/s2app-%ld", (long)getpid());
+    const int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0 || shm_unlink(name) || ftruncate(fd, (off_t)bytes)) _exit(2);
+    uint8_t *canonical = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    uint8_t *alias = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (canonical == MAP_FAILED || alias == MAP_FAILED) _exit(2);
+    memset(canonical, 0x52, bytes);
+    g_mem = canonical;
+    CK(nvn_dirty_log_configure(1));
+    nvn_dirty_set_chunk_pages(0);
+    nvn_dirty_add_range(canonical, bytes);
+    const void *span = nvn_dirty_span(canonical, bytes);
+    uint64_t id = 0, cursor = 0;
+    CK(span && nvn_dirty_log_open(span, &id, &cursor));
+    nvn_dirty_protect(canonical, 2 * page);
+#if !defined(S2A_PROTECTED_PUBLISH_BASELINE)
+    uint64_t tagged = cursor;
+    const uint64_t stamp = nvn_dirty_now();
+    nvn_dirty_log_source_enable(1);
+    nvn_dirty_read_probe_set_guest_pc(is_guest_pc);
+#endif
+    uint64_t before = 0, after = 0, pages = 0, ns = 0;
+    nvn_dirty_mp_stats(&before, &pages, &ns);
+    const sig_atomic_t faults = g_fault_count;
+    static const uint8_t gpu[8] = {9, 11, 13, 15, 21, 23, 25, 27};
+    const size_t off = page - 4;
+#if defined(S2A_PROTECTED_PUBLISH_BASELINE)
+    memcpy(canonical + off, gpu, sizeof gpu);  // The original eager publisher.
+    const size_t copied = sizeof gpu;
+#else
+    const size_t copied = nvn_dirty_publish_protected(canonical, canonical + off, alias + off, gpu, sizeof gpu, 0);
+#endif
+    CK(copied == sizeof gpu);
+    CK(!memcmp(canonical + off, gpu, sizeof gpu));
+    CK(canonical[off - 1] == 0x52 && canonical[off + sizeof gpu] == 0x52);
+    nvn_dirty_mp_stats(&after, &pages, &ns);
+    CK(after == before && g_fault_count == faults);
+    CK(nvn_dirty_page_armed(span, canonical) && nvn_dirty_page_armed(span, canonical + page));
+    CK(read_log(span, id, &cursor) && g_events == 1 && g_hit[0] && g_hit[1] && !g_hit[2]);
+#if !defined(S2A_PROTECTED_PUBLISH_BASELINE)
+    CK(read_source(span, id, &tagged, NVN_DIRTY_LOG_PUBLISH_0, 0) && g_hit[1]);
+    CK(nvn_dirty_since(canonical + off, sizeof gpu, stamp));
+    g_guest_write = 1;
+#endif
+    *(volatile uint8_t *)(canonical + page + 2) = 0x66;
+    g_guest_write = 0;
+    CK(g_fault_count == faults + 1 && !nvn_dirty_page_armed(span, canonical + page));
+    CK(read_log(span, id, &cursor) && g_events == 1 && !g_hit[0] && g_hit[1] && !g_hit[2]);
+#if !defined(S2A_PROTECTED_PUBLISH_BASELINE)
+    CK(read_source(span, id, &tagged, NVN_DIRTY_LOG_GUEST_FAULT, 1) && !g_hit[0]);
+    const size_t rejected = nvn_dirty_publish_protected(canonical, canonical + 2 * page, alias + 2 * page, gpu, sizeof gpu, 0);
+    CK(rejected == 0 && canonical[2 * page] == 0x52);
+#endif
+    CK(read_log(span, id, &cursor) && g_events == 0);
+    nvn_dirty_remove_range(canonical);
+    nvn_dirty_reset_session();
+    munmap(alias, bytes);
+    munmap(canonical, bytes);
 }
 
 int main(void) {
@@ -160,6 +225,8 @@ int main(void) {
     CK(!read_log(span, id, &cur) && !nvn_dirty_log_open(span, &id, &cur));
     nvn_dirty_remove_range(mem);
 
+    test_protected_publish(pg);
+    CK(nvn_dirty_log_configure(1));
     // 跟踪不可靠（mprotect 失败过）：一律不可用、页不算只读。全局状态，放最后
     nvn_dirty_add_range(mem, 256 * pg); span = nvn_dirty_span(mem, 256 * pg);
     CK(nvn_dirty_log_open(span, &id, &cur));

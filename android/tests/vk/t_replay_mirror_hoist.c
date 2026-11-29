@@ -12,6 +12,7 @@
 __typeof__(backend_fixture_flag) nvn_plat_flag;
 #include "rp_exec.c"
 #include "nvn_dirty.h"
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <signal.h>
@@ -20,6 +21,9 @@ __typeof__(backend_fixture_flag) nvn_plat_flag;
 static nvn_gpu_err test_err;
 static int hoist, exact_guard, span_hoist, pass_open, passes;
 static int rot_mixed, rot_wide, rot_range_case, rot_range_enabled, rot_range_dirty;
+static int publish_case, publish_enabled;
+static uint8_t *publish_pool, *publish_alias;
+static size_t publish_length, publish_calls;
 static VkSemaphore rot_submit_gate;
 static void (*prepare_write)(void *, size_t);
 void nvn_be_pool_add_flags(const void *, uint64_t, unsigned);
@@ -34,6 +38,10 @@ int nvn_plat_flag(const char *key, int dflt) {
     if (!strcmp(key, "nvk_mirror_disjoint")) return hoist;
     if (!strcmp(key, "nvk_mirror_exact_guard") && exact_guard) return 1;
     if (!strcmp(key, "nvk_mirror_span_hoist")) return span_hoist;
+    if (publish_case) {
+        if (!strcmp(key, "nvk_land_defer_cs") || !strcmp(key, "nvk_land_defer_record_rot")) return 1;
+        if (!strcmp(key, "nvk_land_protected_publish")) return publish_enabled;
+    }
     if (rot_mixed) {
         if (!strcmp(key, "nvk_land_defer_cs") || !strcmp(key, "nvk_land_defer_record_rot") ||
             !strcmp(key, "nvk_land_defer_record_rot_subpage") || !strcmp(key, "nvk_land_defer_record_rot_mixed_copy"))
@@ -76,6 +84,15 @@ size_t rp_platform_land_defer_install(struct nvn_dirty_deferred_source *source) 
     (void)source;
     REQUIRE(0);   // This producer is MIXED and must retain the eager path.
     return 0;
+}
+
+size_t rp_platform_land_publish_protected(const void *pool, size_t pool_size, void *dst,
+                                           const void *src, size_t n, unsigned mirror) {
+    REQUIRE(publish_enabled && pool == publish_pool && pool_size == publish_length);
+    const size_t off = (uintptr_t)dst - (uintptr_t)publish_pool;
+    REQUIRE(off < pool_size && n <= pool_size - off);
+    publish_calls++;
+    return nvn_dirty_publish_protected(pool, dst, publish_alias + off, src, n, mirror);
 }
 
 static int (*dirty_fault)(void *, int, void *);
@@ -274,6 +291,74 @@ static void test_aligned_aliases(void) {
     REQUIRE(!sigaction(SIGSEGV, &old_action, NULL));
 }
 
+static void test_protected_publish(const char *shader_dir) {
+    const size_t page = nvn_dirty_page_size(), bytes = 3 * page;
+    char name[32];
+    snprintf(name, sizeof name, "/s2apk-%ld", (long)getpid());
+    const int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+    REQUIRE(fd >= 0 && !shm_unlink(name) && !ftruncate(fd, (off_t)bytes));
+    uint8_t *guest = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    uint8_t *alias = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    REQUIRE(!close(fd) && guest != MAP_FAILED && alias != MAP_FAILED);
+    publish_pool = guest;
+    publish_alias = alias;
+    publish_length = bytes;
+    memset(guest, 0x52, bytes);
+    struct sigaction action = {.sa_sigaction = alias_page_fault, .sa_flags = SA_SIGINFO}, old_action;
+    REQUIRE(!sigaction(SIGSEGV, &action, &old_action));
+    REQUIRE(nvn_dirty_log_configure(1));
+    nvn_dirty_add_range(guest, bytes);
+    nvn_be_pool_add_flags(guest, bytes, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+    const void *span = nvn_dirty_span(guest, bytes);
+    REQUIRE(span);
+
+    const nvn_gpu_layout_ent entry = {.cls = NVN_GPU_RES_SSBO, .access = NVN_GPU_ACC_W,
+                                      .count = 1, .stages = 1u << NVN_GPU_SH_CS};
+    const nvn_gpu_layout layout = {.ent = &entry, .nent = 1};
+    nvn_gpu_shader shader;
+    const nvn_gpu_pipe pipe = mk_cpipe(shader_dir, "compute_read_args.comp", &layout, &shader);
+    REQUIRE(pipe && shader);
+    nvn_be_sub_begin();
+    nvn_gpu_buf mirror = NULL;
+    REQUIRE(rp_buf_resolve(g_cmd, (uintptr_t)guest, bytes, &mirror, NULL));
+    commit_mirror();
+    REQUIRE(nvn_dirty_page_armed(span, guest + page));
+
+    uint64_t before, after, tracked_pages, time_ns;
+    nvn_dirty_mp_stats(&before, &tracked_pages, &time_ns);
+    nvn_be_sub_begin();
+    const nvn_gpu_binding binding = {.cls = NVN_GPU_RES_SSBO, .u.b = {mirror, page, 16}};
+    nvn_gpu_set_pipe(g_cmd, pipe);
+    nvn_gpu_bind(g_cmd, NVN_GPU_SH_CS, &binding, 1);
+    nvn_gpu_dispatch(g_cmd, pipe, 1, 1, 1, NULL, 0);
+    REQUIRE(rp_post_gpu_write_tagged((uintptr_t)guest + page, 64, 16, 64, 64, 1, 1,
+                                   RP_LAND_SSBO, NVN_GPU_SH_CS + 1));
+    atomic_store(&rot_landing_hi, (uintptr_t)guest + page + 16);
+    atomic_store(&rot_landing_lo, (uintptr_t)guest + page);
+    commit_mirror();
+    atomic_store(&rot_landing_lo, 0);
+    nvn_dirty_mp_stats(&after, &tracked_pages, &time_ns);
+    uint32_t seen;
+    memcpy(&seen, guest + page, sizeof seen);
+    REQUIRE(seen == 3 && guest[page - 1] == 0x52 && guest[page + 16] == 0x52);
+    REQUIRE(publish_calls == (size_t)publish_enabled && after - before == (uint64_t)!publish_enabled);
+    REQUIRE(nvn_dirty_page_armed(span, guest + page) == publish_enabled);
+    if (publish_enabled) {
+        volatile uint8_t *changed = guest + page + 16;
+        atomic_store(&landing_word, (uintptr_t)changed);
+        *changed = 0x63;
+        REQUIRE(!atomic_load(&landing_word) && !nvn_dirty_page_armed(span, guest + page));
+    }
+    rp_buf_land_diag_log(1);
+    printf("PROTECTED_PUBLISH enabled=%d calls=%zu landing_mp=%llu bytes_and_guest_fault_ok=1\n",
+           publish_enabled, publish_calls, (unsigned long long)(after - before));
+    nvn_gpu_shader_release(shader);
+    nvn_be_pool_del(guest);
+    nvn_dirty_remove_range(guest);
+    REQUIRE(!munmap(alias, bytes) && !munmap(guest, bytes));
+    REQUIRE(!sigaction(SIGSEGV, &old_action, NULL));
+}
+
 static void test_rotation_cap32(const char *shader_dir) {
     enum { WRITES = 18, RANGE_BYTES = 20 };
     const int switch_mirror = rot_wide && (!rot_range_case || (rot_range_enabled && !rot_range_dirty));
@@ -393,12 +478,14 @@ int main(int argc, char **argv) {
     const int pending = !strcmp(arm, "pending") || pending_gap || pending_hit;
     const int off = !strcmp(arm, "off");
     const int alias = !strcmp(arm, "alias");
+    publish_enabled = !strcmp(arm, "rot-publish-on");
+    publish_case = publish_enabled || !strcmp(arm, "rot-publish-off");
     rot_range_dirty = !strcmp(arm, "rot-range-dirty");
     rot_range_enabled = rot_range_dirty || !strcmp(arm, "rot-range-on");
     rot_range_case = rot_range_enabled || !strcmp(arm, "rot-range-off");
     rot_wide = rot_range_case || !strcmp(arm, "rot-cap32-on");
     rot_mixed = rot_wide || !strcmp(arm, "rot-cap32-off");
-    REQUIRE(rot_mixed || alias || overlap || pending || grown_gap || off || !strcmp(arm, "gap"));
+    REQUIRE(publish_case || rot_mixed || alias || overlap || pending || grown_gap || off || !strcmp(arm, "gap"));
     hoist = !off;
     exact_guard = pending_gap || pending_hit || grown_gap;
     char why[256] = {0};
@@ -408,8 +495,9 @@ int main(int argc, char **argv) {
     g_desc.app_label = "replay-mirror-hoist";
     REQUIRE(open_backend());
 
-    if (alias || rot_mixed) {
+    if (alias || rot_mixed || publish_case) {
         if (alias) test_aligned_aliases();
+        else if (publish_case) test_protected_publish(argv[1]);
         else test_rotation_cap32(argv[1]);
         CHECK(OK(nvn_gpu_close(5000000000ull, &test_err)), "backend close failed: %s", test_err.why);
         CHECK(!s2a_vk_device_destroy(&g_dev, 1), "device destroy failed");

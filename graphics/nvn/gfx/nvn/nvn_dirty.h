@@ -28,7 +28,8 @@ int nvn_dirty_log_read(const void *span, uint64_t ident, uint64_t *cursor, void 
 // covers the whole opened range, which may be wider than the triggering write.
 enum nvn_dirty_log_source {
     NVN_DIRTY_LOG_UNKNOWN, NVN_DIRTY_LOG_GUEST_FAULT, NVN_DIRTY_LOG_EAGER_0, NVN_DIRTY_LOG_EAGER_1,
-    NVN_DIRTY_LOG_DEFERRED, NVN_DIRTY_LOG_MIXED, NVN_DIRTY_LOG_SOURCES
+    NVN_DIRTY_LOG_DEFERRED, NVN_DIRTY_LOG_MIXED,
+    NVN_DIRTY_LOG_PUBLISH_0, NVN_DIRTY_LOG_PUBLISH_1, NVN_DIRTY_LOG_SOURCES
 };
 void nvn_dirty_log_source_enable(int enabled);
 int nvn_dirty_log_read_source(const void *span, uint64_t ident, uint64_t *cursor,
@@ -41,6 +42,12 @@ struct nvn_dirty_log_eager {
 void nvn_dirty_log_eager_begin(struct nvn_dirty_log_eager *, uintptr_t pool, unsigned mirror,
                               const void *addr, size_t len);
 void nvn_dirty_log_eager_end(const struct nvn_dirty_log_eager *);
+// The platform pins the live canonical backing and supplies a private RW
+// alias of the same bytes. The source belongs to a completed physical mirror.
+// Returns the copied prefix in bytes. A short result leaves the tail to the
+// caller; no permission is changed and the published prefix must not be copied again.
+size_t nvn_dirty_publish_protected(const void *pool, void *canonical, void *alias,
+                                  const void *completed, size_t length, unsigned mirror);
 // addr 所在页此刻只读（之后的写必然缺页、必然进日志）：1 = 是。加保护被并发的解保护挡住时为 0，调用方不能当已同步。
 int nvn_dirty_page_armed(const void *span, const void *addr);
 // Default-off first-access observation. Install the redirect in normal context

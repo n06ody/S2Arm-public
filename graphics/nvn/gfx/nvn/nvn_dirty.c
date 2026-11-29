@@ -1343,6 +1343,64 @@ int nvn_dirty_log_open(const void *span, uint64_t *ident, uint64_t *cursor) {
     *ident = lg->ident; *cursor = atomic_load_explicit(&lg->head, memory_order_acquire);
     return 1;
 }
+size_t nvn_dirty_publish_protected(const void *pool, void *canonical, void *alias,
+                                  const void *completed, size_t length, unsigned mirror) {
+    const uintptr_t a = (uintptr_t)canonical, b = (uintptr_t)alias, src = (uintptr_t)completed;
+    if (!g_pg || !pool || !a || !b || !src || !length || mirror > 1 ||
+        length > UINTPTR_MAX - a || length > UINTPTR_MAX - b || length > UINTPTR_MAX - src ||
+        a + length > UINTPTR_MAX - (g_pg - 1) || ((a ^ b) & (g_pg - 1)) ||
+        (a < b + length && b < a + length) || (src < b + length && b < src + length) ||
+        (src < a + length && a < src + length)) return 0;
+    const uintptr_t first = a & ~(g_pg - 1), last = (a + length + g_pg - 1) & ~(g_pg - 1);
+    if (first < (uintptr_t)pool || pthread_mutex_trylock(&g_slot_mu)) return 0;
+
+    // An overlapping tracked owner makes the journal unusable. VM and
+    // external-pointer exclusions are the same ones used for deferred landing.
+    range_t *r = find_span(a, length);
+    dirty_log *lg = r && r->mem == (uintptr_t)pool ? log_usable(r) : NULL;
+    size_t copied = 0;
+    size_t export = probe_export_lower(first);
+    if (export < g_probe_export_count && g_probe_export[export].hi == first) export++;
+    if (!lg || g_probe_vm_scopes || atomic_load(&g_probe_export_table_full) ||
+        (export < g_probe_export_count && g_probe_export[export].lo < last)) goto out;
+    for (const struct nvn_dirty_probe_access *access = g_probe_access; access; access = access->next)
+        if (access->lo < last && first < access->hi) goto out;
+
+    // Keep each BUSY interval short. A competing guest write still faults
+    // against the original readonly PTE, then uses the ordinary release path.
+    enum { PUBLISH_BATCH_BYTES = 256 * 1024 };
+    const unsigned batch_pages = g_pg <= PUBLISH_BATCH_BYTES ? PUBLISH_BATCH_BYTES / g_pg : 1;
+    const uintptr_t stop = (last - r->base) >> g_shift;
+    const enum nvn_dirty_log_source source = mirror ? NVN_DIRTY_LOG_PUBLISH_1 : NVN_DIRTY_LOG_PUBLISH_0;
+    for (uintptr_t p = (first - r->base) >> g_shift; p < stop;) {
+        const uintptr_t end = stop - p < batch_pages ? stop : p + batch_pages;
+        uintptr_t k = p;
+        for (; k < end; k++) {
+            uint8_t expected = PG_PROT;
+            if (!atomic_compare_exchange_strong(&r->state[k], &expected, PG_BUSY)) break;
+        }
+        if (k != end) {
+            for (uintptr_t j = p; j < k; j++) atomic_store(&r->state[j], PG_PROT);
+            break;
+        }
+        const uintptr_t lo = r->base + (p << g_shift), hi = r->base + (end << g_shift);
+        const uintptr_t copy_lo = lo > a ? lo : a, copy_hi = hi < a + length ? hi : a + length;
+        memcpy((uint8_t *)alias + (copy_lo - a), (const uint8_t *)completed + (copy_lo - a), copy_hi - copy_lo);
+        const uint64_t gen = atomic_fetch_add(&g_now, 1) + 1;
+        for (k = p; k < end; k++) atomic_store(&r->gen[k], gen);
+        last_max(r, gen);
+        // Peers and untyped journal readers see the update. Publish after
+        // the alias copy but before allowing a true guest write to open a page.
+        log_append(lg, lo, hi, source);
+        for (k = p; k < end; k++) atomic_store(&r->state[k], PG_PROT);
+        copied = copy_hi - a;
+        p = end;
+    }
+out:
+    pthread_mutex_unlock(&g_slot_mu);
+    return copied;
+}
+
 static int dirty_log_read(const void *span, uint64_t ident, uint64_t *cursor,
                           void (*plain)(void *, uintptr_t, uintptr_t),
                           void (*tagged)(void *, uintptr_t, uintptr_t, enum nvn_dirty_log_source), void *user) {

@@ -51,8 +51,9 @@ static int g_flag_land_admit_diag, g_flag_land_record_rot, g_flag_rot_land_bound
 static int g_flag_land_record_rot_subpage, g_flag_land_record_rot_reject_diag;
 static int g_flag_land_record_rot_mixed_copy;
 static int g_flag_land_record_rot_cap32, g_flag_land_record_rot_ready_diag;
-static int g_flag_land_record_rot_range_proof;
+static int g_flag_land_record_rot_range_proof, g_flag_land_protected_publish;
 static char g_record_ready_line[640], g_record_no_ready_line[640], g_record_dirty_line[640], g_record_range_proof_line[640];
+static char g_record_range_detail_line[640], g_record_range_post_line[640];
 static char g_admit_log[4][220], g_admit_first_reject[360], g_record_rot_line[576], g_record_first_line[768];
 static char g_record_range_line[576];
 static char g_record_other_line[576], g_record_subpage_line[576];
@@ -90,6 +91,14 @@ void nvn_plat_log(int level, const char *cls, const char *text) {
     }
     if (cls && !strcmp(cls, "land-defer-record-dirty")) {
         snprintf(g_record_dirty_line, sizeof g_record_dirty_line, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-defer-record-range-detail")) {
+        snprintf(g_record_range_detail_line, sizeof g_record_range_detail_line, "%s", text);
+        return;
+    }
+    if (cls && !strcmp(cls, "land-defer-record-range-post")) {
+        snprintf(g_record_range_post_line, sizeof g_record_range_post_line, "%s", text);
         return;
     }
     if (cls && !strcmp(cls, "land-defer-record-range-proof")) {
@@ -245,6 +254,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_land_defer_record_rot_cap32")) return g_flag_land_record_rot_cap32;
     if (!strcmp(name, "nvk_land_defer_record_rot_ready_diag")) return g_flag_land_record_rot_ready_diag;
     if (!strcmp(name, "nvk_land_defer_record_rot_range_proof")) return g_flag_land_record_rot_range_proof;
+    if (!strcmp(name, "nvk_land_protected_publish")) return g_flag_land_protected_publish;
     if (!strcmp(name, "nvk_land_bound")) return g_flag_rot_land_bound;
     if (!strcmp(name, "nvk_land_lazy_uma")) return g_flag_land_lazy_uma;
     if (!strcmp(name, "nvk_land_upload_versions")) return g_flag_land_upload_versions;
@@ -681,6 +691,7 @@ static const uint8_t *g_rot_track_guest;
 static size_t g_rot_track_bytes;
 static uint64_t g_rot_page_gen[2 * (NVN_GPU_MIRROR_INHERIT_MAX + 1)], g_rot_log_head, g_rot_log_id;
 static struct { uintptr_t lo, hi; } g_rot_log[4];
+static enum nvn_dirty_log_source g_rot_log_sources[4];
 static unsigned g_rot_gen_queries, g_rot_page_queries;
 static unsigned g_rot_log_reads, g_rot_log_opens;
 static int g_rot_unarmed, g_rot_change_map_on_open;
@@ -800,6 +811,23 @@ int nvn_dirty_log_read(const void *span, uint64_t ident, uint64_t *cursor, void 
     if (!l || ident != l->ident || l->head - *cursor > AUTO_LOG_CAP) return 0;
     for (uint64_t i = *cursor; i < l->head; i++) fn(user, l->ev[i % AUTO_LOG_CAP].a, l->ev[i % AUTO_LOG_CAP].b);
     *cursor = l->head; return 1;
+}
+struct replay_tagged_log {
+    void (*fn)(void *, uintptr_t, uintptr_t, enum nvn_dirty_log_source);
+    void *user;
+    uint64_t seq;
+    int rotation;
+};
+static void replay_fake_tagged_event(void *opaque, uintptr_t a, uintptr_t b) {
+    struct replay_tagged_log *reader = opaque;
+    const enum nvn_dirty_log_source source = reader->rotation ?
+        g_rot_log_sources[reader->seq++ % 4] : NVN_DIRTY_LOG_UNKNOWN;
+    reader->fn(reader->user, a, b, source);
+}
+int nvn_dirty_log_read_source(const void *span, uint64_t ident, uint64_t *cursor,
+    void (*fn)(void *, uintptr_t, uintptr_t, enum nvn_dirty_log_source), void *user) {
+    struct replay_tagged_log reader = {fn, user, *cursor, g_rot_track_guest && span == g_rot_track_guest};
+    return nvn_dirty_log_read(span, ident, cursor, replay_fake_tagged_event, &reader);
 }
 int nvn_dirty_page_armed(const void *span, const void *addr) {
     if (g_rot_track_guest && span == g_rot_track_guest) {
@@ -7903,7 +7931,8 @@ static void t_land_defer_record_cap32(size_t page) {
 
 static void t_land_defer_record_ranges(size_t page) {
     enum { FIVE, FULL, COALESCE, PENDING_OVER_OFF, PENDING_OVER, CAP_17, CAP_32, CAP_33, CAP_EDGE, CAP_IN, CAP_BAD,
-           SPANS_OVER, WIDE_SPANS_OVER, NO_TRACK, NO_READY, GAP, EPOCH, READY_MERGE, READY_SPLIT, READY_EMPTY, READY_MISS, READY_OFF, READY_MAP_RESET, READY_LOG_RESET };
+           SPANS_OVER, WIDE_SPANS_OVER, NO_TRACK, NO_READY, GAP, EPOCH, READY_MERGE, READY_SPLIT, READY_EMPTY, READY_MISS, READY_OFF, READY_MAP_RESET, READY_LOG_RESET,
+           PUBLISH_SAME, PUBLISH_PEER, PUBLISH_GUEST, PUBLISH_OFF };
     static const struct {
         unsigned writes, copies, max_pending, max_spans;
         const char *reject;
@@ -7932,6 +7961,10 @@ static void t_land_defer_record_ranges(size_t page) {
         [READY_OFF] = {1, 0, 1, 1, "freshness_uncovered"},
         [READY_MAP_RESET] = {1, 0, 1, 1, "freshness_no_ready"},
         [READY_LOG_RESET] = {1, 0, 1, 1, "freshness_no_ready"},
+        [PUBLISH_SAME] = {1, 1, 1, 1, NULL},
+        [PUBLISH_PEER] = {1, 0, 1, 1, "freshness_uncovered"},
+        [PUBLISH_GUEST] = {1, 0, 1, 1, "freshness_uncovered"},
+        [PUBLISH_OFF] = {1, 0, 1, 1, "freshness_uncovered"},
     };
     const int previous_log = g_flag_buf_dirtylog;
     const int previous_merge = g_flag_land_merge;
@@ -7951,6 +7984,7 @@ static void t_land_defer_record_ranges(size_t page) {
         g_flag_land_record_rot_reject_diag = PENDING_OVER <= i && i <= CAP_BAD;
         g_flag_land_record_rot_cap32 = i == WIDE_SPANS_OVER;
         g_flag_land_record_rot_ready_diag = i == NO_READY || (i >= READY_MERGE && i != READY_OFF);
+        g_flag_land_protected_publish = PUBLISH_SAME <= i && i < PUBLISH_OFF;
         g_flag_land_record_rot_subpage = i == CAP_EDGE || i == CAP_IN;
         g_flag_land_merge = i != COALESCE && !cap_contiguous;
         rp_test_gw_merge_reload();
@@ -7959,6 +7993,7 @@ static void t_land_defer_record_ranges(size_t page) {
         g_rot_track_bytes = bytes;
         g_rot_unarmed = i == NO_READY;
         g_rot_log_head = 0;
+        memset(g_rot_log_sources, 0, sizeof g_rot_log_sources);
         g_rot_log_id++;
         g_inherit_copies = 0;
         memset(g_rot_page_gen, 0, sizeof g_rot_page_gen);
@@ -8023,6 +8058,17 @@ static void t_land_defer_record_ranges(size_t page) {
             g_rot_log_head = 1;
             g_rot_page_gen[k] = ++g_dirty_now;
         }
+        if (i >= PUBLISH_SAME) {
+            g_rot_log[0].lo = base;
+            g_rot_log[0].hi = base + page;
+            g_rot_log_sources[0] = i == PUBLISH_PEER ? NVN_DIRTY_LOG_PUBLISH_1 : NVN_DIRTY_LOG_PUBLISH_0;
+            g_rot_log_head = 1;
+            if (i == PUBLISH_GUEST) {
+                g_rot_log[1] = g_rot_log[0];
+                g_rot_log_sources[1] = NVN_DIRTY_LOG_GUEST_FAULT;
+                g_rot_log_head++;
+            }
+        }
         if (i == GAP) g_rot_log_head = sizeof g_rot_log / sizeof g_rot_log[0] + 1;
         if (i == EPOCH) g_rot_change_map_on_open = 1;
         nvn_be_sub_begin();
@@ -8085,6 +8131,11 @@ static void t_land_defer_record_ranges(size_t page) {
             CHECK(record_rot_field(g_record_ready_line, "max_wider_spans") == (i <= READY_SPLIT ? 5u : 1u));
             CHECK(record_rot_field(g_record_ready_line, "wider_misses") == (unsigned)(i > READY_SPLIT));
         }
+        if (i >= PUBLISH_SAME) {
+            CHECK(record_rot_field(g_record_ready_line, "log_emptied") == (unsigned)(i != PUBLISH_SAME));
+            CHECK(record_rot_field(g_record_dirty_line, "emptied_publish_peer") == (unsigned)(i == PUBLISH_PEER));
+            CHECK(record_rot_field(g_record_dirty_line, "emptied_guest") == (unsigned)(i == PUBLISH_GUEST));
+        }
         if (i == READY_OFF) CHECK(!g_record_ready_line[0] && !g_record_no_ready_line[0]);
         if (i == READY_MAP_RESET || i == READY_LOG_RESET) {
             CHECK(record_rot_field(g_record_no_ready_line, "mapping_reset") == (unsigned)(i == READY_MAP_RESET));
@@ -8120,7 +8171,8 @@ static void t_land_defer_record_ranges(size_t page) {
 
         nvn_be_pool_del(pool);
         g_flag_land_record_rot_reject_diag = g_flag_land_record_rot_subpage = 0;
-        g_flag_land_record_rot_cap32 = g_flag_land_record_rot_ready_diag = 0;
+        g_flag_land_record_rot_cap32 = g_flag_land_record_rot_ready_diag = g_flag_land_protected_publish = 0;
+        memset(g_rot_log_sources, 0, sizeof g_rot_log_sources);
         g_test_host_page = 0;
         g_rot_track_guest = NULL;
         g_rot_track_bytes = 0;
@@ -8206,6 +8258,13 @@ static void t_land_record_range_proof(size_t page) {
         CHECK(record_rot_field(g_record_range_proof_line, "legacy_missed_pages") >= WRITES - 1 &&
               record_rot_field(g_record_range_proof_line, "legacy_missed_pages") != UINT64_MAX);
         CHECK(record_rot_field(g_record_range_proof_line, "accepted") == (unsigned)admit);
+        CHECK(record_rot_field(g_record_range_detail_line, "raw_partial") == (unsigned)(arm == DIRTY));
+        CHECK(record_rot_field(g_record_range_detail_line, "raw_no_overlap") == 0);
+        if (arm == DIRTY) {
+            CHECK(record_rot_field(g_record_range_detail_line, "raw_required_bytes") == WRITES * page);
+            CHECK(record_rot_field(g_record_range_detail_line, "raw_new_overlap_bytes") == (WRITES - 1) * page);
+        }
+        CHECK(record_rot_field(g_record_range_post_line, "backend") == 0);
         printf("record range proof: arm=%d copies=%u expected=%d\n", arm, g_inherit_copies, admit ? WRITES : 0);
         nvn_be_pool_del(guest);
         g_flag_land_record_rot_range_proof = g_flag_land_record_rot_ready_diag = g_flag_land_record_rot_cap32 = 0;

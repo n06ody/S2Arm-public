@@ -95,5 +95,22 @@ for dq in 0 1; do
             fi
         done
     done
+    for enabled in 0 1; do
+        mode=off
+        if [ "$enabled" = 1 ]; then mode=on; fi
+        log="$out/dq$dq-rot-publish-$mode.log"
+        rc=0
+        timeout 20 "$out/test" "$out/shaders" "rot-publish-$mode" > "$log" 2>&1 || rc=$?
+        if [ "$rc" -ne 0 ] ||
+           ! grep -q '^device: llvmpipe' "$log" ||
+           ! grep -Fxq "PROTECTED_PUBLISH enabled=$enabled calls=$enabled landing_mp=$((1 - enabled)) bytes_and_guest_fault_ok=1" "$log" ||
+           grep -qE 'Validation Error|VUID-|SYNC-HAZARD' "$log"; then
+            echo "【红】只读发布 DQ=$dq arm=$mode rc=$rc" >&2
+            cat "$log" >&2
+            failed=1
+        else
+            printf 'PASS protected publish DQ=%d enabled=%d landing_mp=%d\n' "$dq" "$enabled" "$((1 - enabled))"
+        fi
+    done
 done
 exit "$failed"

@@ -236,7 +236,7 @@ enum rot_ready_missing {
     READY_MAPPING_RESET, READY_LOG_RESET, READY_LOG_DIRTY, READY_REPLAY_DIRTY, READY_ALIAS_DIRTY, READY_MISSING_COUNT
 };
 enum rot_dirty_source { ROT_DIRTY_UNKNOWN, ROT_DIRTY_GUEST, ROT_DIRTY_EAGER_SAME, ROT_DIRTY_EAGER_OTHER,
-                        ROT_DIRTY_DEFERRED, ROT_DIRTY_MIXED, ROT_DIRTY_SOURCES };
+                        ROT_DIRTY_DEFERRED, ROT_DIRTY_MIXED, ROT_DIRTY_PUBLISH_PEER, ROT_DIRTY_SOURCES };
 struct land_rot_ready_counts {
     uint64_t dirty_emptied[ROT_DIRTY_SOURCES], dirty_no_ready[ROT_DIRTY_SOURCES];
     uint64_t merge_overflow, split_overflow, orig_uncovered, edge_pad_uncovered, log_emptied;
@@ -245,11 +245,27 @@ struct land_rot_ready_counts {
     unsigned max_ready_spans, max_wider_spans;
 };
 static struct land_rot_ready_counts g_land_rot_ready;   // g_bmu
+enum rot_proof_stage {
+    ROT_PROOF_LIVE, ROT_PROOF_NO_TABLE, ROT_PROOF_OVERFLOW, ROT_PROOF_EMPTY,
+    ROT_PROOF_SUB, ROT_PROOF_MAPPING, ROT_PROOF_BACKING, ROT_PROOF_ALIAS, ROT_PROOF_FENCE,
+    ROT_PROOF_LOG_GAP, ROT_PROOF_UNCHECKED, ROT_PROOF_LOG_TRIM,
+    ROT_PROOF_RAW_NONE, ROT_PROOF_RAW_PARTIAL, ROT_PROOF_EDGE_PAD, ROT_PROOF_STAGE_COUNT
+};
+enum rot_proof_post {
+    ROT_POST_EPOCH, ROT_POST_MIRROR, ROT_POST_EDGE_PATH, ROT_POST_EDGE_ALLOC,
+    ROT_POST_EDGE_CAPTURE, ROT_POST_PLAN_ALLOC, ROT_POST_PRE, ROT_POST_FINAL_LOG,
+    ROT_POST_BACKEND, ROT_POST_COUNT
+};
 struct land_rot_range_counts {
+    uint64_t rejects[ROT_PROOF_STAGE_COUNT], post[ROT_POST_COUNT], raw_required_bytes, raw_new_overlap_bytes;
     uint64_t legacy_missed_pages, proved_pages, recorded_pages, skipped_overlap_pages, unarmed_pages;
     uint64_t overflow, unavailable, would_cover, selected, accepted;
 };
 static struct land_rot_range_counts g_land_rot_range;
+struct land_publish_counts {
+    uint64_t eager_bytes, attempts, published_bytes, preserved_events;
+};
+static struct land_publish_counts g_land_publish;  // g_bmu
 static unsigned g_rot_range_live;   // g_bmu
 static unsigned g_rot_ready_compare_live;   // g_bmu, includes mirrors retained across windows
 enum { ROT_WRITER_PAIRS = RP_LAND_ORIGINS * RP_LAND_STAGES, ROT_MIXED_MASKS = 16 };
@@ -267,7 +283,7 @@ static const char *const land_origins[] = {"unknown", "ssbo", "ubop", "image_buf
                                           "update", "copy", "clear", "mixed"};
 static const char *const land_stages[] = {"none", "vs", "fs", "gs", "tcs", "tes", "cs"};
 static uint64_t g_rot_prev_mp, g_rot_prev_probe_mp, g_rot_extra_bytes;
-static int g_rot_config = -1, g_rot_ready_diag, g_rot_range_proof;   // g_bmu; see land_record_rot_config_locked
+static int g_rot_config = -1, g_rot_ready_diag, g_rot_range_proof, g_rot_protected_publish;   // g_bmu; see land_record_rot_config_locked
 static struct { uint64_t sub, fence, bad_segment_sub; } g_rot_accepted[ROT_ACCEPTED_CAP];  // g_bmu
 enum { ADMIT_NEITHER, ADMIT_OPEN, ADMIT_BORROW, ADMIT_BOTH, ADMIT_QUADRANTS };
 enum { BORROW_READONLY, BORROW_DISJOINT, BORROW_OVERLAP, BORROW_UNKNOWN, BORROW_BUCKETS };
@@ -347,6 +363,9 @@ __typeof__(nvn_dirty_log_read_source) nvn_dirty_log_read_source __attribute__((w
 __typeof__(nvn_dirty_log_eager_begin) nvn_dirty_log_eager_begin __attribute__((weak));
 // 弱链接[replay]：nvn_dirty_log_eager_end
 __typeof__(nvn_dirty_log_eager_end) nvn_dirty_log_eager_end __attribute__((weak));
+// 弱链接[replay]：rp_platform_land_publish_protected
+size_t rp_platform_land_publish_protected(const void *, size_t, void *, const void *, size_t, unsigned)
+    __attribute__((weak));
 
 // Proof begins at the first mirror upload, before any GPU write registration.
 static int land_record_rot_config_locked(void) {
@@ -355,6 +374,7 @@ static int land_record_rot_config_locked(void) {
                        nvn_plat_flag("nvk_land_defer_cs", 0) == 1;
         g_rot_ready_diag = g_rot_config && nvn_plat_flag("nvk_land_defer_record_rot_ready_diag", 0) == 1;
         g_rot_range_proof = g_rot_config && nvn_plat_flag("nvk_land_defer_record_rot_range_proof", 0) == 1;
+        g_rot_protected_publish = g_rot_config && nvn_plat_flag("nvk_land_protected_publish", 0) == 1;
         if (g_rot_ready_diag && nvn_dirty_log_source_enable) nvn_dirty_log_source_enable(1);
     }
     return g_rot_config;
@@ -550,15 +570,16 @@ static void record_rot_ready_log(double frames, const struct land_rot_ready_coun
     const uint64_t *e = ready->dirty_emptied, *n = ready->dirty_no_ready;
     snprintf(line, sizeof line,
              "frames=%.0f emptied_unknown=%llu emptied_guest=%llu emptied_eager_same=%llu "
-             "emptied_eager_other=%llu emptied_deferred=%llu emptied_mixed=%llu "
+             "emptied_eager_other=%llu emptied_deferred=%llu emptied_mixed=%llu emptied_publish_peer=%llu "
              "no_ready_unknown=%llu no_ready_guest=%llu no_ready_eager_same=%llu "
-             "no_ready_eager_other=%llu no_ready_deferred=%llu no_ready_mixed=%llu",
+             "no_ready_eager_other=%llu no_ready_deferred=%llu no_ready_mixed=%llu no_ready_publish_peer=%llu",
              frames, (unsigned long long)e[ROT_DIRTY_UNKNOWN], (unsigned long long)e[ROT_DIRTY_GUEST],
              (unsigned long long)e[ROT_DIRTY_EAGER_SAME], (unsigned long long)e[ROT_DIRTY_EAGER_OTHER],
              (unsigned long long)e[ROT_DIRTY_DEFERRED], (unsigned long long)e[ROT_DIRTY_MIXED],
-             (unsigned long long)n[ROT_DIRTY_UNKNOWN], (unsigned long long)n[ROT_DIRTY_GUEST],
+             (unsigned long long)e[ROT_DIRTY_PUBLISH_PEER], (unsigned long long)n[ROT_DIRTY_UNKNOWN], (unsigned long long)n[ROT_DIRTY_GUEST],
              (unsigned long long)n[ROT_DIRTY_EAGER_SAME], (unsigned long long)n[ROT_DIRTY_EAGER_OTHER],
-             (unsigned long long)n[ROT_DIRTY_DEFERRED], (unsigned long long)n[ROT_DIRTY_MIXED]);
+             (unsigned long long)n[ROT_DIRTY_DEFERRED], (unsigned long long)n[ROT_DIRTY_MIXED],
+             (unsigned long long)n[ROT_DIRTY_PUBLISH_PEER]);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "land-defer-record-dirty", line);
 }
 
@@ -574,6 +595,27 @@ static void record_rot_range_log(double frames, const struct land_rot_range_coun
              (unsigned long long)range->unavailable, (unsigned long long)range->would_cover,
              (unsigned long long)range->selected, (unsigned long long)range->accepted);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "land-defer-record-range-proof", line);
+    static const char *const stages[ROT_PROOF_STAGE_COUNT] = {
+        [ROT_PROOF_NO_TABLE] = "no_table", [ROT_PROOF_OVERFLOW] = "table_overflow", [ROT_PROOF_EMPTY] = "table_empty",
+        [ROT_PROOF_SUB] = "producer_sub", [ROT_PROOF_MAPPING] = "mapping", [ROT_PROOF_BACKING] = "backing",
+        [ROT_PROOF_ALIAS] = "alias", [ROT_PROOF_FENCE] = "fence", [ROT_PROOF_LOG_GAP] = "log_gap",
+        [ROT_PROOF_UNCHECKED] = "unchecked", [ROT_PROOF_LOG_TRIM] = "log_trim",
+        [ROT_PROOF_RAW_NONE] = "raw_no_overlap", [ROT_PROOF_RAW_PARTIAL] = "raw_partial",
+        [ROT_PROOF_EDGE_PAD] = "edge_pad",
+    };
+    size_t at = (size_t)snprintf(line, sizeof line,
+        "frames=%.0f raw_required_bytes=%llu raw_new_overlap_bytes=%llu",
+        frames, (unsigned long long)range->raw_required_bytes, (unsigned long long)range->raw_new_overlap_bytes);
+    for (unsigned i = 1; i < ROT_PROOF_STAGE_COUNT && at < sizeof line; i++)
+        at += (size_t)snprintf(line + at, sizeof line - at, " %s=%llu", stages[i], (unsigned long long)range->rejects[i]);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "land-defer-record-range-detail", line);
+    static const char *const post[ROT_POST_COUNT] = {
+        "epoch", "mirror", "edge_path", "edge_alloc", "edge_capture", "plan_alloc", "pre", "final_log", "backend"
+    };
+    at = (size_t)snprintf(line, sizeof line, "frames=%.0f", frames);
+    for (unsigned i = 0; i < ROT_POST_COUNT && at < sizeof line; i++)
+        at += (size_t)snprintf(line + at, sizeof line - at, " %s=%llu", post[i], (unsigned long long)range->post[i]);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "land-defer-record-range-post", line);
 }
 
 void rp_buf_land_diag_log(double frames) {
@@ -619,6 +661,12 @@ void rp_buf_land_diag_log(double frames) {
         const int flags = land_flags();
         const int reject_diag = flags & LAND_DEFER_RECORD_REJECT_DIAG;
         const int ready_diag = g_rot_ready_diag;
+        const int publish_on = g_rot_protected_publish;
+        struct land_publish_counts publish;
+        if (publish_on) {
+            publish = g_land_publish;
+            memset(&g_land_publish, 0, sizeof g_land_publish);
+        }
         const int range_on = g_rot_range_proof;
         const int range_diag = ready_diag || range_on;
         struct land_rot_range_counts range_proof;
@@ -717,6 +765,15 @@ void rp_buf_land_diag_log(double frames) {
                                           names[i], (unsigned long long)rot.first[i][0]);
             nvn_plat_log(NVN_PLAT_LOG_INFO, "land-defer-record-first", first);
             if (reject_diag) record_rot_reject_log(frames, &reject, rot.other[ROT_OTHER_WRITER_ORIGIN]);
+            if (publish_on) {
+                snprintf(line, sizeof line,
+                         "frames=%.0f eager_bytes=%llu attempts=%llu published_bytes=%llu fallback_bytes=%llu preserved_events=%llu",
+                         frames, (unsigned long long)publish.eager_bytes, (unsigned long long)publish.attempts,
+                         (unsigned long long)publish.published_bytes,
+                         (unsigned long long)(publish.eager_bytes - publish.published_bytes),
+                         (unsigned long long)publish.preserved_events);
+                nvn_plat_log(NVN_PLAT_LOG_INFO, "land-defer-protected-publish", line);
+            }
             if (ready_diag) record_rot_ready_log(frames, &ready);
             if (range_diag) record_rot_range_log(frames, &range_proof, range_on);
             if (flags & LAND_DEFER_RECORD_MIXED_COPY) {
@@ -1032,6 +1089,13 @@ static void log_event_source(void *user, uintptr_t a, uintptr_t b, enum nvn_dirt
     stale_set(f->m, (a - lo) / ps, (b - 1 - lo) / ps);
     const uintptr_t pool = (uintptr_t)s->mem;
     if (b <= pool) return;
+    if (g_rot_protected_publish && (source == NVN_DIRTY_LOG_PUBLISH_0 || source == NVN_DIRTY_LOG_PUBLISH_1) &&
+        f->m == &s->m[source == NVN_DIRTY_LOG_PUBLISH_1]) {
+        // The completed bytes came from this physical mirror. Keep only
+        // prior proof; ordinary CPU writes still trim it via their own event.
+        g_land_publish.preserved_events++;
+        return;
+    }
     const int had_ready = g_rot_ready_diag && f->m->rot_ready && f->m->rot_ready->spans.count;
     record_rot_ready_dirty(f->m, a > pool ? a - pool : 0, b - pool, READY_LOG_DIRTY);
     if (had_ready && !f->m->rot_ready->spans.count) {
@@ -1044,6 +1108,10 @@ static void log_event_source(void *user, uintptr_t a, uintptr_t b, enum nvn_dirt
                 break;
             case NVN_DIRTY_LOG_DEFERRED: reason = ROT_DIRTY_DEFERRED; break;
             case NVN_DIRTY_LOG_MIXED: reason = ROT_DIRTY_MIXED; break;
+            case NVN_DIRTY_LOG_PUBLISH_0:
+            case NVN_DIRTY_LOG_PUBLISH_1:
+                if (g_rot_protected_publish) reason = ROT_DIRTY_PUBLISH_PEER;
+                break;
             default: break;
         }
         f->m->rot_ready_dirty_source = reason;
@@ -1054,7 +1122,7 @@ static void log_event(void *user, uintptr_t a, uintptr_t b) {
 }
 static int mirror_log_read(struct log_fill *f) {
     struct mirror *m = f->m;
-    if (g_rot_ready_diag && nvn_dirty_log_read_source)
+    if ((g_rot_ready_diag || g_rot_protected_publish) && nvn_dirty_log_read_source)
         return nvn_dirty_log_read_source(f->s->span, m->log_id, &m->log_cur, log_event_source, f);
     return nvn_dirty_log_read(f->s->span, m->log_id, &m->log_cur, log_event, f);
 }
@@ -1841,6 +1909,40 @@ static void record_rot_no_ready_note(const struct mirror *m, const struct land_r
         g_land_rot_ready.no_ready_wider_unchecked++;
 }
 
+static enum rot_proof_stage record_rot_proof_stage(const struct land_rot_range_proof *proof,
+                                                   const struct land_record_rot *plan) {
+    if (!proof) return ROT_PROOF_NO_TABLE;
+    if (proof->overflow) return ROT_PROOF_OVERFLOW;
+    if (!proof->count) return ROT_PROOF_EMPTY;
+    if (proof->sub != plan->from_sub) return ROT_PROOF_SUB;
+    if (proof->mapping != plan->mapping_epoch) return ROT_PROOF_MAPPING;
+    if (proof->backing != plan->pool_epoch) return ROT_PROOF_BACKING;
+    if (proof->alias != plan->alias_epoch) return ROT_PROOF_ALIAS;
+    if (g_rot_accepted[plan->from_sub % ROT_ACCEPTED_CAP].bad_segment_sub == plan->from_sub) return ROT_PROOF_FENCE;
+    if (nvn_gpu_fence_failed) {
+        const uint64_t failed = nvn_gpu_fence_failed();
+        if (failed && failed <= plan->fence) return ROT_PROOF_FENCE;
+    }
+    return ROT_PROOF_LIVE;
+}
+
+static uint64_t record_rot_proof_overlap(const struct land_record_rot *plan, const struct land_rot_range_proof *proof) {
+    uint64_t overlap = 0;
+    unsigned j = 0;
+    for (unsigned i = 0; i < plan->nspans; i++) {
+        const uint64_t lo = plan->spans[i].off, hi = lo + plan->spans[i].bytes;
+        g_land_rot_range.raw_required_bytes += hi - lo;
+        while (j < proof->count && proof->spans[j].end <= lo) j++;
+        for (unsigned k = j; k < proof->count && proof->spans[k].begin < hi; k++) {
+            const uint64_t a = proof->spans[k].begin > lo ? proof->spans[k].begin : lo;
+            const uint64_t b = proof->spans[k].end < hi ? proof->spans[k].end : hi;
+            overlap += b - a;
+        }
+    }
+    g_land_rot_range.raw_new_overlap_bytes += overlap;
+    return overlap;
+}
+
 static enum rot_range_reason record_rot_fresh(struct shadow *s, struct mirror *m, const struct land_record_rot *plan,
                                               size_t page, int has_edges, int *uses_range) {
     if (!s->rot_tracked || m->path != MP_LOG) return ROT_RANGE_FRESH_UNTRACKED;
@@ -1848,29 +1950,29 @@ static enum rot_range_reason record_rot_fresh(struct shadow *s, struct mirror *m
     const struct land_rot_ready *ready = m->rot_ready;
     if (diag && ready) record_rot_ready_peak(ready);
     const int had_ready = ready && ready->spans.count;
-    if (had_ready && ready->mapping != plan->mapping_epoch) return ROT_RANGE_EPOCH;
-    const struct land_rot_range_proof *proof = m->rot_range;
-    const unsigned index = plan->from_sub % ROT_ACCEPTED_CAP;
-    if (proof && (proof->overflow || !proof->count || proof->sub != plan->from_sub ||
-                  proof->mapping != plan->mapping_epoch || proof->backing != plan->pool_epoch ||
-                  proof->alias != plan->alias_epoch || g_rot_accepted[index].bad_segment_sub == plan->from_sub))
-        proof = NULL;
-    if (proof && nvn_gpu_fence_failed) {
-        const uint64_t failed = nvn_gpu_fence_failed();
-        if (failed && failed <= plan->fence) proof = NULL;
+    if (had_ready && ready->mapping != plan->mapping_epoch) {
+        if (diag) g_land_rot_range.rejects[ROT_PROOF_MAPPING]++;
+        return ROT_RANGE_EPOCH;
     }
+    enum rot_proof_stage stage = record_rot_proof_stage(m->rot_range, plan);
+    const struct land_rot_range_proof *proof = stage == ROT_PROOF_LIVE ? m->rot_range : NULL;
     if (!had_ready && !(g_rot_range_proof && proof)) {
         record_rot_no_ready_note(m, plan);
+        if (diag) g_land_rot_range.rejects[proof ? ROT_PROOF_UNCHECKED : stage]++;
         return ROT_RANGE_FRESH_NO_READY;
     }
 
     struct log_fill f = {s, m, 0};
     if (!mirror_log_read(&f)) {
         record_rot_ready_log_reset(m);
+        if (diag) g_land_rot_range.rejects[ROT_PROOF_LOG_GAP]++;
         return ROT_RANGE_FRESH_GAP;
     }
     rp_perf_add(RP_PERF_BUF_LOG_EV, f.n);
-    if (!record_rot_log_current(s, m)) return ROT_RANGE_FRESH_GAP;
+    if (!record_rot_log_current(s, m)) {
+        if (diag) g_land_rot_range.rejects[ROT_PROOF_LOG_GAP]++;
+        return ROT_RANGE_FRESH_GAP;
+    }
     const struct write_copy_set *old = had_ready ? &ready->spans : NULL;
     if (old && record_rot_covers(s, plan, page, has_edges, old->spans, old->count)) return ROT_RANGE_OK;
     if (proof && !proof->overflow && proof->count &&
@@ -1881,6 +1983,18 @@ static enum rot_range_reason record_rot_fresh(struct shadow *s, struct mirror *m
             g_land_rot_range.selected++;
             return ROT_RANGE_OK;
         }
+    } else if (diag) {
+        if (proof) {
+            if (proof->overflow) stage = ROT_PROOF_OVERFLOW;
+            else if (!proof->count) stage = ROT_PROOF_LOG_TRIM;
+            else {
+                const uint64_t overlap = record_rot_proof_overlap(plan, proof);
+                if (has_edges && record_rot_range_covers(s, plan, page, 0, old, proof))
+                    stage = ROT_PROOF_EDGE_PAD;
+                else stage = overlap ? ROT_PROOF_RAW_PARTIAL : ROT_PROOF_RAW_NONE;
+            }
+        }
+        g_land_rot_range.rejects[stage]++;
     }
     if (!had_ready) {
         record_rot_no_ready_note(m, plan);
@@ -2149,31 +2263,44 @@ static int record_rot_try(struct shadow *s, const struct gpu_write *first, uint6
     int uses_range = 0;
     const enum rot_range_reason stale = record_rot_fresh(s, src, &plan, page, edges.count != 0, &uses_range);
     if (stale != ROT_RANGE_OK) return record_rot_range_decline(stale);
-    if (plan.mapping_epoch != nvn_dirty_mapping_generation() || unique_backing_epoch(s) != plan.pool_epoch)
+    if (plan.mapping_epoch != nvn_dirty_mapping_generation() || unique_backing_epoch(s) != plan.pool_epoch) {
+        if (uses_range) g_land_rot_range.post[ROT_POST_EPOCH]++;
         return record_rot_range_decline(ROT_RANGE_EPOCH);
+    }
     if (!dst->buf) {
-        if (s->size > ROT_MIRROR_BUDGET - g_rot_extra_bytes || !mirror_make(s, to))
+        if (s->size > ROT_MIRROR_BUDGET - g_rot_extra_bytes || !mirror_make(s, to)) {
+            if (uses_range) g_land_rot_range.post[ROT_POST_MIRROR]++;
             return record_rot_other_decline(ROT_OTHER_BUDGET_ALLOC_BACKEND);
+        }
         s->record_rot_extra += s->size;
         g_rot_extra_bytes += s->size;
     }
     uint8_t *captured = NULL;
     if (edges.count) {
-        if (dst->path != MP_LOG) return record_rot_range_decline(ROT_RANGE_EDGE_PROOF);
+        if (dst->path != MP_LOG) {
+            if (uses_range) g_land_rot_range.post[ROT_POST_EDGE_PATH]++;
+            return record_rot_range_decline(ROT_RANGE_EDGE_PROOF);
+        }
         captured = malloc(edges.count * page);
-        if (!captured) return record_rot_other_decline(ROT_OTHER_BUDGET_ALLOC_BACKEND);
+        if (!captured) {
+            if (uses_range) g_land_rot_range.post[ROT_POST_EDGE_ALLOC]++;
+            return record_rot_other_decline(ROT_OTHER_BUDGET_ALLOC_BACKEND);
+        }
         if (!record_rot_capture_edges(s, &edges, page, captured)) {
+            if (uses_range) g_land_rot_range.post[ROT_POST_EDGE_CAPTURE]++;
             free(captured);
             return record_rot_range_decline(ROT_RANGE_EDGE_PROOF);
         }
     }
     struct land_record_rot *shape = malloc(sizeof *shape + pending_count * sizeof shape->pending[0]);
     if (!shape) {
+        if (uses_range) g_land_rot_range.post[ROT_POST_PLAN_ALLOC]++;
         free(captured);
         return record_rot_other_decline(ROT_OTHER_BUDGET_ALLOC_BACKEND);
     }
     nvn_gpu_cmd pre = rp_xfer_cmd_pre_only();
     if (!pre) {
+        if (uses_range) g_land_rot_range.post[ROT_POST_PRE]++;
         free(captured);
         free(shape);
         return record_rot_decline(ROT_PRE_UNAVAILABLE);
@@ -2184,6 +2311,7 @@ static int record_rot_try(struct shadow *s, const struct gpu_write *first, uint6
             unique_backing_epoch(s) != plan.pool_epoch) invalid = ROT_RANGE_EPOCH;
         else if (!record_rot_log_current(s, src)) invalid = ROT_RANGE_FRESH_GAP;
         if (invalid != ROT_RANGE_OK) {
+            if (uses_range) g_land_rot_range.post[invalid == ROT_RANGE_EPOCH ? ROT_POST_EPOCH : ROT_POST_FINAL_LOG]++;
             free(captured);
             free(shape);
             return record_rot_range_decline(invalid);
@@ -2191,6 +2319,7 @@ static int record_rot_try(struct shadow *s, const struct gpu_write *first, uint6
     }
     if (!nvn_gpu_mirror_ordered_land(dst->buf) ||
         !nvn_gpu_mirror_inherit_record(pre, src->buf, dst->buf, plan.spans, plan.nspans)) {
+        if (uses_range) g_land_rot_range.post[ROT_POST_BACKEND]++;
         free(captured);
         free(shape);
         return record_rot_other_decline(ROT_OTHER_BUDGET_ALLOC_BACKEND);
@@ -2726,9 +2855,30 @@ void rp_buf_gpu_write_snapshot(const struct rp_gpu_write_ref *refs, uint32_t cou
         first = end;
     }
 }
+struct land_publish_scope {
+    struct land_publish_counts counts;
+    size_t pool_size;
+    int count, eligible;
+};
 static void land_eager_copy(void *dst, const void *src, size_t n, int diagnose,
-                             uintptr_t pool, unsigned writer, int origin_diag) {
+                             uintptr_t pool, unsigned writer, int origin_diag, struct land_publish_scope *publish) {
     if (!n) return;
+    if (publish->count) {
+        publish->counts.eager_bytes += n;
+        if (publish->eligible) {
+            publish->counts.attempts++;
+            const size_t done = rp_platform_land_publish_protected((const void *)pool, publish->pool_size, dst, src, n, writer);
+            if (done > n) {
+                nvn_plat_log(NVN_PLAT_LOG_RED, "land-defer-protected-publish", "平台发布返回了越界字节数");
+                abort();
+            }
+            publish->counts.published_bytes += done;
+            if (done == n) return;
+            dst = (uint8_t *)dst + done;
+            src = (const uint8_t *)src + done;
+            n -= done;
+        }
+    }
     const int tag = origin_diag && nvn_dirty_log_eager_begin && nvn_dirty_log_eager_end;
     struct nvn_dirty_log_eager eager;
     if (tag) nvn_dirty_log_eager_begin(&eager, pool, writer, dst, n);
@@ -2969,6 +3119,7 @@ void rp_buf_gpu_write_land_from(uint64_t pool_key, uint64_t id, uint32_t status,
     struct land_pool_account *pool_account = NULL;
     uint64_t expected_bytes = 0, staged_bytes = 0, mirror_bytes = 0, version_fence = 0, writer_sub = 0;
     struct nvn_wait_trace_land trace = {.begin=nvn_wait_trace_stamp(), .id=id};
+    struct land_publish_scope publish = {0};
     pthread_mutex_lock(&g_bmu);
     const int origin_diag = g_rot_ready_diag;
     if (trace.begin) trace.locked = nvn_wait_trace_stamp();
@@ -2995,6 +3146,13 @@ void rp_buf_gpu_write_land_from(uint64_t pool_key, uint64_t id, uint32_t status,
             }
             cs_uncached = status == NVN_GPU_DONE_OK && origin == RP_LAND_SSBO &&
                           stage == NVN_GPU_SH_CS + 1 && pool_class == LAND_POOL_UNCACHED;
+        }
+        if (g_rot_protected_publish && cs_uncached) {
+            publish.count = 1;
+            publish.pool_size = s->size;
+            publish.eligible = !staged && mirror && version_fence && s->rot_tracked && s->m[wmi].path == MP_LOG &&
+                               rp_platform_land_publish_protected && nvn_dirty_log_read_source && unique_backing_epoch(s) &&
+                               nvn_gpu_mirror_state && nvn_gpu_mirror_state(s->m[wmi].buf) == NVN_GPU_MIRROR_COHERENT;
         }
         expected_bytes = bytes;
         rp_perf_add(RP_PERF_LAND_N, 1); rp_perf_add(RP_PERF_LAND_KB, bytes / 1024);
@@ -3032,17 +3190,17 @@ void rp_buf_gpu_write_land_from(uint64_t pool_key, uint64_t id, uint32_t status,
                     else if (span == body)
                         break;   // Preserve the single eager copy for an unsplit rejection.
                     else
-                        land_eager_copy(dst + b, src + b, span, 1, pool_key, (unsigned)wmi, origin_diag);
+                        land_eager_copy(dst + b, src + b, span, 1, pool_key, (unsigned)wmi, origin_diag, &publish);
                     b += span;
                 }
                 if (b == head + body) {
-                    land_eager_copy(dst, src, head, 1, pool_key, (unsigned)wmi, origin_diag);
-                    land_eager_copy(dst + head + body, src + head + body, n - head - body, 1, pool_key, (unsigned)wmi, origin_diag);
+                    land_eager_copy(dst, src, head, 1, pool_key, (unsigned)wmi, origin_diag, &publish);
+                    land_eager_copy(dst + head + body, src + head + body, n - head - body, 1, pool_key, (unsigned)wmi, origin_diag, &publish);
                     handled = 1;
                 }
             }
         }
-        if (!handled) land_eager_copy(dst, src, n, observe || defer, pool_key, (unsigned)wmi, origin_diag);
+        if (!handled) land_eager_copy(dst, src, n, observe || defer, pool_key, (unsigned)wmi, origin_diag, &publish);
         if (trace.begin) trace.copied += n - skipped;
         deferred_bytes += skipped;
         if (account) {
@@ -3067,6 +3225,9 @@ void rp_buf_gpu_write_land_from(uint64_t pool_key, uint64_t id, uint32_t status,
     if (trace.begin) trace.copy_end = nvn_wait_trace_stamp();
     pthread_mutex_lock(&g_bmu);
     if (trace.begin) trace.relocked = nvn_wait_trace_stamp();
+    g_land_publish.eager_bytes += publish.counts.eager_bytes;
+    g_land_publish.attempts += publish.counts.attempts;
+    g_land_publish.published_bytes += publish.counts.published_bytes;
     if (!failed && observe && cs_uncached) {
         g_land_probe.spans += copies.count;
         g_land_probe.copied_bytes += expected_bytes - deferred_bytes;
@@ -3788,11 +3949,12 @@ void rp_buf_reset(void) {
     memset(&g_land_rot, 0, sizeof g_land_rot);
     memset(&g_land_rot_ready, 0, sizeof g_land_rot_ready);
     memset(&g_land_rot_range, 0, sizeof g_land_rot_range);
+    memset(&g_land_publish, 0, sizeof g_land_publish);
     memset(&g_land_rot_reject, 0, sizeof g_land_rot_reject);
     memset(g_rot_accepted, 0, sizeof g_rot_accepted);
     g_rot_prev_mp = g_rot_prev_probe_mp = 0;
     g_rot_config = -1;
-    g_rot_ready_diag = g_rot_range_proof = 0;
+    g_rot_ready_diag = g_rot_range_proof = g_rot_protected_publish = 0;
     g_land_admit_diag = 0;
     if (rp_buf_land_guard_active()) alias_epoch++;
     __atomic_store_n(&g_land_flags, -1, __ATOMIC_RELEASE);

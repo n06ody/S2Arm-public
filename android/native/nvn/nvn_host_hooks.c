@@ -73,6 +73,29 @@ static size_t arm_land_probe(const void *addr, size_t len, void *opaque) {
     return nvn_dirty_read_probe_arm(addr, len);
 }
 
+struct land_publish {
+    const void *pool;
+    void *destination;
+    const void *completed;
+    size_t length;
+    unsigned mirror;
+};
+
+static size_t publish_through_alias(const void *addr, size_t len, void *opaque) {
+    const struct land_publish *write = opaque;
+    void *alias = mmap(NULL, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (alias == MAP_FAILED) return 0;
+    size_t published = 0;
+    if (!plat_backing_map(alias, len, PLAT_PROT_READ | PLAT_PROT_WRITE, (uintptr_t)addr)) {
+        const uintptr_t off = (uintptr_t)write->destination - (uintptr_t)addr;
+        if (off < len && write->length <= len - off)
+            published = nvn_dirty_publish_protected(write->pool, write->destination,
+                        (uint8_t *)alias + off, write->completed, write->length, write->mirror);
+    }
+    if (munmap(alias, len)) die("nvk protected publish: cannot discard private alias");
+    return published;
+}
+
 static size_t install_deferred(const void *addr, size_t len, void *opaque) {
     struct nvn_dirty_deferred_source *source = opaque;
     source->reject = NVN_DEFER_BAD_SOURCE;
@@ -123,5 +146,24 @@ void rp_platform_land_defer_release(struct nvn_dirty_deferred_source *source) {
     if (munmap(source->alias, source->length)) die("nvk deferred writeback: cannot retire private alias");
 #else
     (void)source;
+#endif
+}
+
+
+size_t rp_platform_land_publish_protected(const void *pool, size_t pool_size, void *dst,
+                                           const void *src, size_t len, unsigned mirror) {
+#if defined(__ANDROID__) && defined(S2A_ANDROID_GAME_RUNTIME) && defined(S2A_ANDROID_DEBUG_ENV)
+    const uintptr_t begin = (uintptr_t)dst, base = (uintptr_t)pool;
+    const size_t page = nvn_dirty_page_size();
+    if (!s2a_android_fault_dispatch_ready() || !page || !len || begin < base ||
+        len > UINTPTR_MAX - begin || pool_size > UINTPTR_MAX - base ||
+        begin + len > UINTPTR_MAX - (page - 1)) return 0;
+    const uintptr_t first = begin & ~(page - 1), last = (begin + len + page - 1) & ~(page - 1);
+    if (first < base || last > base + pool_size) return 0;
+    struct land_publish write = {pool, dst, src, len, mirror};
+    return s2a_android_mem_land_probe_heap((const void *)first, last - first, publish_through_alias, &write);
+#else
+    (void)pool; (void)pool_size; (void)dst; (void)src; (void)len; (void)mirror;
+    return 0;
 #endif
 }
