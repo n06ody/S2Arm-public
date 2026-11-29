@@ -14,6 +14,7 @@
   </PropertyGroup>
   <ItemGroup>
     <VkFpInput Include="$(MSBuildThisFileDirectory)../dsh/DshVk.cs" />
+    <VkFpInput Include="$(MSBuildThisFileDirectory)../compiler/DirectColdLoop*.cs;$(MSBuildThisFileDirectory)../compiler/DirectComputeC0Reads.cs" />
     <VkFpInput Include="$(MSBuildThisFileDirectory)**/*" Exclude="$(MSBuildThisFileDirectory)bin/**;$(MSBuildThisFileDirectory)obj/**;$(MSBuildThisFileDirectory)**/.*" />
     <VkFpInput Include="$(VkFpRepoRoot)graphics/metal/gal_abi.h;$(VkFpRepoRoot)graphics/dsx/dsx_abi.h;$(VkFpRepoRoot)graphics/dsx/gal_spvx.c;$(VkFpRepoRoot)graphics/dsx/gal_spvx.h;$(VkFpRepoRoot)graphics/dsx/gal_spill.c;$(VkFpRepoRoot)graphics/dsx/gal_spill.h;$(VkFpRepoRoot)graphics/dsx/gal_colorround.c;$(VkFpRepoRoot)graphics/dsx/gal_colorround.h" />
     <VkFpInput Include="$(VkFpRepoRoot)graphics/tools/direct/dsh/batch/PkgRead.cs;$(VkFpRepoRoot)graphics/tools/direct/dsh/batch/LibPack.cs" />
