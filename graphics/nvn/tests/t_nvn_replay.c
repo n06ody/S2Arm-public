@@ -294,8 +294,25 @@ static struct { uint64_t off, len; uint8_t head[8]; int pre; } g_bw[32]; static 
 static int g_land_capture;
 static uint8_t g_land_staged[4096], g_land_mask[4096];
 #endif
+static int g_buf_fail_once;
 static uint64_t g_buf_fail_bytes;   // 非 0：建这个大小的缓冲时失败（池镜像建不出来的用例用）
-nvn_gpu_rc nvn_gpu_buf_create(uint64_t bytes, int mem, const void *init, nvn_gpu_buf *out, nvn_gpu_err *err) { (void)mem; (void)init; (void)err; g_buf_creates++; g_buf_bytes = bytes; if (g_buf_fail_bytes && bytes == g_buf_fail_bytes) { *out = NULL; return (nvn_gpu_rc){NVN_GPU_E_OOM}; } *out = calloc(1, sizeof **out); (*out)->bytes = bytes; if (g_buf_cpu_auto) (*out)->cpu = calloc(1, bytes); return (nvn_gpu_rc){NVN_GPU_OK}; }
+nvn_gpu_rc nvn_gpu_buf_create(uint64_t bytes, int mem, const void *init, nvn_gpu_buf *out, nvn_gpu_err *err) {
+    (void)mem; (void)init; (void)err;
+    g_buf_creates++;
+    g_buf_bytes = bytes;
+    if (g_buf_fail_bytes && bytes == g_buf_fail_bytes) {
+        if (g_buf_fail_once) {
+            g_buf_fail_once = 0;
+            g_buf_fail_bytes = 0;
+        }
+        *out = NULL;
+        return (nvn_gpu_rc){NVN_GPU_E_OOM};
+    }
+    *out = calloc(1, sizeof **out);
+    (*out)->bytes = bytes;
+    if (g_buf_cpu_auto) (*out)->cpu = calloc(1, bytes);
+    return (nvn_gpu_rc){NVN_GPU_OK};
+}
 void nvn_gpu_tex_info_get(nvn_gpu_tex t, nvn_gpu_tex_info *out) { memset(out, 0, sizeof *out); (void)t; }   // 调试读回用；用例不开那个开关
 static struct { nvn_gpu_tex s, d; uint32_t sl, sy, dl, dy; NVNcopyRegion sr, dr; } g_ct[8]; static int g_nct;
 void nvn_gpu_copy_tex(nvn_gpu_cmd c, nvn_gpu_tex src, uint32_t slevel, uint32_t slayer, const NVNcopyRegion *sr, nvn_gpu_tex dst, uint32_t dlevel, uint32_t dlayer, const NVNcopyRegion *dr) {

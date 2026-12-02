@@ -676,9 +676,7 @@ static int resolve_inner(uint64_t addr, uint64_t len, const uint8_t *mem, uint64
     if (m->path == MP_LOG) return resolve_log(addr, len, mem, size, s, m);
     return resolve_part_locked(addr, len, mem, size, s, m, 1);   // 日志不可用（不受写跟踪 / 重叠池 / 跟踪不可靠 / 开关关）
 }
-static int resolve_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size) {
-    struct shadow *s = shadow_get(mem, size);
-    if (!s) return 0;
+static int resolve_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size, struct shadow *s) {
     // 整段先选一次镜像：未落地的 GPU 写可能只覆盖其中一个摘要块。
     struct mirror *m = mirror_pick(s, addr - (uint64_t)(uintptr_t)mem, len, NULL);
     // 虚拟地址上的 CPU 写不经过物理地址的页保护。提交内首次访问这份镜像时
@@ -713,14 +711,12 @@ int rp_buf_resolve(nvn_gpu_cmd c, uint64_t addr, uint64_t len, nvn_gpu_buf *buf,
         return 0;
     }
     pthread_mutex_lock(&g_bmu);
-    int r = resolve_locked(addr, len, mem, size);
+    struct shadow *s = shadow_get(mem, size);
+    int r = s && resolve_locked(addr, len, mem, size, s);
     if (r) {
-        struct shadow *s = shadow_get(mem, size);
-        if (s) {
-            struct mirror *m = mirror_pick(s, addr - (uint64_t)(uintptr_t)mem, len, NULL);
-            if (buf) *buf = m->buf;
-            if (off) *off = addr - (uint64_t)(uintptr_t)mem;
-        } else r = 0;
+        struct mirror *m = mirror_pick(s, addr - (uint64_t)(uintptr_t)mem, len, NULL);
+        if (buf) *buf = m->buf;
+        if (off) *off = addr - (uint64_t)(uintptr_t)mem;
     }
     pthread_mutex_unlock(&g_bmu);
     return r;
@@ -741,7 +737,7 @@ static void resolve_multi_chunk(int n, const uint64_t *guest, const uint64_t *le
         if (!mem[i]) continue;
         struct shadow *s = shadow_get(mem[i], size[i]);
         if (!s) continue;
-        if (!resolve_locked(addr[i], len[i], mem[i], size[i])) continue;
+        if (!resolve_locked(addr[i], len[i], mem[i], size[i], s)) continue;
         struct mirror *m = mirror_pick(s, addr[i] - (uint64_t)(uintptr_t)mem[i], len[i], NULL);
         buf[i] = m->buf; off[i] = addr[i] - (uint64_t)(uintptr_t)mem[i]; ok[i] = 1;
     }
