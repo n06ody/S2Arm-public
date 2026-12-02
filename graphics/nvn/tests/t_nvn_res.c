@@ -955,6 +955,66 @@ static void t_linear_in_render_pool(void) {
     pass_fresh();
 }
 
+extern _Thread_local unsigned test_shadow_lookups;
+
+static void t_shadow_lookup(void) {
+    const uint64_t base = (uintptr_t)g_pmem;
+    nvn_gpu_buf first = NULL, next = NULL;
+    uint64_t off = 0;
+    pass_fresh();
+    g_nbw = 0;
+    g_pg_tracked = 1;
+    g_buf_cpu_auto = 0;
+    memset(g_pg_gen, 0, sizeof g_pg_gen);
+    memset(g_pmem, 0x31, sizeof g_pmem);
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    nvn_be_sub_begin();
+    test_shadow_lookups = 0;
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + 8, 8, &first, &off));
+    CHECK(test_shadow_lookups == 1);
+    CHECK(first && off == 8 && g_nbw == 1 && g_bw[0].head[0] == 0x31);
+
+    // The second batch chunk contains a valid range after an invalid one.
+    uint64_t addr[17], len[17], offsets[17] = {0};
+    nvn_gpu_buf bufs[17] = {0};
+    unsigned char ok[17] = {0};
+    for (int i = 0; i < 17; i++) { addr[i] = base + 8; len[i] = 8; }
+    addr[15] = base + sizeof g_pmem - 1;
+    addr[16] = base + PG - 4;
+    g_pmem[0] = 0x56;
+    g_pg_gen[0] = ++g_dirty_now;
+    g_dirty_now++;
+    test_shadow_lookups = 0;
+    rp_buf_resolve_multi(17, addr, len, bufs, offsets, ok);
+    CHECK(test_shadow_lookups == 16);
+    for (int i = 0; i < 17; i++) {
+        CHECK(ok[i] == (i != 15));
+        if (i != 15) CHECK(bufs[i] == first && offsets[i] == addr[i] - base);
+    }
+    CHECK(g_nbw >= 3 && g_bw[1].head[0] == 0x56);
+
+    // A partial pending GPU write keeps overlapping ranges on the old mirror.
+    uint64_t key = 0, id = rp_buf_gpu_write_note(base + 64, 8, &key);
+    CHECK(id != 0);
+    rp_buf_frame_flip();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + 60, 8, &next, &off));
+    CHECK(next == first && off == 60);
+
+    // First selection falls back on OOM. Final selection still retries.
+    int creates = g_buf_creates;
+    g_buf_fail_bytes = sizeof g_pmem;
+    g_buf_fail_once = 1;
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + PG, 8, &next, &off));
+    CHECK(g_buf_creates == creates + 2 && next && next != first && off == PG);
+    g_buf_fail_once = 0;
+    g_buf_fail_bytes = 0;
+    rp_buf_gpu_write_land(key, id, 0);
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_pool_del(g_pmem);
+    pass_fresh();
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && (!strcmp(argv[1], "--bc-byte-equal") || !strcmp(argv[1], "--bc-byte-equal-negative"))) {
         t_res_bc_byte_equal(!strcmp(argv[1], "--bc-byte-equal"));
@@ -963,6 +1023,8 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && !strcmp(argv[1], "--dirtylog-off")) g_flag_buf_dirtylog = 0;   // 整套以开关关再跑一遍：贴图核对走逐页退回路径
     if (argc > 1 && !strcmp(argv[1], "--gpu-window")) { t_res_tex_window_gpu(); return g_fail ? 1 : 0; }
+    if (argc > 1 && !strcmp(argv[1], "--shadow-lookup")) { t_shadow_lookup(); return g_fail ? 1 : 0; }
+    t_shadow_lookup();
     t_res_bc1_rebind();
     if (argc > 1 && !strcmp(argv[1], "--bc1-rebind")) {
         printf("BC1 view rebind: %d checks, %d failures\n", g_checks, g_fail);
