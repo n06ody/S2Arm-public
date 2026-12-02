@@ -1784,16 +1784,20 @@ static nvn_gpu_samp samp_create(const samp_par *p, const void *site) {
     return out;
 }
 
-nvn_gpu_samp rp_samp_by_id(int id) {
+// Caller holds g_rmu while looking up or creating the registered sampler.
+static nvn_gpu_samp samp_by_id_locked(int id) {
 #ifdef S2A_TEST_TREG_SCRUB
     rp_test_scalar_lookup(1);
 #endif
+    if (id < 0 || id >= g_nsreg || !g_sreg[id].ok) return NULL;
+    sreg_t *r = &g_sreg[id];
+    if (!r->s) r->s = samp_create(&r->p, r);
+    return r->s;
+}
+
+nvn_gpu_samp rp_samp_by_id(int id) {
     pthread_mutex_lock(&g_rmu);
-    nvn_gpu_samp s = NULL;
-    if (id >= 0 && id < g_nsreg && g_sreg[id].ok) {
-        if (!g_sreg[id].s) g_sreg[id].s = samp_create(&g_sreg[id].p, &g_sreg[id]);
-        s = g_sreg[id].s;
-    }
+    nvn_gpu_samp s = samp_by_id_locked(id);
     pthread_mutex_unlock(&g_rmu);
     return s;
 }
@@ -1814,14 +1818,15 @@ static int samp_linear(const samp_par *p) {
 // 采样器配上这张贴图：贴图的有效格式不能线性过滤（G710 的 RGBA16 UNORM、Adreno 830 的 D32S8 等）而采样器要线性过滤 / 级间插值 / 各向异性时，
 // 照常绑是未定义行为。改用同参数的最近点采样器（级间也取最近、关各向异性），按格式具名记 tex / filter_unsupported_fmt_0x..。整数格式本来就走最近点，不管。
 nvn_gpu_samp rp_samp_for_tex(int sid, int tid) {
-    nvn_gpu_samp s = rp_samp_by_id(sid);
-    if (!s) return s;
-    uint32_t fmt = 0; samp_par p; int have = 0;
+    uint32_t fmt = 0;
     pthread_mutex_lock(&g_rmu);
-    if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok) fmt = (uint32_t)(g_treg[tid].has_v && g_treg[tid].v.set_format ? g_treg[tid].v.format : g_treg[tid].t.d.format);
-    if (sid >= 0 && sid < g_nsreg && g_sreg[sid].ok) { p = g_sreg[sid].p; have = 1; }
+    nvn_gpu_samp s = samp_by_id_locked(sid);
+    if (s && tid >= 0 && tid < g_ntreg && g_treg[tid].ok && samp_linear(&g_sreg[sid].p)) {
+        const treg_t *t = &g_treg[tid];
+        fmt = t->has_v && t->v.set_format ? t->v.format : (uint32_t)t->t.d.format;
+    }
     pthread_mutex_unlock(&g_rmu);
-    if (!fmt || !have || !samp_linear(&p)) return s;
+    if (!fmt) return s;
     nvn_fmt_info fi; if (nvn_fmt_info_of(fmt, &fi) && (fi.kind == NVN_FMT_UINT || fi.kind == NVN_FMT_SINT)) return s;
     if (rp_fmt_caps(fmt) & NVN_GPU_FMT_FILTER) return s;
     { char nm[40]; snprintf(nm, sizeof nm, "filter_unsupported_fmt_0x%x", (unsigned)fmt); nvn_unimpl("tex", nm, NULL); }
