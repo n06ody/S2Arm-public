@@ -10,7 +10,9 @@
 #define nvn_dirty_protect fixture_dirty_protect
 #define nvn_gpu_cmd_commit fixture_gpu_cmd_commit
 #define nvn_gpu_tex_upload_blocklinear fixture_upload_blocklinear
+#define nvn_gpu_format_caps fixture_format_caps
 #include "t_nvn_replay.c"
+#undef nvn_gpu_format_caps
 #undef nvn_gpu_tex_upload_blocklinear
 #undef nvn_gpu_cmd_commit
 #undef nvn_dirty_protect
@@ -955,6 +957,88 @@ static void t_linear_in_render_pool(void) {
     pass_fresh();
 }
 
+extern _Thread_local unsigned test_resource_locks;
+static const samp_par *replace_sampler_at_caps;
+
+uint32_t nvn_gpu_format_caps(uint32_t fmt) {
+    // Deterministic registration between the initial snapshot and nearest lookup.
+    if (replace_sampler_at_caps) {
+        nvn_be_reg_samp(3, replace_sampler_at_caps);
+        replace_sampler_at_caps = NULL;
+    }
+    return fixture_format_caps(fmt);
+}
+
+static void t_sampler_lookup(void) {
+    pass_fresh();
+    tex_t t = mk_tex(151, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    samp_par linear = {.magf = NVN_MAG_FILTER_LINEAR, .minf = NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR,
+                       .ws = NVN_WRAP_MODE_REPEAT, .aniso = 4};
+    nvn_be_reg_tex(7, &t, NULL);
+    nvn_be_reg_samp(3, &linear);
+    nvn_gpu_samp ordinary = rp_samp_by_id(3);
+    test_resource_locks = 0;
+    CHECK(ordinary && rp_samp_for_tex(3, 7) == ordinary);
+    CHECK(test_resource_locks == 1);
+    CHECK(rp_samp_for_tex(4, 7) == NULL && rp_samp_for_tex(-1, 7) == NULL);
+    CHECK(rp_samp_for_tex(3, 8) == ordinary);
+
+    view_t view = {.set_format = 1, .format = NVN_FORMAT_R8UI};
+    g_caps_nofilter = view.format;
+    nvn_be_reg_tex(7, &t, &view);
+    CHECK(rp_samp_for_tex(3, 7) == ordinary);
+    view.format = NVN_FORMAT_R8I;
+    g_caps_nofilter = view.format;
+    nvn_be_reg_tex(7, &t, &view);
+    CHECK(rp_samp_for_tex(3, 7) == ordinary);
+
+    // Filterability follows the effective view format on every registration.
+    t.d.format = NVN_FORMAT_DEPTH32F;
+    g_caps_nofilter = t.d.format;
+    view.format = NVN_FORMAT_RGBA8;
+    nvn_be_reg_tex(7, &t, &view);
+    CHECK(rp_samp_for_tex(3, 7) == ordinary);
+    nvn_be_reg_tex(7, &t, NULL);
+    nvn_gpu_samp nearest = rp_samp_for_tex(3, 7);
+    CHECK(nearest && nearest != ordinary && g_samp_last.magf == NVN_MAG_FILTER_NEAREST &&
+          g_samp_last.minf == NVN_MIN_FILTER_NEAREST_MIPMAP_NEAREST && g_samp_last.aniso == 1);
+    CHECK(rp_samp_for_tex(3, 7) == nearest);
+    CHECK(nvn_unimpl_count("tex", "filter_unsupported_fmt_0x34") == 2);
+
+    linear.ws = NVN_WRAP_MODE_CLAMP_TO_EDGE;
+    nvn_be_reg_samp(3, &linear);
+    g_samp_fail_nearest = 1;
+    CHECK(rp_samp_for_tex(3, 7) == NULL);
+    g_samp_fail_nearest = 0;
+    CHECK(rp_samp_for_tex(3, 7) && g_samp_last.ws == NVN_WRAP_MODE_CLAMP_TO_EDGE &&
+          g_samp_last.magf == NVN_MAG_FILTER_NEAREST);
+
+    // The slow branch must take the new slot parameters after a registration
+    // during the unlocked capabilities query. The draw's pin keeps old objects alive.
+    t.d.format = NVN_FORMAT_DEPTH24_STENCIL8;
+    g_caps_nofilter = t.d.format;
+    nvn_be_reg_tex(7, &t, NULL);
+    linear.ws = NVN_WRAP_MODE_MIRRORED_REPEAT;
+    rp_view_pin_begin();
+    replace_sampler_at_caps = &linear;
+    nvn_gpu_samp replaced = rp_samp_for_tex(3, 7);
+    CHECK(!replace_sampler_at_caps && replaced && replaced->x == NVN_WRAP_MODE_MIRRORED_REPEAT);
+    CHECK(g_samp_last.magf == NVN_MAG_FILTER_NEAREST);
+    replace_sampler_at_caps = NULL;
+    rp_view_pin_end();
+
+    linear.magf = NVN_MAG_FILTER_NEAREST;
+    linear.minf = NVN_MIN_FILTER_NEAREST_MIPMAP_NEAREST;
+    linear.aniso = 1;
+    nvn_be_reg_samp(3, &linear);
+    g_samp_fail_nearest = 1;
+    CHECK(rp_samp_for_tex(3, 7) == NULL);   // Default sampler creation itself fails.
+    g_samp_fail_nearest = 0;
+    CHECK(rp_samp_for_tex(3, 7) != NULL);
+    g_caps_nofilter = ~0u;
+    pass_fresh();
+}
+
 extern _Thread_local unsigned test_shadow_lookups;
 
 static void t_shadow_lookup(void) {
@@ -1024,6 +1108,8 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--dirtylog-off")) g_flag_buf_dirtylog = 0;   // 整套以开关关再跑一遍：贴图核对走逐页退回路径
     if (argc > 1 && !strcmp(argv[1], "--gpu-window")) { t_res_tex_window_gpu(); return g_fail ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "--shadow-lookup")) { t_shadow_lookup(); return g_fail ? 1 : 0; }
+    if (argc > 1 && !strcmp(argv[1], "--sampler-lookup")) { t_sampler_lookup(); return g_fail ? 1 : 0; }
+    t_sampler_lookup();
     t_shadow_lookup();
     t_res_bc1_rebind();
     if (argc > 1 && !strcmp(argv[1], "--bc1-rebind")) {
