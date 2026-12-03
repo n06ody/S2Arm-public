@@ -1,10 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 S2Arm contributors
 #define main backend_fixture_main
+#define __wrap_vkCreateComputePipelines backend_fixture_wrap_compute
 #include "t_backend_vk.c"
+#undef __wrap_vkCreateComputePipelines
 #undef main
 #include "nvn_bcdec.h"
 #include "s2a_t_result.h"
+
+static pthread_t test_main;
+static atomic_uint decoder_calls, decoder_background, decoder_cached;
+static atomic_int hold_warm, warm_entered;
+
+static int wait_for(atomic_int *flag) {
+    for (unsigned n = 0; n < 2000; n++) {
+        if (atomic_load(flag)) return 1;
+        nanosleep(&(struct timespec){0, 1000000}, NULL);
+    }
+    return 0;
+}
+
+VkResult __wrap_vkCreateComputePipelines(VkDevice d, VkPipelineCache cache, uint32_t count,
+                                       const VkComputePipelineCreateInfo *ci, const VkAllocationCallbacks *a,
+                                       VkPipeline *out) {
+    const VkSpecializationInfo *spec = ci->stage.pSpecializationInfo;
+    if (spec && spec->mapEntryCount == 2 && spec->dataSize == 8) {
+        atomic_fetch_add(&decoder_calls, count);
+        if (cache && cache == g_plc_rec.last_cache) atomic_fetch_add(&decoder_cached, count);
+        if (!pthread_equal(pthread_self(), test_main)) {
+            if (atomic_load(&hold_warm)) {
+                atomic_store(&warm_entered, 1);
+                while (atomic_load(&hold_warm)) nanosleep(&(struct timespec){0, 1000000}, NULL);
+            }
+            atomic_fetch_add(&decoder_background, count);
+        }
+    }
+    return __real_vkCreateComputePipelines(d, cache, count, ci, a, out);
+}
 
 static unsigned output_temps, input_images, private_pools, image_binds, image_views;
 
@@ -148,9 +180,99 @@ done:
     if (bytes_tex) nvn_gpu_tex_release(bytes_tex);
 }
 
+struct warm_test_submit {
+    nvn_gpu_cmd cmd;
+    nvn_gpu_tex tex;
+    uint64_t serial;
+    atomic_int entered, done;
+    nvn_gpu_rc rc;
+    nvn_gpu_err err;
+};
+
+static void *warm_test_submit(void *arg) {
+    struct warm_test_submit *test = arg;
+    atomic_store(&test->entered, 1);
+    if (test->tex) {
+        const uint8_t blocks[8] = {0x00, 0xf8, 0x00, 0xf8};
+        const NVNcopyRegion region = {0, 0, 0, 4, 4, 1};
+        nvn_gpu_tex_upload(test->cmd, test->tex, 0, 0, &region, blocks, 8, 8);
+    }
+    test->rc = nvn_gpu_cmd_commit(test->cmd, test->serial, on_done, NULL, &test->err);
+    atomic_store(&test->done, 1);
+    return NULL;
+}
+
+static void test_decoder_warm(int no_cache) {
+    struct warm_test_submit empty = {.serial = 1}, upload = {.serial = 2};
+    const int entered = wait_for(&warm_entered);
+    CHECK(entered, "BC warm expected a background build before first upload");
+    int submitted_while_held = 0;
+    if (entered) {
+        empty.cmd = begin_cmd();
+        pthread_t thread;
+        const int started = pthread_create(&thread, NULL, warm_test_submit, &empty) == 0;
+        CHECK(started, "BC warm empty submit thread");
+        const int submitted = started && wait_for(&empty.done);
+        submitted_while_held = submitted && OK(empty.rc);
+        CHECK(submitted_while_held, "BC warm queue submit while compilation is held");
+        if (started && !submitted) atomic_store(&hold_warm, 0);
+        if (started) pthread_join(thread, NULL);
+    }
+
+    upload.tex = make_tex(4, 4, NVN_FORMAT_RGBA_DXT1, NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_CPU_UPLOAD);
+    upload.cmd = begin_cmd();
+    if (entered) {
+        pthread_t thread;
+        const int started = pthread_create(&thread, NULL, warm_test_submit, &upload) == 0;
+        CHECK(started, "BC warm first upload thread");
+        if (started && atomic_load(&hold_warm)) {
+            CHECK(wait_for(&upload.entered), "BC warm first upload entered");
+            struct timespec scheduling_window = {0, 20000000};
+            nanosleep(&scheduling_window, NULL);
+            CHECK(!atomic_load(&upload.done) && atomic_load(&decoder_calls) == 1,
+                  "BC warm first upload waits for the reserved decoder");
+        }
+        atomic_store(&hold_warm, 0);
+        if (started) pthread_join(thread, NULL);
+    } else {
+        atomic_store(&hold_warm, 0);
+        warm_test_submit(&upload);
+    }
+    CHECK(atomic_load(&upload.done) && OK(upload.rc), "BC warm first upload: %s", upload.err.why);
+    if (atomic_load(&upload.done) && OK(upload.rc))
+        CHECK(OK(nvn_gpu_fence_wait(upload.serial, 5000000000ull, &upload.err)), "BC warm upload fence: %s", upload.err.why);
+    nvn_gpu_tex_release(upload.tex);
+
+    const unsigned calls = atomic_load(&decoder_calls), background = atomic_load(&decoder_background);
+    const unsigned cached = atomic_load(&decoder_cached);
+    printf("BC warm pipelines=%u background=%u cached=%u submit_while_held=%d\n",
+           calls, background, cached, submitted_while_held);
+    CHECK(calls == 11 && background == 11 && cached == (no_cache ? 0 : 11),
+          "BC warm expected 11 background builds using the device cache when enabled, got total=%u background=%u cached=%u",
+          calls, background, cached);
+}
+
+static void test_warm_close(void) {
+    atomic_store(&hold_warm, 1);
+    atomic_store(&warm_entered, 0);
+    nvn_gpu_err e = {0};
+    if (!open_backend()) { CHECK(0, "BC warm second open"); return; }
+    CHECK(wait_for(&warm_entered), "BC warm close has a live build");
+    nvn_gpu_rc first = nvn_gpu_close(10000000ull, &e);
+    atomic_store(&hold_warm, 0);
+    nvn_gpu_rc second = nvn_gpu_close(5000000000ull, &e);
+    printf("BC warm close first=%d retry=%d\n", first.code, second.code);
+    CHECK(first.code == NVN_GPU_E_TIMEOUT && OK(second), "BC warm close preserves resources on timeout");
+}
+
 int main(int argc, char **argv) {
     const int wrong_block = argc == 2 && !strcmp(argv[1], "--wrong-block");
-    if (argc != 1 && !wrong_block) return 2;
+    const int no_cache = argc == 2 && !strcmp(argv[1], "--warm-no-cache");
+    const int warm = no_cache || (argc == 2 && !strcmp(argv[1], "--warm"));
+    if (argc != 1 && !wrong_block && !warm) return 2;
+    test_main = pthread_self();
+    if (warm) atomic_store(&hold_warm, 1);
+    g_plc_flag_off = no_cache;
     char why[256] = {0};
     if (s2a_vk_device_create(&g_dev, why, sizeof why)) {
         fprintf(stderr, "BC scratch device: %s\n", why);
@@ -161,7 +283,8 @@ int main(int argc, char **argv) {
     CHECK(g_dev.bc_decode_forced && g_dev.bc_decode_mask == 0xffffu, "BC scratch needs all 16 forced routes");
     if (!open_backend()) return 2;
     nvn_gpu_err e = {0};
-    if (wrong_block) test_family(0x44, 1, 1, NULL, 0);
+    if (warm) test_decoder_warm(no_cache);
+    else if (wrong_block) test_family(0x44, 1, 1, NULL, 0);
     else {
         for (uint32_t f = 0x41; f <= 0x50; f++) test_family(f, 0, f - 0x41 + 1, NULL, 0);
         // 同一张图跨段复用；第二段先写错块再原位覆盖，检验布局和重传顺序。
@@ -176,6 +299,7 @@ int main(int argc, char **argv) {
         }
     }
     CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "BC scratch close: %s", e.why);
+    if (warm && !no_cache) test_warm_close();
     s2a_vk_device_destroy(&g_dev, 1);
     printf("BC scratch reuse: failures=%d\n", g_fail);
     return S2A_T_RESULT("t_bcdec_reuse", g_fail);

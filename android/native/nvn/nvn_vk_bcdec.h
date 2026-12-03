@@ -14,6 +14,8 @@ struct nvn_vk_bcdec;
 
 // 建四条族的全部管线变体；任何一族失败返回非零，why 写明族名（整局不进直连的上层凭此报红）。
 int nvn_vk_bcdec_create(struct s2a_vk_device *d, struct nvn_vk_bcdec **out, char *why, size_t why_size);
+int nvn_vk_bcdec_create_cached(struct s2a_vk_device *d, VkPipelineCache cache,
+                               struct nvn_vk_bcdec **out, char *why, size_t why_size);
 void nvn_vk_bcdec_destroy(struct s2a_vk_device *d, struct nvn_vk_bcdec *bc);
 // 等所有未证明完成的解码并回收内部资源；0 = 全部完成，-1 = 未证明完成（对象与目标图继续由调用方保活）。
 // destroy 内部也会尝试等待；未完成时保留对象，调用方可稍后再调 wait / destroy。

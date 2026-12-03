@@ -59,15 +59,14 @@ struct nvn_vk_bcdec {
                       struct retained *next; } *kept;
 };
 
-static const uint32_t *SPV[4];
-static size_t SPV_LEN[4];
-
-static void spv_init(void) {
-    SPV[SH_S3TC] = nvn_bc_s3tc_comp; SPV_LEN[SH_S3TC] = sizeof(nvn_bc_s3tc_comp);
-    SPV[SH_RGTC] = nvn_bc_rgtc_comp; SPV_LEN[SH_RGTC] = sizeof(nvn_bc_rgtc_comp);
-    SPV[SH_BC6] = nvn_bc_bc6_comp; SPV_LEN[SH_BC6] = sizeof(nvn_bc_bc6_comp);
-    SPV[SH_BC7] = nvn_bc_bc7_comp; SPV_LEN[SH_BC7] = sizeof(nvn_bc_bc7_comp);
-}
+static const uint32_t *const SPV[4] = {
+    [SH_S3TC] = nvn_bc_s3tc_comp, [SH_RGTC] = nvn_bc_rgtc_comp,
+    [SH_BC6] = nvn_bc_bc6_comp, [SH_BC7] = nvn_bc_bc7_comp,
+};
+static const size_t SPV_LEN[4] = {
+    [SH_S3TC] = sizeof nvn_bc_s3tc_comp, [SH_RGTC] = sizeof nvn_bc_rgtc_comp,
+    [SH_BC6] = sizeof nvn_bc_bc6_comp, [SH_BC7] = sizeof nvn_bc_bc7_comp,
+};
 
 // ROUTES 的 11 个去重变体，按管线数组下标。
 static const struct variant VARIANTS[N_VARIANTS] = {
@@ -83,8 +82,8 @@ static int variant_index(const struct variant *v) {
     return -1;
 }
 
-int nvn_vk_bcdec_create(struct s2a_vk_device *d, struct nvn_vk_bcdec **out, char *why, size_t why_size) {
-    spv_init();
+int nvn_vk_bcdec_create_cached(struct s2a_vk_device *d, VkPipelineCache cache,
+                               struct nvn_vk_bcdec **out, char *why, size_t why_size) {
     struct nvn_vk_bcdec *bc = calloc(1, sizeof *bc);
     if (!bc) { snprintf(why, why_size, "bcdec: out of memory"); return -1; }
 
@@ -132,7 +131,7 @@ int nvn_vk_bcdec_create(struct s2a_vk_device *d, struct nvn_vk_bcdec **out, char
         ci.stage = (VkPipelineShaderStageCreateInfo){ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, bc->mod[v->shader], "main", &si };
         ci.layout = bc->pl;
-        if (vkCreateComputePipelines(d->device, VK_NULL_HANDLE, 1, &ci, NULL, &bc->pipe[i]) != VK_SUCCESS) {
+        if (vkCreateComputePipelines(d->device, cache, 1, &ci, NULL, &bc->pipe[i]) != VK_SUCCESS) {
             static const char *FAM[N_VARIANTS] = { "s3tc","s3tc","s3tc","s3tc","rgtc","rgtc","rgtc","rgtc","bc6","bc6","bc7" };
             snprintf(why, why_size, "bcdec: %s compute pipeline failed (variant %u/%u)",
                      FAM[i], v->c0, v->c1); goto fail;
@@ -143,6 +142,10 @@ int nvn_vk_bcdec_create(struct s2a_vk_device *d, struct nvn_vk_bcdec **out, char
 fail:
     nvn_vk_bcdec_destroy(d, bc);
     return -1;
+}
+
+int nvn_vk_bcdec_create(struct s2a_vk_device *d, struct nvn_vk_bcdec **out, char *why, size_t why_size) {
+    return nvn_vk_bcdec_create_cached(d, VK_NULL_HANDLE, out, why, why_size);
 }
 
 int nvn_vk_bcdec_wait(struct s2a_vk_device *d, struct nvn_vk_bcdec *bc, uint64_t timeout_ns) {
