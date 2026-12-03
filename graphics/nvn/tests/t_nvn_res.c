@@ -1117,6 +1117,77 @@ static void t_linear_in_render_pool(void) {
 }
 
 extern _Thread_local unsigned test_resource_locks;
+extern _Thread_local unsigned test_resource_unlocks_until_update;
+extern _Thread_local void (*test_resource_update)(void);
+
+static tex_t g_rebind_tex;
+static void rebind_registered_layer(void) {
+    const view_t v = {.set_levels = 1, .base_level = 1, .nlevels = 1,
+                      .set_layers = 1, .min_layer = 1, .nlayers = 1};
+    nvn_be_reg_tex(30, &g_rebind_tex, &v);
+}
+
+static void recreate_registered_backing(void) {
+    nvn_be_tex_release(&g_rebind_tex);
+    nvn_gpu_tex next = rp_tex_resolve(&g_rebind_tex, NULL);
+    CHECK(next != NULL);
+    if (next) next->px[1][1] = 0xaabbccdd;
+}
+
+static uint32_t fixture_view_pixel(nvn_gpu_view v) {
+    return v && v->has_v && v->of ? v->of->px[v->v.base_level][v->v.min_layer] : 0;
+}
+
+static void t_registered_view_snapshot(void) {
+    for (int declared = 0; declared <= 1; declared++) {
+        res_fresh();
+        g_rebind_tex = mk_tex(7811, 0, NVN_FORMAT_RGBA8, 8, 8, 2, 0);
+        g_rebind_tex.d.target = NVN_TEXTURE_TARGET_2D_ARRAY;
+        g_rebind_tex.d.depth = 2;
+        g_rebind_tex.pool = NULL;   // 无别名池保留，释放后实际换底。
+        nvn_tex_layout(&g_rebind_tex.d, &g_rebind_tex.L);
+        nvn_gpu_tex backing = rp_tex_resolve(&g_rebind_tex, NULL);
+        CHECK(backing != NULL);
+        if (!backing) return;
+        backing->px[0][0] = 0x44332211;
+        backing->px[1][1] = 0x88776655;
+        const view_t old = {.set_levels = 1, .nlevels = 1, .set_layers = 1, .nlayers = 1};
+        nvn_be_reg_tex(30, &g_rebind_tex, &old);
+        const uint8_t dtt = NVN_TEXTURE_TARGET_2D_ARRAY + 1;
+
+        nvn_gpu_view v = rp_view_by_id(30, NULL, NULL);
+        CHECK(fixture_view_pixel(v) == 0x44332211);   // 负控：不改登记时仍取 mip 0、层 0。
+        nvn_be_unreg_tex_range(30, 1);
+        nvn_be_reg_tex(30, &g_rebind_tex, &old);
+        test_resource_update = rebind_registered_layer;
+        test_resource_unlocks_until_update = 2;   // 调用已复制旧登记，实际锁外改登记，同一 serial 保持不变。
+        v = declared ? rp_view_by_id_decl(30, dtt, 0, 0, NULL, NULL) : rp_view_by_id(30, NULL, NULL);
+        CHECK(!test_resource_unlocks_until_update);
+        test_resource_unlocks_until_update = 0;
+        test_resource_update = NULL;
+        const uint32_t selected = fixture_view_pixel(v);
+        const uint32_t cached = fixture_view_pixel(rp_view_by_id(30, NULL, NULL));
+        printf("registered snapshot declared=%d selected=%08x cached=%08x expected=88776655\n", declared, selected, cached);
+        CHECK(selected == 0x88776655 && cached == 0x88776655);
+
+        test_resource_locks = 0;
+        CHECK(fixture_view_pixel(rp_view_by_id(30, NULL, NULL)) == cached);
+        const unsigned direct_locks = test_resource_locks;
+        test_resource_locks = 0;
+        CHECK(fixture_view_pixel(rp_view_by_id_decl(30, dtt, 0, 0, NULL, NULL)) == cached);
+        printf("registered snapshot locks direct=%u declared=%u\n", direct_locks, test_resource_locks);
+        CHECK(direct_locks == 3 && test_resource_locks == direct_locks);
+
+        test_resource_update = recreate_registered_backing;
+        test_resource_unlocks_until_update = 2;
+        v = declared ? rp_view_by_id_decl(30, dtt, 0, 0, NULL, NULL) : rp_view_by_id(30, NULL, NULL);
+        CHECK(!test_resource_unlocks_until_update);
+        test_resource_unlocks_until_update = 0;
+        test_resource_update = NULL;
+        CHECK(fixture_view_pixel(v) == 0xaabbccdd);
+    }
+    res_fresh();
+}
 static const samp_par *replace_sampler_at_caps;
 
 uint32_t nvn_gpu_format_caps(uint32_t fmt) {
@@ -1414,6 +1485,8 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--gpu-window")) { t_res_tex_window_gpu(); return g_fail ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "--shadow-lookup")) { t_shadow_lookup(); return g_fail ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "--sampler-lookup")) { t_sampler_lookup(); return g_fail ? 1 : 0; }
+    if (argc > 1 && !strcmp(argv[1], "--registered-snapshot")) { t_registered_view_snapshot(); return g_fail ? 1 : 0; }
+    t_registered_view_snapshot();
     t_sampler_lookup();
     t_shadow_lookup();
     t_res_bc1_rebind();

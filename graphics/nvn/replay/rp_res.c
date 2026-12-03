@@ -71,7 +71,7 @@ static void alias_key_of(alias_key *k, const tex_t *t) { memset(k, 0, sizeof *k)
 // Reserve the retirement node when creating a registered view, not when it is
 // invalidated: pinning an already borrowed handle must never require allocation.
 struct registered_view { nvn_gpu_view view; struct registered_view *next; };
-typedef struct { tex_t t; view_t v; uint8_t ok, has_v; nvn_gpu_view view; struct registered_view *owned; struct rp_tex *of; uint64_t gen; } treg_t;
+typedef struct { tex_t t; view_t v; uint8_t ok, has_v; nvn_gpu_view view; struct registered_view *owned; struct rp_tex *of; uint64_t gen, registration; } treg_t;
 typedef struct { samp_par p; uint8_t ok; nvn_gpu_samp s, sn; } sreg_t;   // sn：同参数的最近点采样器（#1072，配不能线性过滤的格式时用），用到才建
 static nvn_gpu_samp g_query_sampler;
 
@@ -301,7 +301,8 @@ void nvn_be_reg_tex(int id, const tex_t *t, const view_t *v) {
     int same = r->ok && r->t.serial == t->serial && r->has_v == (v != NULL) && (!v || !memcmp(&r->v, v, sizeof *v));
     if (!same) treg_drop_view(r);
     r->t = *t; r->has_v = v != NULL; if (v) r->v = *v; else memset(&r->v, 0, sizeof r->v); r->ok = 1;   // 只存快照：不建图、不建视图
-    pool_change_locked(__atomic_add_fetch(&g_treg_gen, 1, __ATOMIC_RELEASE), NVN_GPU_POOL_IMAGE, id, 1);
+    r->registration = __atomic_add_fetch(&g_treg_gen, 1, __ATOMIC_RELEASE);
+    pool_change_locked(r->registration, NVN_GPU_POOL_IMAGE, id, 1);
     pthread_mutex_unlock(&g_rmu);
 }
 void nvn_be_unreg_tex_range(int base, int n) {
@@ -1137,7 +1138,7 @@ static nvn_gpu_view present_view_borrow(const tex_t *t, const struct rp_tex *x) 
     return g_present_held = view;
 }
 
-static nvn_gpu_tex tex_resolve_with_view(const tex_t *t, nvn_gpu_cmd c, int plain, nvn_gpu_view *present) {
+static nvn_gpu_tex tex_resolve_extra(const tex_t *t, nvn_gpu_cmd c, int plain, nvn_gpu_view *present, uint64_t *uid) {
     if (!t || !t->serial) return NULL;
     if (c && rp_pass_tex_clear_before_tex && &rp_tex_clear_active && rp_tex_clear_active)
         rp_pass_tex_clear_before_tex(c, t);
@@ -1282,11 +1283,12 @@ static nvn_gpu_tex tex_resolve_with_view(const tex_t *t, nvn_gpu_cmd c, int plai
     nvn_gpu_tex g = x->g;
     if (tm_) rp_perf_add(RP_PERF_RES_INIT, res_now() - r1_);   // 持锁做的全部事（查表 / 新建 / 初始化 / 上传）
     if (present) *present = present_view_borrow(t, x);
+    if (uid) *uid = x->uid;
     pthread_mutex_unlock(&g_rmu);
     return g;
 }
 
-static nvn_gpu_tex tex_resolve(const tex_t *t, nvn_gpu_cmd c, int plain) { return tex_resolve_with_view(t, c, plain, NULL); }
+static nvn_gpu_tex tex_resolve(const tex_t *t, nvn_gpu_cmd c, int plain) { return tex_resolve_extra(t, c, plain, NULL, NULL); }
 nvn_gpu_tex rp_tex_resolve(const tex_t *t, nvn_gpu_cmd c) { return tex_resolve(t, c, 0); }
 nvn_gpu_tex rp_tex_resolve_plain(const tex_t *t, nvn_gpu_cmd c) { return tex_resolve(t, c, 1); }
 
@@ -1539,7 +1541,7 @@ nvn_gpu_view rp_view_for_plain(const tex_t *t, const view_t *v, nvn_gpu_cmd c) {
 
 nvn_gpu_view rp_present_view(const tex_t *t) {
     nvn_gpu_view v = NULL;
-    tex_resolve_with_view(t, NULL, 0, &v);
+    tex_resolve_extra(t, NULL, 0, &v, NULL);
     return v;
 }
 
@@ -1599,34 +1601,73 @@ static const view_t *sample_view_rec(const tex_t *t, const view_t *v, int has_v,
     return tmp;
 }
 
-nvn_gpu_view rp_view_by_id(int id, nvn_gpu_cmd c, tex_t *t_out) {
-    if (t_out) memset(t_out, 0, sizeof *t_out);
+static int treg_lookup_valid(int id) {   // 持 g_rmu
+    return id >= 0 && id < g_ntreg && g_treg[id].ok && (!g_tpool_n || id < g_tpool_n);
+}
+
+static int treg_snapshot(int id, tex_t *t, view_t *v, int *has_v, uint64_t *registration) {
     pthread_mutex_lock(&g_rmu);
-    if (id < 0 || id >= g_ntreg || !g_treg[id].ok || (g_tpool_n && id >= g_tpool_n)) { pthread_mutex_unlock(&g_rmu); return NULL; }
-    tex_t t = g_treg[id].t; view_t v = g_treg[id].v; int has_v = g_treg[id].has_v;
-    if (t_out) *t_out = t;   // 锁内拷给调用方：登记表会被客体线程扩容换地址，不能把表内地址交出去
-    pthread_mutex_unlock(&g_rmu);
-    nvn_gpu_tex g = rp_tex_resolve(&t, c);   // 每次都过一遍：CPU 内容脏了要在这一段里重传
-    if (!g || !afbc_view_ready(&t, has_v ? &v : NULL, c, 0, 0)) return NULL;
-    pthread_mutex_lock(&g_rmu);
-    nvn_gpu_view out = NULL;
-    if (id < g_ntreg && g_treg[id].ok && g_treg[id].t.serial == t.serial) {
-        treg_t *r = &g_treg[id];
-        struct rp_tex *x = nvn_hm_get(&g_by_serial, &t.serial);
-        if (r->view && (r->gen != g_ser_gen) && r->of != x) treg_drop_view(r);   // 序号换了存储：旧视图作废
-        if (!r->view && x) {
-            nvn_gpu_err err = {0};
-            struct registered_view *owned = calloc(1, sizeof *owned);
-            view_t sv;
-            if (!owned) nvn_unimpl("gpu", "registered_view_allocation", r);
-            else if (nvn_gpu_ok(nvn_gpu_view_create(x->g, sample_view_rec(&t, &v, has_v, &sv), &owned->view, &err))) {
-                r->owned = owned; r->view = owned->view; r->of = x; x->nreg++;
-            } else { free(owned); nvn_unimpl("gpu", "view_create", r); }
-        }
-        r->gen = g_ser_gen; out = r->view;
+    const int valid = treg_lookup_valid(id);
+    if (valid) {
+        const treg_t *r = &g_treg[id];
+        *t = r->t;
+        *v = r->v;
+        *has_v = r->has_v;
+        *registration = r->registration;
     }
     pthread_mutex_unlock(&g_rmu);
+    return valid;
+}
+
+// 解析期间登记可换代，存储也可换底（包括本次 AFBC 用途升级）。重新取用时两者一并核对。
+static nvn_gpu_view resolve_registered(int id, nvn_gpu_cmd c, const tex_t *t, const view_t *v,
+                                       int has_v, uint64_t registration, int *stale) {
+    uint64_t uid = 0;
+    nvn_gpu_tex g = tex_resolve_extra(t, c, 0, NULL, &uid);
+    if (!g) return NULL;
+    const int ready = afbc_view_ready(t, has_v ? v : NULL, c, 0, 0);
+    pthread_mutex_lock(&g_rmu);
+    treg_t *r = treg_lookup_valid(id) ? &g_treg[id] : NULL;
+    struct rp_tex *x = nvn_hm_get(&g_by_serial, &t->serial);
+    *stale = !r || r->registration != registration || r->has_v != has_v ||
+             (has_v && memcmp(&r->v, v, sizeof *v)) || !x || x->uid != uid || x->g != g;
+    if (*stale || !ready) {
+        pthread_mutex_unlock(&g_rmu);
+        return NULL;
+    }
+    if (r->view && r->of != x) treg_drop_view(r);
+    if (!r->view) {
+        nvn_gpu_err err = {0};
+        struct registered_view *owned = calloc(1, sizeof *owned);
+        view_t sv;
+        if (!owned) nvn_unimpl("gpu", "registered_view_allocation", r);
+        else if (nvn_gpu_ok(nvn_gpu_view_create(x->g, sample_view_rec(t, v, has_v, &sv), &owned->view, &err))) {
+            r->owned = owned; r->view = owned->view; r->of = x; x->nreg++;
+        } else { free(owned); nvn_unimpl("gpu", "view_create", r); }
+    }
+    r->gen = g_ser_gen;
+    nvn_gpu_view out = r->view;
+    pthread_mutex_unlock(&g_rmu);
     return out;
+}
+
+// 重登记持续抢先时让本笔报未接，避免回放线程被登记线程无限拖住。
+enum { TREG_RESOLVE_ATTEMPTS = 3 };
+nvn_gpu_view rp_view_by_id(int id, nvn_gpu_cmd c, tex_t *t_out) {
+    if (t_out) memset(t_out, 0, sizeof *t_out);
+    for (int attempt = 0; attempt < TREG_RESOLVE_ATTEMPTS; attempt++) {
+        tex_t t; view_t v; int has_v;
+        uint64_t registration;
+        if (!treg_snapshot(id, &t, &v, &has_v, &registration)) return NULL;
+        int stale = 0;
+        nvn_gpu_view out = resolve_registered(id, c, &t, &v, has_v, registration, &stale);
+        if (!stale) {
+            if (t_out) *t_out = t;
+            return out;
+        }
+    }
+    nvn_unimpl("tex", "sample_registration_changed", NULL);
+    return NULL;
 }
 
 // 后端建图内容未定义，首次取用在前置传输段逐层上传零。
@@ -1743,15 +1784,13 @@ nvn_gpu_view rp_view_by_ubo_handle_decl(int id, uint8_t dtt, uint8_t dcls, nvn_g
     return out;
 }
 static nvn_gpu_view view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem, nvn_gpu_cmd c, tex_t *t_out) {
+    int attempt = 0;
+read_registration:;
     if (t_out) memset(t_out, 0, sizeof *t_out);
-    pthread_mutex_lock(&g_rmu);
-    if (id < 0 || id >= g_ntreg || !g_treg[id].ok || (g_tpool_n && id >= g_tpool_n)) {
-        pthread_mutex_unlock(&g_rmu);
-        return NULL;
-    }
-    tex_t t = g_treg[id].t; view_t v = g_treg[id].v; int has_v = g_treg[id].has_v;
+    tex_t t; view_t v; int has_v;
+    uint64_t registration;
+    if (!treg_snapshot(id, &t, &v, &has_v, &registration)) return NULL;
     if (t_out) *t_out = t;
-    pthread_mutex_unlock(&g_rmu);
     if (!elem && g_decl_probe) {
         int depth = 0;
         int cls = sampled_view_class(&t, &v, has_v, &depth);
@@ -1763,7 +1802,15 @@ static nvn_gpu_view view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem,
     }
     const int want = dtt - 1, have = has_v && v.set_target ? v.target : t.d.target;   // NVN 原目标：下面的分支与日志都按原目标（一维折成二维只在 rp_decl_view_target 里比较，#1810）
     int planned = rp_decl_view_target(&t, &v, has_v, dtt);
-    if (!planned) return rp_view_by_id(id, c, t_out);
+    if (!planned) {
+        int stale = 0;
+        nvn_gpu_view out = resolve_registered(id, c, &t, &v, has_v, registration, &stale);
+        if (!stale) return out;
+        if (++attempt < TREG_RESOLVE_ATTEMPTS) goto read_registration;
+        if (t_out) memset(t_out, 0, sizeof *t_out);
+        nvn_unimpl("tex", "sample_registration_changed", NULL);
+        return NULL;
+    }
     if (planned < 0) {
         if (g_decl_probe) { g_decl_unbridged = 1; return NULL; }   // 出库程序核对：声明是出包时推的，不绑零贴图、不记未接，交调用方换现编版
         int cube = want == NVN_TEXTURE_TARGET_CUBEMAP || want == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY;
