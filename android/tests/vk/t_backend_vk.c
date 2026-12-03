@@ -477,6 +477,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL fake_past_timing(VkDevice device, VkSwapch
 static PFN_vkCmdBindDescriptorSets g_real_bind_descriptor_sets;
 static _Atomic int g_desc_trace_on;
 static unsigned g_desc_trace_count;
+static unsigned g_cs_desc_calls, g_cs_pipe_calls;
+static PFN_vkCmdBindPipeline g_real_bind_pipeline;
 static struct desc_rebind_call {
     VkPipelineLayout layout;
     VkDescriptorSet sets[2];
@@ -496,8 +498,14 @@ static VKAPI_ATTR void VKAPI_CALL trace_bind_descriptor_sets(
             if (count <= 2) memcpy(g_desc_trace[i].sets, sets, count * sizeof *sets);
         }
     }
+    if (atomic_load(&g_desc_trace_on) && point == VK_PIPELINE_BIND_POINT_COMPUTE) g_cs_desc_calls++;
     g_real_bind_descriptor_sets(cb, point, layout, first, count, sets, offsets, dynamic);
 }
+static VKAPI_ATTR void VKAPI_CALL trace_bind_pipeline(VkCommandBuffer cb, VkPipelineBindPoint point, VkPipeline pipe) {
+    if (atomic_load(&g_desc_trace_on) && point == VK_PIPELINE_BIND_POINT_COMPUTE) g_cs_pipe_calls++;
+    g_real_bind_pipeline(cb, point, pipe);
+}
+
 #endif
 #if defined(S2A_C883_TEST) || defined(S2A_DESC_REBIND_TEST)
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __real_vkGetDeviceProcAddr(VkDevice, const char *);
@@ -511,6 +519,10 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice dev
     if (fn && !strcmp(name, "vkCmdBindDescriptorSets")) {
         g_real_bind_descriptor_sets = (PFN_vkCmdBindDescriptorSets)fn;
         return (PFN_vkVoidFunction)trace_bind_descriptor_sets;
+    }
+    if (fn && !strcmp(name, "vkCmdBindPipeline")) {
+        g_real_bind_pipeline = (PFN_vkCmdBindPipeline)fn;
+        return (PFN_vkVoidFunction)trace_bind_pipeline;
     }
 #endif
     return fn;
@@ -8214,6 +8226,89 @@ shaders:
     if (fs) nvn_gpu_shader_release(fs);
     free(vm); free(fm);
 }
+static void t_compute_bind_retain(const char *dir) {
+    const nvn_gpu_layout_ent entry = {
+        .cls = NVN_GPU_RES_SSBO, .count = 1, .access = NVN_GPU_ACC_RW, .stages = 1u << NVN_GPU_SH_CS
+    };
+    const nvn_gpu_layout layout = {.ent = &entry, .nent = 1};
+    nvn_gpu_shader cs = load_one_shader(dir, "bar_double.comp", NVN_GPU_SH_CS, &layout);
+    nvn_gpu_shader vs = NULL, fs = NULL;
+    void *vm = NULL, *fm = NULL;
+    CHECK(cs && load_shader_pair(dir, "tri3.vert", "solid_green.frag", NULL, NULL, &vs, &fs, &vm, &fm),
+          "CS_RETAIN shader load");
+    nvn_gpu_pipe cp = NULL, gp = NULL;
+    nvn_gpu_err e = {0};
+    nvn_gpu_stage_desc stage = {.sh = cs};
+    CHECK(cs && OK(nvn_gpu_cpipe_get(&stage, NVN_GPU_PIPE_SYNC, &cp, &e)), "CS_RETAIN compute pipeline");
+    nvn_gpu_pipe_desc pd;
+    fill_gpipe_desc(&pd, vs, fs, 0);
+    CHECK(vs && fs && OK(nvn_gpu_pipe_get(&pd, NVN_GPU_PIPE_SYNC, &gp, &e)), "CS_RETAIN graphics pipeline");
+    if (cp && gp) {
+        nvn_gpu_tex out = make_tex(1, 1, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER);
+        nvn_gpu_view ov = make_view(out);
+        nvn_gpu_buf vb = full_vb(), pixel = make_buf(4, NVN_GPU_MEM_SHARED, NULL);
+        uint32_t a[128], b[128];
+        for (unsigned i = 0; i < 128; i++) { a[i] = i; b[i] = i + 17; }
+        nvn_gpu_buf ab = make_buf(sizeof a, NVN_GPU_MEM_SHARED, a), bb = make_buf(sizeof b, NVN_GPU_MEM_SHARED, b);
+        g_cs_desc_calls = g_cs_pipe_calls = 0;
+        atomic_store(&g_desc_trace_on, 1);
+        for (unsigned seg = 0; seg < 2; seg++) {
+            nvn_gpu_cmd c = begin_cmd();
+            nvn_gpu_binding binding = {.cls = NVN_GPU_RES_SSBO, .u.b = {.buf = ab, .len = sizeof a}};
+            nvn_gpu_set_pipe(c, cp);
+            nvn_gpu_bind(c, NVN_GPU_SH_CS, &binding, 1);
+            nvn_gpu_dispatch(c, cp, 1, 1, 1, NULL, 0);
+            nvn_gpu_pass_desc pass = {.ncolor = 1, .w = 1, .h = 1, .layers = 1};
+            pass.color[0].view = ov;
+            pass.color[0].load = NVN_GPU_LOAD_CLEAR;
+            pass.color[0].store = NVN_GPU_STORE_STORE;
+            nvn_gpu_pass_begin(c, &pass);
+            nvn_gpu_set_pipe(c, gp);
+            nvn_gpu_set_vbuf(c, 0, vb, 0);
+            nvn_gpu_dyn dyn = {.nvp = 1, .origin_ll = pd.origin_ll};
+            dyn.vp[0][2] = dyn.vp[0][3] = dyn.vp[0][5] = 1;
+            nvn_gpu_set_dyn(c, &dyn);
+            c208_draw(c);
+            nvn_gpu_pass_end(c);
+            for (unsigned i = 0; i < 64; i++) a[i] = i + 39 + seg;
+            nvn_gpu_barrier(c, NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_SHADER_BIT);
+            nvn_gpu_buf_write(c, ab, 0, a, 64 * sizeof a[0]);
+            nvn_gpu_set_pipe(c, cp);
+            nvn_gpu_bind(c, NVN_GPU_SH_CS, &binding, 1);
+            nvn_gpu_dispatch(c, cp, 1, 1, 1, NULL, 0);
+            binding.u.b.buf = bb;
+            nvn_gpu_bind(c, NVN_GPU_SH_CS, &binding, 1);
+            nvn_gpu_dispatch(c, cp, 1, 1, 1, NULL, 0);
+            nvn_gpu_copy_tex_buf(c, out, 0, 0, NULL, pixel, 0, 4, 4);
+            const uint64_t signal = nvn_gpu_fence_done() + 1;
+            CHECK(OK(nvn_gpu_cmd_commit(c, signal, on_done, NULL, &e)), "CS_RETAIN commit: %s", e.why);
+            CHECK(OK(nvn_gpu_fence_wait(signal, 5000000000ull, &e)), "CS_RETAIN wait: %s", e.why);
+            unsigned bad = 0;
+            for (unsigned i = 0; i < 64; i++) {
+                if (((const uint32_t *)buf_cpu(ab))[64 + i] != a[i] * 2) bad++;
+                if (((const uint32_t *)buf_cpu(bb))[64 + i] != b[i] * 2) bad++;
+            }
+            static const uint8_t green[] = {0, 255, 0, 255};
+            CHECK(!bad && !memcmp(buf_cpu(pixel), green, sizeof green), "CS_RETAIN 128 words and pixel, mismatches=%u", bad);
+            CHECK(g_cs_pipe_calls == seg + 1, "CS_RETAIN pipeline binds: expected %u got %u", seg + 1, g_cs_pipe_calls);
+            CHECK(g_cs_desc_calls == 2 * (seg + 1), "CS_RETAIN descriptor binds: expected %u got %u", 2 * (seg + 1), g_cs_desc_calls);
+        }
+        atomic_store(&g_desc_trace_on, 0);
+        printf("CS_RETAIN dispatches=6 graphics=2 compute_pipe_binds=%u compute_descriptor_binds=%u\n",
+               g_cs_pipe_calls, g_cs_desc_calls);
+        nvn_gpu_buf_release(ab, NULL, NULL);
+        nvn_gpu_buf_release(bb, NULL, NULL);
+        nvn_gpu_buf_release(vb, NULL, NULL);
+        nvn_gpu_buf_release(pixel, NULL, NULL);
+        nvn_gpu_view_release(ov);
+        nvn_gpu_tex_release(out);
+    }
+    if (cs) nvn_gpu_shader_release(cs);
+    if (vs) nvn_gpu_shader_release(vs);
+    if (fs) nvn_gpu_shader_release(fs);
+    free(vm); free(fm);
+}
+
 #endif
 
 // C87：4×标准样本 x=1/8、3/8、5/8、7/8；半像素红矩形覆盖其中2个，另2个保留蓝。
@@ -11666,6 +11761,7 @@ int main(int argc, char **argv) {
         if (!open_backend()) return 1;
         c85_descriptor_reuse(argv[1]);
         t_descriptor_rebind(argv[1]);
+        t_compute_bind_retain(argv[1]);
         nvn_gpu_err e = {0};
         CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "DESC_REBIND close: %s", e.why);
         printf("DESC_REBIND failures=%d\n", g_fail);

@@ -443,9 +443,9 @@ if [ "$mode" = "--desc-rebind-neg-offset" ]; then
 from pathlib import Path
 import sys
 source = Path(sys.argv[1]).read_text()
-needle = 'if (c->desc_bound_sets[set] != c->desc_sets[set] || offsets_changed) changed |= 1u << set;'
+needle = 'if (ds->bound_sets[set] != ds->sets[set] || offsets_changed) changed |= 1u << set;'
 assert source.count(needle) == 1
-source = source.replace(needle, '(void)offsets_changed;\n            if (c->desc_bound_sets[set] != c->desc_sets[set]) changed |= 1u << set;')
+source = source.replace(needle, '(void)offsets_changed;\n            if (ds->bound_sets[set] != ds->sets[set]) changed |= 1u << set;')
 relative = '#include "../../../graphics/nvn/gfx/tex/nvn_deswizzle.h"'
 source = source.replace(relative, '#include "' + sys.argv[3] + '/graphics/nvn/gfx/tex/nvn_deswizzle.h"')
 (Path(sys.argv[2]) / 'descriptor_rebind_mutant.c').write_text(source)
@@ -606,7 +606,9 @@ case "$mode" in
 esac
 if [ "$mode" = "--shown-only" ]; then pc_wrap+=(-Wl,--wrap=vkGetDeviceProcAddr); fi
 case "$mode" in
-    ""|--desc-rebind*) cflags+=(-DS2A_DESC_REBIND_TEST=1); pc_wrap+=(-Wl,--wrap=vkGetDeviceProcAddr) ;;
+    ""|--desc-rebind*)
+        cflags+=(-DS2A_DESC_REBIND_TEST=1); pc_wrap+=(-Wl,--wrap=vkGetDeviceProcAddr)
+        "$glslc" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/bar_double.comp" -o "$out/shaders/bar_double.comp.spv" ;;
 esac
 case "$mode" in --gs-core|--separate-core|--separate-neg-sampler|--tbuf-*) ;;
     *) cflags+=(-DS2A_CMDPOOL_TEST=1); pc_wrap+=(-Wl,--wrap=vkBeginCommandBuffer -Wl,--wrap=vkAllocateCommandBuffers -Wl,--wrap=vkFreeCommandBuffers -Wl,--wrap=vkDestroyCommandPool -Wl,--wrap=vkResetCommandPool) ;;

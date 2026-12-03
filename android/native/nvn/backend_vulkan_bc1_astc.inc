@@ -131,6 +131,7 @@ static int bc1_astc_encode(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, VkB
     };
     vkUpdateDescriptorSets(g.d, 2, writes, 0, NULL);
     const uint32_t count = (uint32_t)blocks;
+    compute_bind_invalidate(c);
     vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_bc1_astc.pipe);
     vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_bc1_astc.layout, 0, 1, &set, 0, NULL);
     vkCmdPushConstants(c->cb, g_bc1_astc.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof count, &count);
@@ -153,8 +154,6 @@ static int bc1_astc_encode(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, VkB
     vkCmdCopyBufferToImage(c->cb, output.buf->buffer, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
     image_barrier(c, t, VK_IMAGE_LAYOUT_GENERAL);
     es_reset(c);
-    c->desc_layout = VK_NULL_HANDLE;
-    c->desc_dirty = 0xfu;
     cmd_ref(c, t, REF_TEX);
     return 1;
 }

@@ -88,7 +88,7 @@ static int feedback_add(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *v, uint3
         *read_mask |= attached;
         return 1;
     }
-    c->desc_dirty |= 1u << set;
+    c->desc[0].dirty |= 1u << set;
     for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next)
         if (f->source == v) return 1;
     struct feedback_copy *f = calloc(1, sizeof *f);
@@ -322,7 +322,7 @@ static int feedback_image_overlap(struct nvn_gpu_cmd_s *c) {
 }
 static int feedback_prepare(struct nvn_gpu_cmd_s *c, int compute) {
     // 退出反馈或进入计算时，恢复原视图描述符。原绑定表永不被快照改写。
-    if (c->feedback != c->feedback_stop) c->desc_dirty = 0xfu;
+    if (c->feedback != c->feedback_stop) c->desc[0].dirty = 0xfu;
     c->feedback_stop = c->feedback;
     if (compute || !c->feedback_on || !c->in_pass) return 1;
     // 图形阶段的存储图像与附件重叠：具名跳过这一笔并计数（同 graphics_image_unresolved 一类），不设粘性错误——粘性错误会让整段提交失败、
