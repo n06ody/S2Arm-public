@@ -66,6 +66,10 @@ static void bh_fresh(const p_bind_handles *b, int is_samp) {
     }
 }
 
+static int uses_second_source(unsigned factor) {
+    return factor >= NVN_BLEND_FUNC_SRC1_COLOR && factor <= NVN_BLEND_FUNC_ONE_MINUS_SRC1_ALPHA;
+}
+
 int rp_state_op(uint32_t op, const void *a, uint32_t size) {
     switch (op) {
         case OP_SCISSOR: rp_R.sc = *(const p_scissor *)a; rp_R.has_sc = 1; return 1;
@@ -127,7 +131,19 @@ int rp_state_op(uint32_t op, const void *a, uint32_t size) {
                 case 4: dst = &rp_S.poly; n = sizeof rp_S.poly; break;
                 case 5: dst = &rp_S.ds; n = sizeof rp_S.ds; break;
             }
-            if (dst && memcmp(dst, b->bytes, n)) { memcpy(dst, b->bytes, n); if (b->kind == 5) rp_dss_dirty = 1; else rp_pso_dirty = 1; }
+            if (dst && memcmp(dst, b->bytes, n)) {
+                memcpy(dst, b->bytes, n);
+                if (b->kind == 0) {
+                    const blend_st *blend = dst;
+                    const unsigned bit = 1u << blend->target;
+                    if (uses_second_source(blend->src_rgb) || uses_second_source(blend->dst_rgb) ||
+                        uses_second_source(blend->src_a) || uses_second_source(blend->dst_a))
+                        rp_S.dual_blend_slots |= bit;
+                    else
+                        rp_S.dual_blend_slots &= ~bit;
+                }
+                if (b->kind == 5) rp_dss_dirty = 1; else rp_pso_dirty = 1;
+            }
             return 1; }
         case OP_BIND_VATTR: {
             const p_bind_vattr *b = a; va_st at[16]; if (b->n < 0 || b->n > 16) return 1;
@@ -144,6 +160,11 @@ int rp_state_op(uint32_t op, const void *a, uint32_t size) {
             if (b->stage >= 0 && b->stage < 6 && b->index >= 0 && b->index < 16) {
                 p_bind_buf *d = op == OP_BIND_UBO ? &rp_S.ubo[b->stage][b->index] : &rp_S.ssbo[b->stage][b->index];
                 if (memcmp(d, b, sizeof *b)) {
+                    if (op == OP_BIND_UBO && (d->size != 0) != (b->size != 0)) {
+                        const unsigned bit = 1u << b->index;
+                        if (b->size) rp_S.ubo_slots[b->stage] |= bit;
+                        else rp_S.ubo_slots[b->stage] &= ~bit;
+                    }
                     *d = *b;
                     if (op == OP_BIND_UBO && b->stage < RP_PROG_STAGES && rp_ubo_dirty_split_on())
                         rp_args_ubo[b->stage] = 1;

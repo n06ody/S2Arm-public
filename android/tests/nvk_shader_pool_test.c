@@ -337,6 +337,27 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *o, n
 void nvn_gpu_shader_release(nvn_gpu_shader s) { if (s) shader_release_count++; }
 static void wr(uint8_t *p, unsigned x) { p[0]=x; p[1]=x>>8; p[2]=x>>16; p[3]=x>>24; }
 static void wr64(uint8_t *p, uint64_t x) { for (int i = 0; i < 8; i++) p[i] = (uint8_t)(x >> (8 * i)); }
+static void bind_ubo(int stage, int slot, uint64_t address, uint64_t size) {
+    p_bind_buf b = {.stage = stage, .index = slot, .addr = address, .size = size};
+    rp_state_op(OP_BIND_UBO, &b, sizeof b + 8);
+}
+
+static void clear_stage_ubos(int stage) {
+    for (int i = 0; i < 16; ++i) bind_ubo(stage, i, 0, 0);
+}
+
+static void bind_blend(blend_st state) {
+    p_bind_state record = {.kind = 0};
+    memcpy(record.bytes, &state, sizeof state);
+    rp_state_op(OP_BIND_STATE, &record, sizeof record + 8);
+}
+
+static void bind_src_rgb(unsigned factor) {
+    blend_st state = rp_S.blend[0];
+    state.src_rgb = factor;
+    bind_blend(state);
+}
+
 static void bind_pools(int n);
 static void bind_separate(int stage, int first, int count, uint64_t handle);
 static int count_substr(const char *s, const char *needle);
@@ -639,14 +660,14 @@ static void compute_fast_path_test(void) {
         rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset(); source(); cs_variant_source(1, dig2);
         fake_cs_success = 1; separate_fixture = 1; fake_reg_changes = rc_mode; compiler_calls = cs_loads = 0; captured[0] = last_red[0] = 0;
         bind_pools(100);
-        rp_S.ubo[5][0].addr = 0x1000; rp_S.ubo[5][0].size = 64; rp_S.ssbo[5][0].addr = 0x10000; rp_S.ssbo[5][0].size = 256; rp_S.tex[5][0] = 78;
+        bind_ubo(5, 0, 0x1000, 64); rp_S.ssbo[5][0].addr = 0x10000; rp_S.ssbo[5][0].size = 256; rp_S.tex[5][0] = 78;
         CHECK(rp_shader_resolve_compute(&a) == 0 && a && a->is_compute && compiler_calls == 1 && cs_loads == 1,
               "CS first dispatch compiles and loads (reg_changes=%d) calls=%d loads=%d red=%s", rc_mode, compiler_calls, cs_loads, last_red);
         if (!a) continue;
         int calls = compiler_calls; uint64_t hits = nvk_shader_cs_fast_hits();
         CHECK(hits == 0, "CS first dispatch is not a fast-path hit (reg_changes=%d)", rc_mode);
         // 地址 / 长度 / 句柄变了，编译请求读的输入没变：请求与身份逐字节不变，必须直接复用。
-        rp_S.ubo[5][0].addr = 0x2000; rp_S.ubo[5][0].size = 128;      // 「有没有」不变
+        bind_ubo(5, 0, 0x2000, 128);      // 「有没有」不变
         rp_S.ssbo[5][0].addr = 0x30000; rp_S.ssbo[5][0].size = 1024;  // 仍按 16 对齐
         rp_S.ssbo[5][1].addr = 0x50000; rp_S.ssbo[5][1].size = 64;    // 多绑一个对齐的存储缓冲：不进请求
         rp_S.tex[5][0] = 79;                                          // 另一个句柄，格式 / 目标 / 深度同 78
@@ -666,7 +687,7 @@ static void compute_fast_path_test(void) {
         } while (0)
         // 编译请求读的输入，每一项变了都必须重新走请求（编译器被调用、拿到新程序、不算命中）。
         CS_MISS("changed CS source key recompiles", memcpy(rp_S.skey[5], dig2, 8), memcpy(rp_S.skey[5], rp_S.skey[0], 8));
-        CS_MISS("changed CS constant-buffer use recompiles", (rp_S.ubo[5][1].addr = 0x6000, rp_S.ubo[5][1].size = 32), (rp_S.ubo[5][1].addr = 0, rp_S.ubo[5][1].size = 0));
+        CS_MISS("changed CS constant-buffer use recompiles", bind_ubo(5, 1, 0x6000, 32), bind_ubo(5, 1, 0, 0));
         CS_MISS("unaligned CS storage address recompiles", (rp_S.ssbo[5][2].addr = 0x70001, rp_S.ssbo[5][2].size = 16), (rp_S.ssbo[5][2].addr = 0, rp_S.ssbo[5][2].size = 0));
         CS_MISS("CS pool size update recompiles", bind_pools(101), bind_pools(100));
         CS_MISS("changed CS texture fact recompiles", rp_S.tex[5][3] = 77, rp_S.tex[5][3] = 0);
@@ -700,7 +721,7 @@ static void compute_fast_path_test(void) {
               "after session reset the same CS state compiles again (reg_changes=%d)", rc_mode);
     }
     fake_cs_success = 0; separate_fixture = 0; fake_reg_changes = 1;
-    bind_separate(5, 100, 1, 0); memset(rp_S.img[5], 0, sizeof rp_S.img[5]); memset(rp_S.ubo[5], 0, sizeof rp_S.ubo[5]); memset(rp_S.ssbo[5], 0, sizeof rp_S.ssbo[5]); memset(rp_S.tex[5], 0, sizeof rp_S.tex[5]);
+    bind_separate(5, 100, 1, 0); memset(rp_S.img[5], 0, sizeof rp_S.img[5]); clear_stage_ubos(5); memset(rp_S.ssbo[5], 0, sizeof rp_S.ssbo[5]); memset(rp_S.tex[5], 0, sizeof rp_S.tex[5]);
     rp_shader_reset();
 }
 // 计算阶段组合槽里没登记的号 → 默认事实（#1594 片 4 把三处各写一遍的默认事实收成 texture_facts.c 的一个函数，这里钉住计算这一处）：
@@ -711,7 +732,7 @@ static void compute_default_fact_test(void) {
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset(); source(); cs_variant_source(1, dig2);
     fake_cs_success = 1; separate_fixture = 1; fake_reg_changes = 1; compiler_calls = cs_loads = 0; captured[0] = last_red[0] = 0;
     bind_pools(100);
-    rp_S.ubo[5][0].addr = 0x1000; rp_S.ubo[5][0].size = 64; rp_S.ssbo[5][0].addr = 0x10000; rp_S.ssbo[5][0].size = 256;
+    bind_ubo(5, 0, 0x1000, 64); rp_S.ssbo[5][0].addr = 0x10000; rp_S.ssbo[5][0].size = 256;
     rp_S.tex[5][3] = 50;
     CHECK(rp_shader_resolve_compute(&a) == 0 && a && compiler_calls == 1 && fact_matches_at("cs", 14, -1, "1d", 0),
           "CS slot naming an in-pool unregistered id carries the default {1d, unnormalized} (calls=%d)", compiler_calls);
@@ -722,7 +743,7 @@ static void compute_default_fact_test(void) {
     CHECK(rp_shader_resolve_compute(&a) == 0 && a && compiler_calls == 3 && fact_matches_at("cs", 14, -1, "2d", 1) && !fact_matches_at("cs", 14, -1, "1d", 0),
           "CS slot naming a registered 2D texture takes the registered fact, not the default (calls=%d)", compiler_calls);
     fake_cs_success = 0; separate_fixture = 0; fake_reg_changes = 1;
-    memset(rp_S.ubo[5], 0, sizeof rp_S.ubo[5]); memset(rp_S.ssbo[5], 0, sizeof rp_S.ssbo[5]); memset(rp_S.tex[5], 0, sizeof rp_S.tex[5]);
+    clear_stage_ubos(5); memset(rp_S.ssbo[5], 0, sizeof rp_S.ssbo[5]); memset(rp_S.tex[5], 0, sizeof rp_S.tex[5]);
     rp_shader_reset();
 }
 // 句柄在计算阶段用户常量缓冲里的贴图（#1594 片 9，图形那条是片 4 的 graphics_ubo_handle_fact_test）：
@@ -738,7 +759,7 @@ static void compute_ubo_handle_fact_test(void) {
     compiler_calls = cs_loads = 0; captured[0] = last_red[0] = 0; reject_lines[0] = 0;
     bind_pools(100);
     memset(ubo_mem, 0, sizeof ubo_mem); ubo_mem[40] = 78;   // 池起点 0：句柄低 20 位就是贴图号；78 登记为 2D RGBA8
-    rp_S.ubo[5][3].addr = (uint64_t)(uintptr_t)ubo_mem; rp_S.ubo[5][3].size = sizeof ubo_mem;
+    bind_ubo(5, 3, (uint64_t)(uintptr_t)ubo_mem, sizeof ubo_mem);
     CHECK(rp_shader_resolve_compute(&a) == 0 && a && a->is_compute && compiler_calls == 2 && cs_loads == 1,
           "missing cs c6 handle fact is learned and compiled in the same dispatch: calls=%d loads=%d red=%s", compiler_calls, cs_loads, last_red);
     CHECK(!reject_lines[0], "a cs rejection that only taught a coordinate prints no program-key line (it recompiles at once): %s", reject_lines);
@@ -756,12 +777,12 @@ static void compute_ubo_handle_fact_test(void) {
     ubo_mem[40] = 79;   // 79 与 78 事实相同：回到第一份程序，不重编（按事实认，不按句柄认）
     CHECK(rp_shader_resolve_compute(&b) == 0 && b == a && compiler_calls == calls + 1, "same facts as 78 reuse the first program (calls=%d)", compiler_calls - calls);
     // 反例：句柄字读不到（槽长度盖不住第 40 字）→ 不给事实：请求与第一次缺事实那份逐字节相同，命中那份失败项，不编、不猜、不循环
-    rp_S.ubo[5][3].size = 40 * 4;
+    bind_ubo(5, 3, rp_S.ubo[5][3].addr, 40 * 4);
     const int before = compiler_calls; captured[0] = 0; nvn_unimpl_reset();
     CHECK(rp_shader_resolve_compute(&b) == -1 && compiler_calls == before && !captured[0], "unreadable cs handle word reuses the fact-less failure (calls=%d)", compiler_calls - before);
     CHECK(nvn_unimpl_count("shader", "ubo_handle_unreadable") >= 1, "unreadable cs handle word is reported by name, not skipped silently");
     // 换局清表：同样的输入要重新学（两次编译）
-    rp_shader_reset(); rp_S.ubo[5][3].size = sizeof ubo_mem; ubo_mem[40] = 78; compiler_calls = 0;
+    rp_shader_reset(); bind_ubo(5, 3, rp_S.ubo[5][3].addr, sizeof ubo_mem); ubo_mem[40] = 78; compiler_calls = 0;
     CHECK(rp_shader_resolve_compute(&b) == 0 && b && compiler_calls == 2, "session reset forgets learned cs coordinates (calls=%d)", compiler_calls);
     // 反例：编译器报的不是用户常量缓冲坐标（c2，cbufSlot 2）→ 不学、不重试，照旧 compute_compile_failed
     rp_shader_reset(); fake_cs_ubo_missing = 0; fake_cs_success = 0; compiler_calls = 0; nvn_unimpl_reset(); reject_lines[0] = 0;
@@ -774,7 +795,7 @@ static void compute_ubo_handle_fact_test(void) {
     CHECK(rp_shader_resolve_compute(&b) == -1 && !b && compiler_calls == 1 && nvn_unimpl_count("shader", "compute_compile_failed") == 1,
           "a missing fact for another stage is not learned by a compute dispatch (calls=%d)", compiler_calls);
     fake_compile_error = NULL; fake_cs_success = 0; separate_fixture = 0; fake_reg_changes = 1; fake_cs_ubo_missing = 0;
-    memset(rp_S.ubo[5], 0, sizeof rp_S.ubo[5]); memset(rp_S.ssbo[5], 0, sizeof rp_S.ssbo[5]); memset(rp_S.tex[5], 0, sizeof rp_S.tex[5]);
+    clear_stage_ubos(5); memset(rp_S.ssbo[5], 0, sizeof rp_S.ssbo[5]); memset(rp_S.tex[5], 0, sizeof rp_S.tex[5]);
     rp_shader_reset();
 }
 // 图形与计算共用的快表（#1146）：一帧里依次访问落在同一个旧桶（桶号低 9 位相同）的 5 个键。
@@ -839,7 +860,7 @@ static int emit_real_request(const char *profile_path, const char *closure, cons
     if (execute_nowindow_pair || tbuf == 2 || tbuf == 3 || tbuf == 7 || tbuf == 9) { fake_compile_file = output; fake_gs_success = 1; nvn_unimpl_reset(); memset(gs_loads, 0, sizeof gs_loads); }
     else capture_output = output;
     if (tbuf == 4) rp_S.tex[0][0] = 99;
-    if (tbuf == 6) rp_S.ubo[5][15].size = 16;
+    if (tbuf == 6) bind_ubo(5, 15, rp_S.ubo[5][15].addr, 16);
     compiler_calls = 0;
     struct rp_shader_req q = {0}; q.prim = 0; q.rt_count = 1; q.rt_format[0] = NVN_FORMAT_RGBA8;
     if (tbuf == 5) { q.rt_count=2; q.rt_format[1]=NVN_FORMAT_RGBA8; }
@@ -865,7 +886,7 @@ static int emit_real_request(const char *profile_path, const char *closure, cons
         rp_S.tex[0][0] = 99;
         CHECK(!rp_shader_resolve(&q, &prog) && prog == first && compiler_calls == 1,
               "real compiler dependency trace permits unused texture reuse");
-        rp_S.ubo[0][15].size = 16;
+        bind_ubo(0, 15, rp_S.ubo[0][15].addr, 16);
         CHECK(!rp_shader_resolve(&q, &prog) && prog != first && compiler_calls == 2,
               "real compiler active-stage UBO mask remains strict without dependency queries");
         fprintf(stderr, "real compiler dependency reuse: checks=%d failures=%d\n", checks, failures);
@@ -935,6 +956,54 @@ static int emit_compute_request(const char *profile_path, const char *closure, c
     return !(rc == -1 && compiler_calls == 1 && failures == 0);
 }
 
+static void fixed_compile_facts_test(void) {
+    rp_state_reset();
+    CHECK(!rp_S.dual_blend_slots, "reset clears dual blend facts");
+    for (unsigned st = 0; st < 6; st++) {
+        const unsigned slot = 15 - st;
+        CHECK(!rp_S.ubo_slots[st], "reset clears UBO facts stage %u", st);
+        bind_ubo(st, slot, 0x1000, 32);
+        CHECK(rp_S.ubo_slots[st] == (1u << slot), "occupied UBO before resolve stage %u slot %u", st, slot);
+        bind_ubo(st, slot, 0x2000, 64);
+        bind_ubo(st, 0, 0, 4);   // 占用看大小；地址的适用性由消费方判定。
+        CHECK(rp_S.ubo_slots[st] == ((1u << slot) | 1u), "UBO rebind and second slot stage %u", st);
+        bind_ubo(st, slot, 0x2000, 0);
+        CHECK(rp_S.ubo_slots[st] == 1u, "unbinding a slot preserves the other one stage %u", st);
+    }
+    p_bind_buf storage = {.stage = 1, .index = 7, .addr = 0x3000, .size = 64};
+    rp_state_op(OP_BIND_SSBO, &storage, sizeof storage + 8);
+    CHECK(rp_S.ubo_slots[1] == 1, "SSBO leaves UBO occupancy alone");
+    NVNbufferRange range = {.address = 0x4000, .size = 64};
+    p_bind_buf defer = {.stage = 4 | BIND_BUF_DEFER, .index = 12, .addr = (uintptr_t)&range};
+    rp_state_op(OP_BIND_UBO, &defer, sizeof defer + 8);
+    CHECK(rp_S.ubo_slots[4] == 0x1001, "deferred UBO uses resolved size");
+    range.size = 0;
+    rp_state_op(OP_BIND_UBO, &defer, sizeof defer + 8);
+    CHECK(rp_S.ubo_slots[4] == 1, "same deferred command observes new size");
+    for (unsigned i = 0; i < 8; ++i) {
+        blend_st b = rp_S.blend[i];
+        switch (i % 4) {
+        case 0: b.src_rgb = NVN_BLEND_FUNC_SRC1_COLOR; break;
+        case 1: b.dst_rgb = NVN_BLEND_FUNC_ONE_MINUS_SRC1_COLOR; break;
+        case 2: b.src_a = NVN_BLEND_FUNC_SRC1_ALPHA; break;
+        case 3: b.dst_a = NVN_BLEND_FUNC_ONE_MINUS_SRC1_ALPHA; break;
+        }
+        bind_blend(b);
+        CHECK(rp_S.dual_blend_slots == (1u << (i + 1)) - 1, "dual blend slot %u before resolve", i);
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        bind_blend((blend_st){.target = i, .src_rgb = NVN_BLEND_FUNC_ONE});
+        CHECK(rp_S.dual_blend_slots == (0xffu & ~((1u << (i + 1)) - 1)), "clearing dual blend slot %u", i);
+    }
+    bind_src_rgb(NVN_BLEND_FUNC_SRC1_COLOR);
+    rp_dirty_all();
+    CHECK(rp_S.dual_blend_slots == 1 && rp_S.ubo_slots[4] == 1, "new command segment preserves compile facts");
+    rp_state_reset();
+    CHECK(!rp_S.dual_blend_slots, "session reset removes old second-source slot");
+    for (unsigned st = 0; st < 6; ++st)
+        CHECK(!rp_S.ubo_slots[st], "session reset removes old UBO occupancy");
+}
+
 static void graphics_fact_reuse_test(void) {
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
     uint8_t keys[3][8]; for (unsigned st = 0; st < 3; st++) gs_source(st, 0, keys[st]);
@@ -956,10 +1025,18 @@ static void graphics_fact_reuse_test(void) {
     CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 2, "queried texture format changes recompile");
     rp_S.tex[1][1] = 77;
     CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 3, "queried c2 fallback texture changes recompile");
-    rp_S.ubo[0][15].size = 16;
+    bind_ubo(0, 15, rp_S.ubo[0][15].addr, 16);
     CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 4, "active UBO change still recompiles under fact reuse");
-    rp_S.ubo[1][15].size = 16;
+    bind_ubo(1, 15, rp_S.ubo[1][15].addr, 16);
     CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 5, "unqueried active-stage UBO mask remains strict");
+    uint32_t words[2][4] = {{0}};
+    const struct rp_prog *before_address_changes = p;
+    int mismatches = 0;
+    for (unsigned i = 0; i < 128; ++i) {
+        bind_ubo(0, 15, (uintptr_t)words[i % 2], sizeof words[0]);
+        if (rp_shader_resolve(&q, &p) || p != before_address_changes) ++mismatches;
+    }
+    CHECK(!mismatches && compiler_calls == 5, "128 same-occupancy address changes reuse exact program");
     q.rt_count = 1; q.rt_format[0] = NVN_FORMAT_RGBA8;
     CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 5, "attachment count alone does not split shader identity");
     q.rt_format[0] = NVN_FORMAT_R32UI;
@@ -992,7 +1069,7 @@ static void graphics_fact_reuse_test(void) {
     STRICT_GFX("alpha reference", rp_S.alpha_ref=0.5f);
     STRICT_GFX("alpha coverage", rp_S.ms.a2c=1);
     STRICT_GFX("alpha coverage dither", rp_S.ms.a2c_dither=1);
-    STRICT_GFX("dual source", rp_S.blend[0].src_rgb=0x10);
+    STRICT_GFX("dual source", bind_src_rgb(NVN_BLEND_FUNC_SRC1_COLOR));
     STRICT_GFX("vertex numeric type", rp_S.nattr=1; rp_S.attr[0].fmt=NVN_FORMAT_R32UI);
     STRICT_GFX("output numeric type", q.rt_format[0]=NVN_FORMAT_RGBA8);
 #undef STRICT_GFX
@@ -1059,7 +1136,7 @@ static void fact_wide_begin(int pair, int dep_extra, uint64_t serial) {
 }
 static void fact_wide_end(void) {
     fake_gs_success = fake_gs_fact_deps = fake_gs_dep_extra = fake_gs_result_mode = 0; fake_ubo_missing = 0;
-    separate_fixture = 0; fake_reg_changes = 1; memset(&rp_S.ubo[1][0], 0, sizeof rp_S.ubo[1][0]);
+    separate_fixture = 0; fake_reg_changes = 1; bind_ubo(1, 0, 0, 0);
     rp_shader_reset(); rp_state_reset();
 }
 // 「程序累计」行里的「事实复用 命中 N」：新身份被已编程序接走的次数（没有这段文字 = ~0）
@@ -1157,7 +1234,7 @@ static void graphics_fact_wide_test(void) {
     // 8) 句柄在用户常量缓冲里的贴图（#999 第 4 片学来的事实，c3）仍走完整身份
     fact_wide_begin(1, 1, 968); fake_ubo_missing = 1;
     memset(ubo_mem, 0, sizeof ubo_mem); ubo_mem[92] = 78;
-    rp_S.ubo[1][0].addr = (uint64_t)(uintptr_t)ubo_mem; rp_S.ubo[1][0].size = sizeof ubo_mem;
+    bind_ubo(1, 0, (uint64_t)(uintptr_t)ubo_mem, sizeof ubo_mem);
     CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 2, "fact wide: UBO handle fact is learned and compiled in one draw (calls=%d)", compiler_calls);
     rp_S.tex[0][2] = 77;
     CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 3, "fact wide: a UBO-learned fact keeps the exact identity path (calls=%d)", compiler_calls);
@@ -1600,7 +1677,7 @@ static void graphics_ubo_handle_fact_test(void) {
     bind_pools(100); separate_fixture = 1; fake_reg_changes = 0;
     fake_gs_success = 1; fake_gs_result_mode = 1; fake_ubo_missing = 1;
     memset(ubo_mem, 0, sizeof ubo_mem); ubo_mem[92] = 78;   // 池起点 0：句柄低 20 位就是贴图号
-    rp_S.ubo[1][0].addr = (uint64_t)(uintptr_t)ubo_mem; rp_S.ubo[1][0].size = sizeof ubo_mem;
+    bind_ubo(1, 0, (uint64_t)(uintptr_t)ubo_mem, sizeof ubo_mem);
     struct rp_shader_req q = {0}; q.prim = 4; const struct rp_prog *p = NULL;
     compiler_calls = 0; nvn_unimpl_reset(); reject_lines[0] = 0;
     CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 2, "missing c3 handle fact is learned and compiled in the same draw: calls=%d", compiler_calls);
@@ -1615,12 +1692,12 @@ static void graphics_ubo_handle_fact_test(void) {
     ubo_mem[92] = 79;   // 79 与 78 事实相同：回到第一份程序，不重编
     CHECK(!rp_shader_resolve(&q, &p) && p == first && compiler_calls == 3, "same facts as 78 reuse the first program (calls=%d)", compiler_calls);
     // 反例：句柄字读不到（槽长度不够盖住第 92 字）→ 不给事实：请求与第一次缺事实那份逐字节相同，命中那份失败项，不编、不猜、不循环
-    rp_S.ubo[1][0].size = 92 * 4;
+    bind_ubo(1, 0, rp_S.ubo[1][0].addr, 92 * 4);
     int before = compiler_calls; captured[0] = 0;
     CHECK(rp_shader_resolve(&q, &p) == -1 && compiler_calls == before && !captured[0], "unreadable handle word reuses the fact-less failure (calls=%d)", compiler_calls - before);
     CHECK(nvn_unimpl_count("shader", "ubo_handle_unreadable") >= 1, "unreadable handle word is reported by name, not skipped silently");
     // 换局清表：同样的输入要重新学（两次编译）
-    rp_shader_reset(); rp_S.ubo[1][0].size = sizeof ubo_mem; ubo_mem[92] = 78; compiler_calls = 0;
+    rp_shader_reset(); bind_ubo(1, 0, rp_S.ubo[1][0].addr, sizeof ubo_mem); ubo_mem[92] = 78; compiler_calls = 0;
     CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 2, "session reset forgets learned coordinates (calls=%d)", compiler_calls);
     // 片 4（#1594）：句柄字指向没登记的贴图号。Ryujinx GetForBinding / GetTextureDescriptor 取到默认描述符、整笔照画，事实同组合槽
     //   （默认事实只此一份，texture_facts.c），不再是 ubo_handle_no_texture 红行、不再整笔 program_unresolved。
@@ -1654,17 +1731,17 @@ static void graphics_ubo_handle_fact_test(void) {
         CHECK(!rp_shader_resolve(&q, &p) && p == reg && compiler_calls == calls0 + 1 && rp_shader_ubo_default_fact_count() == cnt1,
               "registered id is untouched and not counted (calls=%d)", compiler_calls - calls0);
         // 反例：读不到句柄字仍是「没有事实」（物理上读不到），不当成默认事实去猜；读得到的池外号之后仍编得出，不被那份失败项挡住
-        rp_S.ubo[1][0].size = 92 * 4; ubo_mem[92] = 0xFFFFF;
+        bind_ubo(1, 0, rp_S.ubo[1][0].addr, 92 * 4); ubo_mem[92] = 0xFFFFF;
         nvn_unimpl_reset();
         CHECK(rp_shader_resolve(&q, &p) == -1 && nvn_unimpl_count("shader", "ubo_handle_unreadable") >= 1 && rp_shader_ubo_default_fact_count() == cnt1,
               "unreadable word is still fact-less and not counted as a default fact");
-        rp_S.ubo[1][0].size = sizeof ubo_mem;
+        bind_ubo(1, 0, rp_S.ubo[1][0].addr, sizeof ubo_mem);
         CHECK(!rp_shader_resolve(&q, &p) && p == beyond, "readable again with an out-of-pool id: back to the default-fact program, not the stale fact-less failure");
         // 换局：计数与首行重来
         rp_shader_reset(); ubo_default_lines = 0; ubo_mem[92] = 0xFFFFF;
         CHECK(rp_shader_ubo_default_fact_count() == 0, "session reset clears the default-fact counter");
         CHECK(!rp_shader_resolve(&q, &p) && p && ubo_default_lines == 1 && rp_shader_ubo_default_fact_count() >= 1, "next session prints its own first line (lines=%d)", ubo_default_lines);
-        ubo_mem[92] = 78; rp_shader_reset(); rp_S.ubo[1][0].size = sizeof ubo_mem; compiler_calls = 0;
+        ubo_mem[92] = 78; rp_shader_reset(); bind_ubo(1, 0, rp_S.ubo[1][0].addr, sizeof ubo_mem); compiler_calls = 0;
     }
     // 反例：c2 / 组合槽坐标的缺事实不进这张表（不当成用户常量缓冲去读）
     rp_shader_reset(); fake_ubo_missing = 0; fake_gs_success = 0; compiler_calls = 0;
@@ -1676,7 +1753,7 @@ static void graphics_ubo_handle_fact_test(void) {
             "a rejection nothing can be learned from prints its program key (requestId %s): %s", rid, reject_lines); }
     CHECK(nvn_unimpl_count("shader", "compile_failed") == 1, "a rejection nothing can be learned from is still reported as compile_failed (count=%llu)", (unsigned long long)nvn_unimpl_count("shader", "compile_failed"));
     fake_compile_error = NULL; fake_gs_result_mode = 0; separate_fixture = 0; fake_reg_changes = 1;
-    memset(&rp_S.ubo[1][0], 0, sizeof rp_S.ubo[1][0]);
+    bind_ubo(1, 0, 0, 0);
     rp_shader_reset(); rp_state_reset();
 }
 
@@ -1697,12 +1774,12 @@ static void graphics_active_ubo_test(void) {
         struct rp_shader_req q = {0}; q.prim = 4; const struct rp_prog *p = NULL;
         rp_shader_resolve(&q, &p); CHECK(compiler_calls == 1, "initial graphics compiler attempt");
         for (unsigned st = nst; st < 6; st++) {
-            rp_S.ubo[st][15].size = 16;
+            bind_ubo(st, 15, rp_S.ubo[st][15].addr, 16);
             rp_shader_resolve(&q, &p);
             CHECK(compiler_calls == 1, "inactive stage UBO keeps graphics identity: stages=%u changed=%u calls=%d", nst, st, compiler_calls);
         }
         for (unsigned st = 0; st < nst; st++) {
-            int before = compiler_calls; rp_S.ubo[st][15].size = 16;
+            int before = compiler_calls; bind_ubo(st, 15, rp_S.ubo[st][15].addr, 16);
             rp_shader_resolve(&q, &p);
             CHECK(compiler_calls == before + 1, "active high UBO changes identity: stages=%u changed=%u", nst, st);
             char expected[64]; snprintf(expected, sizeof expected, "\"constantBufferUse\":%u", 1u << 18);
@@ -2373,7 +2450,7 @@ static int cs_libpack_test(void) {
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
     source(); fake_cs_success = 1; compiler_calls = cs_loads = 0; captured[0] = last_red[0] = 0;
     bind_pools(100);
-    rp_S.ubo[5][0].addr = 0x1000; rp_S.ubo[5][0].size = 64;
+    bind_ubo(5, 0, 0x1000, 64);
     rp_S.ssbo[5][0].addr = 0x10000; rp_S.ssbo[5][0].size = 256;   // 16 对齐（夹具 storage_buffer_offset_alignment=16）
     char root[256], dir[600];
     snprintf(root, sizeof root, "%s/nvk_cs_libpack.XXXXXX", getenv("TMPDIR") && *getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
@@ -2611,8 +2688,8 @@ static void gc_alpha_on(void) { rp_S.color.alpha_func = 2; }
 static void gc_alpha_off(void) { rp_S.color.alpha_func = gate_alpha0; }
 static void gc_a2c_on(void) { rp_S.ms.a2c = 1; }
 static void gc_a2c_off(void) { rp_S.ms.a2c = 0; }
-static void gc_dual_on(void) { rp_S.blend[0].src_rgb = 0x10; }
-static void gc_dual_off(void) { rp_S.blend[0].src_rgb = gate_src0; }
+static void gc_dual_on(void) { bind_src_rgb(NVN_BLEND_FUNC_SRC1_COLOR); }
+static void gc_dual_off(void) { bind_src_rgb(gate_src0); }
 static void gc_ssbo_set(unsigned st, unsigned slot, uint64_t addr) { rp_S.ssbo[st][slot].addr = addr; rp_S.ssbo[st][slot].size = addr ? 16 : 0; }   // 夹具 storage_buffer_offset_alignment = 16：0x…0 对齐，0x…1 非对齐
 static void gc_ssbo_on(void) { gc_ssbo_set(1, 0, 0x10001); }   // 片元段槽 0 绑了非对齐地址；基准程序一个存储槽也不用（旧口径下这就足以挡住库）
 static void gc_ssbo_off(void) { gc_ssbo_set(1, 0, 0); }
@@ -2856,6 +2933,12 @@ static int lp_gate_test(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--fixed-facts")) {
+        fixed_compile_facts_test();
+        graphics_fact_reuse_test();
+        printf("fixed compile facts: %d checks, %d failures\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--tess-request")) return tess_request_test(NULL, NULL, NULL, 0);
     if (argc == 5 && (!strcmp(argv[1], "--emit-tess") || !strcmp(argv[1], "--execute-tess")))
         return tess_request_test(argv[2], argv[3], argv[4], !strcmp(argv[1], "--execute-tess"));
@@ -2952,6 +3035,7 @@ int main(int argc, char **argv) {
     }
     if (argc != 1) return 2;
     fixture_fact_wide = 1;   // 本进程其余用例都在「放宽开」下跑（开 / 关 / 缺省三档各有单独进程）
+    fixed_compile_facts_test();
     graphics_fact_reuse_test();
     graphics_fact_array_length_test();
     graphics_fact_wide_test();
