@@ -635,6 +635,8 @@ struct nvn_gpu_vk {
     int float_blend_nan_guard;
     int half_store_rewrite;   // 三维半浮点存储要改写（设备把有限上溢写成无穷）；-1 = 这个会话还没自测（half_store_rewrite_needed）
     struct nvn_gpu_pipe_s *pipes;
+    struct nvn_gpu_pipe_s *recent_graphics_pipe;   // g_mu 保护；管线表持有到会话关闭。
+    uint64_t recent_graphics_hits;
     uint64_t stats[STAT_N];
     struct vk_land_slot land_slots[3];
     int land_readback, land_auto;
@@ -3076,6 +3078,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     cold_guard_close();
     struct nvn_gpu_pipe_s *p = g.pipes;
     g.pipes = NULL;
+    g.recent_graphics_pipe = NULL;
     free(g_pipe_ht); g_pipe_ht = NULL; g_pipe_ht_n = 0; g_pipe_cnt = 0;
     memset(g_cpipe_ht, 0, sizeof g_cpipe_ht);
     while (p) {
@@ -4859,7 +4862,14 @@ static inline uint64_t pipe_mix(uint64_t h, const void *p, size_t n) {
     if (n) { uint64_t w = 0; memcpy(&w, b, n); h = (h ^ w) * 0xff51afd7ed558ccdull; h ^= h >> 32; }
     return h;
 }
+#ifdef S2A_PIPE_RECENT_TEST
+static _Thread_local uint64_t *t_count_pipe_hash;
+void nvn_vk_test_count_pipe_hash(uint64_t *counter) { t_count_pipe_hash = counter; }
+#endif
 static uint32_t pipe_hash(const nvn_gpu_pipe_desc *d) {
+#ifdef S2A_PIPE_RECENT_TEST
+    if (t_count_pipe_hash) ++*t_count_pipe_hash;
+#endif
     uint64_t h = 0x9e3779b97f4a7c15ull;
     uintptr_t sh[5]; for (int i = 0; i < 5; i++) sh[i] = (uintptr_t)d->st[i].sh;
     h = pipe_mix(h, sh, sizeof sh);
@@ -4909,7 +4919,7 @@ static void pipe_ht_add(struct nvn_gpu_pipe_s *p) {
 }
 
 static int same_pipe_desc(const nvn_gpu_pipe_desc *a, const nvn_gpu_pipe_desc *b) {
-    if (a->prim != b->prim || a->patch_size != b->patch_size || a->dfmt != b->dfmt || a->sfmt != b->sfmt ||
+    if (memcmp(&a->chmask, &b->chmask, sizeof a->chmask) || a->prim != b->prim || a->patch_size != b->patch_size || a->dfmt != b->dfmt || a->sfmt != b->sfmt ||
         a->samples != b->samples || a->rast_discard != b->rast_discard || a->clip_neg1 != b->clip_neg1 ||
         eff_restart(a) != eff_restart(b))
         return 0;
@@ -4920,7 +4930,6 @@ static int same_pipe_desc(const nvn_gpu_pipe_desc *a, const nvn_gpu_pipe_desc *b
     return memcmp(a->lmap, b->lmap, sizeof a->lmap) == 0 &&
            memcmp(a->blend, b->blend, sizeof a->blend) == 0 &&
            memcmp(&a->color, &b->color, sizeof a->color) == 0 &&
-           memcmp(&a->chmask, &b->chmask, sizeof a->chmask) == 0 &&
            memcmp(&a->ms, &b->ms, sizeof a->ms) == 0 &&
            memcmp(a->attr, b->attr, sizeof a->attr) == 0 &&
            memcmp(a->stream, b->stream, sizeof a->stream) == 0 &&
@@ -5077,9 +5086,13 @@ enum nvk_pipe_feedback_mode nvn_vk_pipe_creation_stats(struct nvk_pipe_creation_
 uint64_t nvn_gpu_pipe_warm_tag(nvn_gpu_pipe p) { return p ? __atomic_load_n(&((struct nvn_gpu_pipe_s *)p)->warm_tag, __ATOMIC_RELAXED) : 0; }
 void nvn_gpu_pipe_warm_tag_set(nvn_gpu_pipe p, uint64_t tag) { if (p) __atomic_store_n(&((struct nvn_gpu_pipe_s *)p)->warm_tag, tag, __ATOMIC_RELAXED); }
 
-// 缓存里按配方找一条图形管线（调用方持 g_mu）。散列只取描述里一部分字段（都是 same_pipe_desc 比的），
-// 相等与否仍由 same_pipe_desc 定。
+// 调用方持 g_mu。最近使用项和散列桶命中使用同一份配方判等。
 static struct nvn_gpu_pipe_s *pipe_find_locked(const nvn_gpu_pipe_desc *d) {
+    struct nvn_gpu_pipe_s *recent = g.recent_graphics_pipe;
+    if (recent && same_pipe_desc(&recent->key, d)) {
+        g.recent_graphics_hits++;
+        return recent;
+    }
     const uint32_t ph = pipe_hash(d);
     const int walk_all = !g_pipe_ht_n || (g_pipe_ht_test & 1);   // 表建不出来（内存不够）时退回整表逐条比：慢，答案不变
     // 计时只在 nvk_gputime 开着才取（#1130）。开关值 g_draw_tm 由绘制入口 / 每 300 帧的读数块刷新，这里只读
@@ -5093,6 +5106,7 @@ static struct nvn_gpu_pipe_s *pipe_find_locked(const nvn_gpu_pipe_desc *d) {
             if (g_draw_tm) { struct timespec lk1; clock_gettime(CLOCK_MONOTONIC, &lk1);   // 诊断读数：查找这一段用了多久、走了多少条、逐字段比了多少条
               __atomic_fetch_add(&g_pl_ns, (uint64_t)(lk1.tv_sec - lk0.tv_sec) * 1000000000ull + (uint64_t)lk1.tv_nsec - (uint64_t)lk0.tv_nsec, __ATOMIC_RELAXED); }
             __atomic_fetch_add(&g_pl_n, 1, __ATOMIC_RELAXED); __atomic_fetch_add(&g_pl_steps, steps, __ATOMIC_RELAXED); __atomic_fetch_add(&g_pl_cmp, cmp, __ATOMIC_RELAXED);
+            g.recent_graphics_pipe = q;
             return q;
         }
     }
@@ -5874,6 +5888,7 @@ static void install_link(void *ctx, void *fresh) {
     g.pipes = p;
     p->hash = pipe_hash(&p->key);
     pipe_ht_add(p);
+    g.recent_graphics_pipe = p;
     if (t_warm_scope) {   // 预热线程建的：打 warm 标记，等真实 draw 第一次命中
         p->warm = 1;
         __atomic_fetch_add(&g_warm_created, 1, __ATOMIC_RELAXED);
@@ -10908,6 +10923,7 @@ void nvn_gpu_vk_test_close_pipe_only(void) {
     g_open = 0;   // 之后 nvn_gpu_pipe_get / nvn_gpu_shader_load 入口按「会话关闭」拒收
     struct nvn_gpu_pipe_s *p = g.pipes;
     g.pipes = NULL;
+    g.recent_graphics_pipe = NULL;
     if (g_pipe_ht) memset(g_pipe_ht, 0, g_pipe_ht_n * sizeof *g_pipe_ht);
     memset(g_cpipe_ht, 0, sizeof g_cpipe_ht);
     struct nvn_gpu_shader_s *sh = g.shaders;

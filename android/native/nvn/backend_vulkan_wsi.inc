@@ -866,9 +866,13 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
               t[0] / 300.0, t[1] / 300.0, t[2] / 300.0, t[3] / 300.0, t[4] / 300.0, t[5] / 300.0, t[6] / 300.0, t[7] / 300.0);
           nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b); }
         { uint64_t ns = __atomic_exchange_n(&g_pl_ns, 0, __ATOMIC_RELAXED), n = __atomic_exchange_n(&g_pl_n, 0, __ATOMIC_RELAXED), st = __atomic_exchange_n(&g_pl_steps, 0, __ATOMIC_RELAXED), cm = __atomic_exchange_n(&g_pl_cmp, 0, __ATOMIC_RELAXED);
-          pthread_mutex_lock(&g_mu); const unsigned htn = g_pipe_ht_n, htc = g_pipe_cnt; pthread_mutex_unlock(&g_mu);
-          snprintf(b, sizeof b, "取管线查找（每帧，近 300 帧）：%.1f 次、共 %.0f 微秒、每次走 %.1f 条（其中逐字段比 %.2f 条）；散列桶 %u 个、图形管线 %u 条",
-              n / 300.0, ns / 300.0 / 1000.0, n ? (double)st / (double)n : 0.0, n ? (double)cm / (double)n : 0.0, htn, htc);
+          pthread_mutex_lock(&g_mu);
+          const unsigned htn = g_pipe_ht_n, htc = g_pipe_cnt;
+          const uint64_t recent = g.recent_graphics_hits;
+          g.recent_graphics_hits = 0;
+          pthread_mutex_unlock(&g_mu);
+          snprintf(b, sizeof b, "取管线查找（每帧，近 300 帧）：%.1f 次、共 %.0f 微秒、每次走 %.1f 条（其中逐字段比 %.2f 条）；散列桶 %u 个、图形管线 %u 条（以上为桶内命中）；最近配方免散列 %.1f 次",
+              n / 300.0, ns / 300.0 / 1000.0, n ? (double)st / (double)n : 0.0, n ? (double)cm / (double)n : 0.0, htn, htc, recent / 300.0);
           nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b); }
         { uint64_t dn = __atomic_exchange_n(&g_dv_n, 0, __ATOMIC_RELAXED), dt = __atomic_exchange_n(&g_dv_ns[0], 0, __ATOMIC_RELAXED), dl = __atomic_exchange_n(&g_dv_ns[1], 0, __ATOMIC_RELAXED);
           uint64_t gn = __atomic_exchange_n(&g_gmu_n, 0, __ATOMIC_RELAXED), gw = __atomic_exchange_n(&g_gmu_wait_n, 0, __ATOMIC_RELAXED), gwn = __atomic_exchange_n(&g_gmu_wait_ns, 0, __ATOMIC_RELAXED);

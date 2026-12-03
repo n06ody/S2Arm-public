@@ -10751,8 +10751,89 @@ static void c205_pipe_noht(const char *dir) {
     CHECK(nvn_vk_dbg_pipe_stat(0) == 0 && nvn_vk_dbg_pipe_stat(1) == 60, "C205 退路二：桶数期望 0、管线数 60 → 桶 %llu、管线 %llu", (unsigned long long)nvn_vk_dbg_pipe_stat(0), (unsigned long long)nvn_vk_dbg_pipe_stat(1));
     nvn_gpu_shader_release(vs); nvn_gpu_shader_release(fs); free(vm); free(fm);
 }
+#ifdef S2A_PIPE_RECENT_TEST
+void nvn_vk_test_count_pipe_hash(uint64_t *counter);
+
+static void c205_recent(const char *dir) {
+    nvn_gpu_err e = {0};
+    if (!open_backend()) { CHECK(0, "C205 recent open"); return; }
+    nvn_gpu_shader vs = NULL, fs = NULL;
+    void *vm = NULL, *fm = NULL;
+    nvn_gpu_pipe_desc recipes[2];
+    nvn_gpu_pipe pipes[2] = {0}, result = NULL;
+    if (!load_shader_pair(dir, "tri3.vert", "solid_green.frag", NULL, NULL, &vs, &fs, &vm, &fm)) {
+        CHECK(0, "C205 recent shaders"); goto done;
+    }
+    fill_gpipe_desc(&recipes[0], vs, fs, 0);
+    recipes[0].stream[0].stride = 8 * sizeof(float);
+    recipes[1] = recipes[0];
+    recipes[1].chmask.mask = 0xd;   // 只关绿色写入，仍是不同的合法管线。
+    for (int i = 0; i < 2; ++i) {
+        CHECK(!nvn_gpu_pipe_lookup(&recipes[i], &result), "C205 recent cold recipe %d", i);
+        if (!OK(nvn_gpu_pipe_get(&recipes[i], NVN_GPU_PIPE_SYNC, &pipes[i], &e)) || !pipes[i]) {
+            CHECK(0, "C205 recent create %d: %s", i, e.why); goto done;
+        }
+    }
+    CHECK(pipes[0] != pipes[1], "C205 recent distinct objects");
+    CHECK(nvn_gpu_pipe_lookup(&recipes[0], &result) && result == pipes[0], "C205 recent prime");
+    nvn_gpu_pipe_desc changed = recipes[0];
+    changed.stream[0].stride += 4;
+    CHECK(!nvn_gpu_pipe_lookup(&changed, &result), "C205 recent vertex stride miss");
+    changed = recipes[0];
+    changed.cfmt[0] = NVN_FORMAT_RGBA16F;
+    CHECK(!nvn_gpu_pipe_lookup(&changed, &result), "C205 recent attachment format miss");
+    changed = recipes[0];
+    changed.st[0].nspec = 1;
+    CHECK(!nvn_gpu_pipe_lookup(&changed, &result), "C205 recent specialization miss");
+    uint64_t hashes = 0;
+    int wrong = 0;
+    nvn_vk_test_count_pipe_hash(&hashes);
+    for (int i = 0; i < 64; ++i)
+        if (!OK(nvn_gpu_pipe_get(&recipes[0], NVN_GPU_PIPE_SYNC, &result, &e)) || result != pipes[0]) ++wrong;
+    nvn_vk_test_count_pipe_hash(NULL);
+    CHECK(wrong == 0 && hashes == 0, "C205 recent identical gets: wrong=%d full hashes=%llu expected=0/64", wrong, (unsigned long long)hashes);
+
+    // 每种输入五轮，各量完整 get 的线程 CPU，计数探针在计时前关闭。
+    printf("C205 recent identical gets=64 full hashes=%llu wrong=%d\n", (unsigned long long)hashes, wrong);
+    const int batch[] = {32768, 1, 8};
+    for (int trial = 0; trial < 5; ++trial) {
+        for (int k = 0; k < 3; ++k) {
+            int group = batch[(k + trial) % 3];
+            struct timespec start, end;
+            clock_gettime(CLOCK_THREAD_CPUTIME_ID, &start);
+            for (int i = 0; i < 32768; ++i) {
+                int r = (i / group) & 1;
+                if (!OK(nvn_gpu_pipe_get(&recipes[r], NVN_GPU_PIPE_SYNC, &result, &e)) || result != pipes[r]) ++wrong;
+            }
+            clock_gettime(CLOCK_THREAD_CPUTIME_ID, &end);
+            const double ns = (end.tv_sec - start.tv_sec) * 1e9 + end.tv_nsec - start.tv_nsec;
+            printf("C205 recent CPU batch=%d trial=%d ns/get=%.1f\n", group, trial, ns / 32768);
+        }
+    }
+    CHECK(!wrong, "C205 recent warmed handles wrong=%d", wrong);
+    const float clear[4] = {0, 0, 0, 1};
+    const float verts[4][8] = {{-1,-1,0,1}, {3,-1,0,1}, {-1,3,0,1}, {0,0,0,1}};
+    uint8_t pixels[64 * 64 * 4] = {0};
+    for (unsigned i = 0; i < 3; ++i) {
+        const unsigned r = i == 2;
+        CHECK(nvn_gpu_pipe_lookup(&recipes[r], &result) && result == pipes[r], "C205 recent segment %u lookup", i);
+        blend_draw(result, clear, verts, NULL, pixels, i + 1);
+        expect_rect(pixels, 0, 0, 64, 64, 0, r ? 0 : 255, 0, "C205 recent fresh segment");
+    }
+done:
+    if (vs) nvn_gpu_shader_release(vs);
+    if (fs) nvn_gpu_shader_release(fs);
+    free(vm); free(fm);
+    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "C205 recent close: %s", e.why);
+    CHECK(nvn_gpu_pipe_get(NULL, NVN_GPU_PIPE_SYNC, &result, &e).code == NVN_GPU_E_STOPPED, "C205 recent stopped get");
+}
+#endif
+
 // 四个会话：缺省（建 2500 条）、起始 16 桶多次翻倍、增长时分配失败、散列表建不出来；各自一个会话（管线表是会话级的）
 static void c205_all(const char *dir) {
+#ifdef S2A_PIPE_RECENT_TEST
+    c205_recent(dir);
+#endif
     nvn_gpu_err e = {0};
     if (!open_backend()) { CHECK(0, "C205 open"); return; }
     c205_pipe_ht(dir);
@@ -11634,6 +11715,16 @@ int main(int argc, char **argv) {
         printf("SKIP? 建 Vulkan 设备失败：%s\n", why);
         return 2;   // 不静默跳过：run.sh 把 2 当红
     }
+#ifdef S2A_PIPE_RECENT_TEST
+    if (argc > 2 && !strcmp(argv[2], "--pipe-recent")) {
+        g_desc.host_device = &g_dev;
+        g_desc.app_label = "recent-pipe";
+        c205_recent(argv[1]);
+        s2a_vk_device_destroy(&g_dev, 1);
+        printf("C205 recent failures=%d\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+#endif
     if (argc > 5 && !strcmp(argv[2], "--c89-child")) return c89_child_main(argv);   // C89 里被 SIGKILL 的那一局：由 c89_midrun_save 起
     printf("device: %s (%s)\n", g_dev.properties.deviceName, g_dev.driver_name);
 #ifdef S2A_BACKEND_PIPE_CALL_TEST
