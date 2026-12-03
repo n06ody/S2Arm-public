@@ -8939,6 +8939,153 @@ static void t_graphics_cbuf_prep_before_pass(void) {
 }
 
 
+#ifdef S2A_TEST_DRAW_LAYOUT
+static unsigned g_layout_count[3], g_layout_order[3][40];
+static int g_layout_tracking;
+void rp_test_draw_layout_visit(unsigned kind, unsigned stage, unsigned ent) {
+    if (!g_layout_tracking) return;
+    unsigned i = g_layout_count[kind]++;
+    if (i < 40) g_layout_order[kind][i] = stage * RP_PROG_ENT_MAX + ent;
+}
+
+static void layout_bind_buffer(stream *s, unsigned op, unsigned stage, uint64_t addr) {
+    p_bind_buf *b = put(s, op, sizeof *b);
+    *b = (p_bind_buf){.stage = stage, .addr = addr, .size = 64};
+}
+
+static void t_draw_layout(int indexed) {
+    pass_fresh();
+    g_gdraws = g_resolve_rc = g_bind_outside = g_draw_outside = 0;
+    g_caps_extra = NVN_GPU_CAP_GEOMETRY | NVN_GPU_CAP_TESSELLATION;
+    g_caps_max_patch = 32;
+    memset(g_pmem, 0, sizeof g_pmem);
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+    memset(g_pmem + 3 * PG, 0x55, 64);
+    const uint32_t handle = 7u | 3u << 20;
+    memcpy(g_pmem + 2 * PG, &handle, sizeof handle);
+    uint64_t pool_key = 0;
+    CHECK(rp_buf_gpu_write_note(base + 4 * PG, 64, &pool_key) != 0);
+
+    prog_t program = {.magic = MAGIC('P','R','O','G'), .serial = 2205, .nstage = 5};
+    g_snap_prog = &program;
+    g_snap_ok = 0x1f;
+    memset(g_snap_keys, 0, sizeof g_snap_keys);
+    for (unsigned st = 0; st < RP_PROG_STAGES; st++) {
+        g_snap_stage[st] = (uint8_t)st;
+        g_snap_keys[st][0] = (uint8_t)(st + 1);
+    }
+    stream s = {0};
+    q_env(&s);
+    g_qrt = mk_tex(91, 0, NVN_FORMAT_RGBA8, 1, 1, 1, 0);
+    tex_t source = mk_tex(2206, 0x4000, NVN_FORMAT_RGBA8, 1, 1, 1, 0);
+    samp_par sampler = {.ws = 5};
+    nvn_be_reg_tex(7, &source, NULL);
+    nvn_be_reg_samp(3, &sampler);
+    put_set_rt(&s, &source, NULL);
+    put_clear_test_color(&s, 1, 0, 0);
+    put_set_rt(&s, &g_qrt, NULL);
+
+    struct rp_tess_layout tess[2] = {0};
+    g_fprog.tess = tess;
+    g_fprog.support_bytes = 64;
+    static const unsigned stage_count[] = {10, 1, 9, 10, 10};
+    static const unsigned tex_ent[] = {4, 0, 7, 1, 8};
+    for (unsigned st = 0; st < RP_PROG_STAGES; st++) {
+        g_fprog.sh[st] = &g_fsh[st];
+        g_fprog.nent[st] = stage_count[st];
+        nvn_gpu_layout_ent *ents = st < RP_PROG_INLINE_STAGES ? g_fprog.ent[st] : tess[st - RP_PROG_INLINE_STAGES].ent;
+        for (unsigned i = 0; i < stage_count[st]; i++)
+            ents[i] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_UBO, .binding = i, .count = 1, .src_kind = NVN_RB_SUPPORT};
+        ents[tex_ent[st]] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_TEX_SAMP, .binding = tex_ent[st], .count = 1,
+            .src_kind = st == NVN_GPU_SH_FS ? NVN_RB_TEXU : NVN_RB_TEX, .src_reg2 = st == NVN_GPU_SH_FS ? 0 : UINT16_MAX,
+            .access = NVN_GPU_ACC_R};
+        if (st != NVN_GPU_SH_FS) {
+            p_bind_handles *bh = put(&s, OP_BIND_TEX, sizeof *bh);
+            bh->stage = st;
+            bh->n = 1;
+            bh->h[0] = handle;
+        }
+    }
+    g_fprog.nusrc = 1;
+    g_fprog.usrc[0].samp_kind = NVN_RB_SAMPU;
+    g_fprog.ent[0][1] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_SSBO, .binding = 1, .count = 1, .src_kind = NVN_RB_UBOP, .access = NVN_GPU_ACC_R};
+    g_fprog.ent[2][3] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_SSBO, .binding = 3, .count = 1, .src_kind = NVN_RB_SBUFP, .access = NVN_GPU_ACC_R};
+    g_fprog.ent[2][2].src_kind = NVN_RB_CBUF;
+    tess[0].ent[4].src_kind = NVN_RB_CBUF;
+    tess[1].ent[3] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_SSBO, .binding = 3, .count = 1, .src_kind = NVN_RB_SBUFP, .access = NVN_GPU_ACC_R};
+
+    p_bind_program_id *id = put(&s, OP_BIND_PROGRAM, sizeof *id);
+    *id = (p_bind_program_id){.prog = &program, .serial = program.serial, .stages = 0x1f};
+    layout_bind_buffer(&s, OP_BIND_UBO, NVN_GPU_SH_VS, base + PG);
+    layout_bind_buffer(&s, OP_BIND_UBO, NVN_GPU_SH_FS, base + 2 * PG);
+    layout_bind_buffer(&s, OP_BIND_UBO, NVN_GPU_SH_GS, base + 3 * PG);
+    layout_bind_buffer(&s, OP_BIND_UBO, NVN_GPU_SH_TCS, base + 4 * PG);
+    layout_bind_buffer(&s, OP_BIND_SSBO, NVN_GPU_SH_GS, base + 5 * PG);
+    layout_bind_buffer(&s, OP_BIND_SSBO, NVN_GPU_SH_TES, base + 6 * PG);
+    p_draw *draw = put(&s, OP_DRAW, sizeof *draw);
+    *draw = (p_draw){.prim = NVN_DRAW_PRIMITIVE_PATCHES, .count = 3, .instances = 1};
+    end(&s);
+    struct rp_draw_layout layout;
+    if (indexed) rp_prog_index_draw_layout(&g_fprog, &layout);
+
+    memset(g_layout_count, 0, sizeof g_layout_count);
+    g_layout_tracking = g_color_sample_test = 1;
+    submit1(&s);
+    g_layout_tracking = g_color_sample_test = 0;
+    fake_complete(NVN_GPU_DONE_OK);
+
+    const unsigned expected[3] = {indexed ? 3u : 40u, indexed ? 2u : 40u, indexed ? 5u : 40u};
+    printf("mixed layout visits: mirror=%u constant=%u view=%u (expected %u/%u/%u)\n",
+           g_layout_count[0], g_layout_count[1], g_layout_count[2], expected[0], expected[1], expected[2]);
+    CHECK(!memcmp(g_layout_count, expected, sizeof expected));
+    if (indexed && !memcmp(g_layout_count, expected, sizeof expected)) {
+        static const unsigned mirror[] = {1, 2 * 128 + 3, 4 * 128 + 3};
+        static const unsigned constant[] = {2 * 128 + 2, 3 * 128 + 4};
+        static const unsigned images[] = {4, 128, 2 * 128 + 7, 3 * 128 + 1, 4 * 128 + 8};
+        CHECK(!memcmp(g_layout_order[0], mirror, sizeof mirror));
+        CHECK(!memcmp(g_layout_order[1], constant, sizeof constant));
+        CHECK(!memcmp(g_layout_order[2], images, sizeof images));
+    }
+    CHECK(g_gdraws == 1 && !g_bind_outside && !g_draw_outside);
+    CHECK(!nvn_unimpl_count("draw", "uniform_gpu_pending_unprepared"));
+    CHECK(g_fb[NVN_GPU_SH_TCS][4].u.b.buf && g_fb[NVN_GPU_SH_TCS][4].u.b.buf != &g_arena_buf);
+    CHECK(g_fb[NVN_GPU_SH_GS][2].u.b.buf == &g_arena_buf && g_arena[g_fb[NVN_GPU_SH_GS][2].u.b.off] == 0x55);
+    CHECK(g_fb[NVN_GPU_SH_VS][1].u.b.off == PG && g_fb[NVN_GPU_SH_GS][3].u.b.off == 5 * PG &&
+          g_fb[NVN_GPU_SH_TES][3].u.b.off == 6 * PG);
+    for (unsigned st = 0; st < RP_PROG_STAGES; st++)
+        CHECK(g_nfb[st] == stage_count[st] && g_fb[st][tex_ent[st]].u.ts.view &&
+              g_fb[st][tex_ent[st]].u.ts.samp && g_fb[st][tex_ent[st]].u.ts.samp->x == 5);
+    nvn_gpu_tex target = rp_tex_backend_by_serial(g_qrt.serial);
+    CHECK(target && target->px[0][0] == 0xff0000ffu);
+    g_caps_extra = g_caps_max_patch = 0;
+    g_snap_prog = NULL;
+    pass_fresh();
+}
+
+static void t_draw_layout_wide(void) {
+    struct rp_prog p = {0};
+    struct rp_tess_layout tess[2] = {0};
+    p.tess = tess;
+    p.nent[NVN_GPU_SH_TES] = 128;
+    tess[1].ent[63].src_kind = NVN_RB_IMG;
+    tess[1].ent[64].src_kind = NVN_RB_TEXP;
+    tess[1].ent[127].src_kind = NVN_RB_SAMPP;
+    struct rp_draw_layout layout;
+    rp_prog_index_draw_layout(&p, &layout);
+    struct rp_draw_ent_mask m = rp_prog_draw_mask(&p, NVN_GPU_SH_TES, RP_DRAW_LAYOUT_VIEW);
+    CHECK(m.word[0] == UINT64_C(0x8000000000000000) && m.word[1] == UINT64_C(0x8000000000000001));
+    if ((m.word[0] | m.word[1]) != 0) CHECK(rp_draw_ent_pop(&m) == 63);
+    if ((m.word[0] | m.word[1]) != 0) CHECK(rp_draw_ent_pop(&m) == 64);
+    if ((m.word[0] | m.word[1]) != 0) CHECK(rp_draw_ent_pop(&m) == 127);
+    CHECK(!(m.word[0] | m.word[1]));
+    m = rp_prog_draw_mask(&p, NVN_GPU_SH_TES, RP_DRAW_LAYOUT_CBUF);
+    CHECK(!(m.word[0] | m.word[1]));
+    m = rp_prog_draw_mask(&p, NVN_GPU_SH_TCS, RP_DRAW_LAYOUT_VIEW);
+    CHECK(!(m.word[0] | m.word[1]));
+}
+#endif
+
 #ifdef S2A_TEST_TREG_SCRUB
 static void prebind_bind(stream *s, uint64_t handle) {
     p_bind_handles *bh = put(s, OP_BIND_TEX, sizeof *bh);
@@ -9035,6 +9182,15 @@ static void t_ubo_dirty_split(int split, int indirect) {
 
 #endif
 int main(int argc, char **argv) {
+#ifdef S2A_TEST_DRAW_LAYOUT
+    if (argc > 1 && !strcmp(argv[1], "--draw-layout")) {
+        t_draw_layout(1);
+        t_draw_layout(0);
+        t_draw_layout_wide();
+        printf("t_draw_layout：%d 项检查，%d 项红\n", g_checks, g_fail);
+        return g_fail ? 1 : 0;
+    }
+#endif
     if (argc == 2 && !strcmp(argv[1], "--bindless-inc")) {
         t_pool_table_inc();
         printf("bindless incremental: %d checks, %d failures\n", g_checks, g_fail);
