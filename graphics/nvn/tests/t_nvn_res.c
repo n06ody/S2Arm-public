@@ -30,6 +30,30 @@ static size_t heap_in_use(void) { return (size_t)mallinfo2().uordblks; }
 #include <sys/wait.h>
 #include <unistd.h>
 
+// The fixture's log has no concurrent writers. Its range reader filters the same
+// ordered events and preserves the raw reader's invalidation and cursor semantics.
+struct fixture_log_query {
+    uintptr_t lo, hi;
+    void (*fn)(void *, uintptr_t, uintptr_t);
+    void *user;
+    unsigned slots;
+};
+static unsigned g_fixture_range_reads;
+static void fixture_log_collect(void *user, uintptr_t a, uintptr_t b) {
+    struct fixture_log_query *q = user;
+    q->slots++;
+    if (a < q->hi && b > q->lo) q->fn(q->user, a, b);
+}
+int nvn_dirty_log_read_range(const void *span, uint64_t ident, uint64_t *cursor, uintptr_t lo, uintptr_t hi,
+                             void (*fn)(void *, uintptr_t, uintptr_t), void *user,
+                             struct nvn_dirty_log_work *work) {
+    struct fixture_log_query q = {.lo = lo, .hi = hi, .fn = fn, .user = user};
+    g_fixture_range_reads++;
+    int ok = nvn_dirty_log_read(span, ident, cursor, fixture_log_collect, &q);
+    *work = (struct nvn_dirty_log_work){.slots = q.slots};
+    return ok;
+}
+
 // 负对照开关：环境变量 T_NVN_RES_FLAGS_OFF=1 把三个省重开关都关掉（走改动前的旧行为）。
 // 正常跑（不设变量）：三个开关缺省开，全绿；设了变量再跑：贴图纪元 / 整组沿用 / 驱动段命中三处必须变红。
 static int res_flags_off(void) {
@@ -718,7 +742,9 @@ static void t_res_bc_byte_equal(int enabled) {
     nvn_be_sub_begin();
     bc_neighbor_write(0, 10, 0x49);
     const uint64_t original = rp_res_uploads();
+    const unsigned range_reads = g_fixture_range_reads;
     CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL);
+    CHECK(g_fixture_range_reads == range_reads + 1);
     CHECK(rp_res_uploads() == original);    // 仅分块假共享，纹理内容相同 → 零重传
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
 
