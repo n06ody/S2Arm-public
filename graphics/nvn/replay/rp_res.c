@@ -604,6 +604,8 @@ static int tex_pages_armed(const struct rp_tex *x, const tex_t *t) {
 }
 #include "rp_tex_bytes.inc"
 
+// 弱链接[replay]：nvn_dirty_log_read_range
+#pragma weak nvn_dirty_log_read_range   // 仅提供原始日志的宿主替身仍可走老读面
 struct tex_log_q { uintptr_t a, b; uint64_t ev; int hit; struct tex_byte_runs *runs; };
 static void tex_log_event(void *u, uintptr_t a, uintptr_t b) {
     struct tex_log_q *q = u;
@@ -625,9 +627,17 @@ static int tex_content_dirty(struct rp_tex *x, const tex_t *t) {
             runs.overflow = 0;
             q.runs = &runs;
         }
-        if (x->log_span == x->span && nvn_dirty_log_read(x->log_span, x->log_id, &x->log_cur, tex_log_event, &q)) {
-            rp_perf_add(RP_PERF_TEX_LOG_N, 1); rp_perf_add(RP_PERF_TEX_LOG_EV, q.ev);
-            return q.hit && (!q.runs || !tex_bytes_unchanged(x, t, &runs));
+        if (x->log_span == x->span) {
+            struct nvn_dirty_log_work work = {0};
+            const int ok = nvn_dirty_log_read_range ?
+                nvn_dirty_log_read_range(x->log_span, x->log_id, &x->log_cur, q.a, q.b, tex_log_event, &q, &work) :
+                nvn_dirty_log_read(x->log_span, x->log_id, &x->log_cur, tex_log_event, &q);
+            if (ok) {
+                rp_perf_add(RP_PERF_TEX_LOG_N, 1);
+                rp_perf_add(RP_PERF_TEX_LOG_EV, nvn_dirty_log_read_range ? work.slots + work.cached_events : q.ev);
+                if (work.blocks) rp_perf_add(RP_PERF_TEX_LOG_BLOCK, work.blocks);
+                return q.hit && (!q.runs || !tex_bytes_unchanged(x, t, &runs));
+            }
         }
         rp_perf_add(RP_PERF_TEX_LOG_FALLBACK, 1);
         tex_log_arm(x, t);
