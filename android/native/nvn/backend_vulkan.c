@@ -2917,8 +2917,8 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     memset(g_sh_ht, 0, sizeof g_sh_ht);
     g_sh_shared = g_sh_made = 0;
     g.dev = dev;
-    // 会话内保持固定：旧页账与后端区间账分别从建镜像开始记录。
-    g.mirror_owner = nvn_plat_flag("nvk_buf_range_owner", 1) != 0;
+    // 会话内保持固定。未启用 Robustness2 时默认沿用页账和整镜像栅栏。
+    g.mirror_owner = nvn_plat_flag("nvk_buf_range_owner", dev->robust_buffer_access2_enabled) != 0;
     if (s2a_vk_effective_api(dev->properties.apiVersion) >= VK_API_VERSION_1_1)
         g.image_requirements2 = (PFN_vkGetImageMemoryRequirements2)vkGetDeviceProcAddr(dev->device, "vkGetImageMemoryRequirements2");
     g.dedicated_rt_alloc = g.image_requirements2 && nvn_plat_flag("nvk_dedicated_rt_alloc", 1) == 1;

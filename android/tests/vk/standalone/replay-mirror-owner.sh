@@ -39,6 +39,8 @@ run_arm() {
 }
 for dq in 0 1; do
     run_arm "dq$dq"
+    run_arm "core-default-dq$dq" core-default
+    run_arm "robust2-off-dq$dq" robust2-off
     run_arm "vertex-dq$dq" vertex "$out/tri3.vert.spv" "$out/solid_green.frag.spv"
     run_arm "indexed-dq$dq" indexed "$out/tri3.vert.spv" "$out/solid_green.frag.spv"
     run_arm "instance-dq$dq" instance "$out/mirror_fetch.vert.spv" "$out/solid_green.frag.spv"

@@ -23,9 +23,11 @@ static uint64_t hold_value = 1;
 static unsigned pre_writes, main_writes;
 static int land_override;
 static int basic_robustness;
+static int owner_override = -1;
 
 int nvn_plat_flag(const char *name, int fallback) {
     if (land_override && !strcmp(name, "nvk_land_readback")) return 1;
+    if (owner_override >= 0 && !strcmp(name, "nvk_buf_range_owner")) return owner_override;
     return dispatch_fixture_flag(name, fallback);
 }
 
@@ -359,18 +361,58 @@ static void run_land_policy(const struct s2a_vk_device *dev, int staging) {
     printf("RESULT: PASS（%s：首段回写 16 个正确字节）\n", staging ? "显式 1 暂存" : "默认直读镜像");
 }
 
+static void check_legacy_replay(nvn_gpu_buf mirror, nvn_gpu_buf old_out, nvn_gpu_buf new_out) {
+    nvn_gpu_copy_buf(active, mirror, 0, new_out, 0, 256);
+    GPU(nvn_gpu_cmd_commit(pre, 2, done, NULL, &err));
+    GPU(nvn_gpu_cmd_commit(active, 3, done, NULL, &err));
+    pre = NULL;
+    GPU(nvn_gpu_fence_wait(3, S2A_TEST_FENCE_NS, &err));
+    require_bytes(old_out, 16, 0x41);
+    require_bytes(new_out, 256, 0x72);
+
+    const uint64_t base = (uintptr_t)guest;
+    serial = 3;
+    submit_fence = 4;
+    GPU(nvn_gpu_cmd_begin(NULL, &active, &err));
+    memset(guest, 0x83, sizeof guest);
+    nvn_gpu_buf again;
+    REQUIRE(rp_buf_resolve(active, base, sizeof guest, &again, NULL) && again == mirror);
+    REQUIRE(pre_writes == 1 && main_writes == 0 && "completed fence must allow direct sync");
+    require_bytes(mirror, 256, 0x83);
+    nvn_gpu_copy_buf(active, mirror, 0, old_out, 0, 16);
+    memset(guest, 0x94, sizeof guest);
+    rp_write_note(base, sizeof guest);
+    REQUIRE(rp_buf_resolve(active, base, sizeof guest, &again, NULL) && again == mirror);
+    REQUIRE(pre_writes == 1 && main_writes == 1 && "same-submit page read must order the next sync");
+    require_bytes(mirror, 256, 0x83);
+    nvn_gpu_copy_buf(active, mirror, 0, new_out, 0, 256);
+    GPU(nvn_gpu_cmd_commit(active, 4, done, NULL, &err));
+    active = NULL;
+    GPU(nvn_gpu_fence_wait(4, S2A_TEST_FENCE_NS, &err));
+    require_bytes(old_out, 16, 0x83);
+    require_bytes(new_out, 256, 0x94);
+}
+
 int main(int argc, char **argv) {
-    basic_robustness = argc == 3 && !strcmp(argv[1], "descriptor-basic");
+    const int core_default = argc == 2 && !strcmp(argv[1], "core-default");
+    const int robust2_off = argc == 2 && !strcmp(argv[1], "robust2-off");
+    const int legacy_owner = core_default || robust2_off;
+    const int descriptor_basic = argc == 3 && !strcmp(argv[1], "descriptor-basic");
+    basic_robustness = descriptor_basic || core_default;
+    if (descriptor_basic) owner_override = 1;
+    if (robust2_off) owner_override = 0;
     struct s2a_vk_device dev;
     char why[256];
     REQUIRE(!s2a_vk_device_create(&dev, why, sizeof why));
-    if (argc > 1) {
+    REQUIRE(dev.core_features.robustBufferAccess);
+    REQUIRE(dev.robust_buffer_access2_enabled == !basic_robustness);
+    if (argc > 1 && !legacy_owner) {
         if (argc == 4 && !strcmp(argv[1], "vertex")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_DIRECT);
         else if (argc == 4 && !strcmp(argv[1], "indexed")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_INDEXED);
         else if (argc == 4 && !strcmp(argv[1], "instance")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_INSTANCE);
         else if (argc == 4 && !strcmp(argv[1], "zero")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_ZERO);
         else if (argc == 4 && !strcmp(argv[1], "indirect")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_INDIRECT);
-        else if (argc == 3 && (!strcmp(argv[1], "descriptor") || basic_robustness)) run_descriptor_ranges(&dev, argv[2]);
+        else if (argc == 3 && (!strcmp(argv[1], "descriptor") || descriptor_basic)) run_descriptor_ranges(&dev, argv[2]);
         else if (argc == 2 && !strcmp(argv[1], "land")) run_land_policy(&dev, 0);
         else if (argc == 2 && !strcmp(argv[1], "land-stage")) run_land_policy(&dev, 1);
         else REQUIRE(!"unknown test arm");
@@ -421,6 +463,21 @@ int main(int argc, char **argv) {
     REQUIRE(signal_semaphore(dev.device, &release) == VK_SUCCESS);
     REQUIRE(old_pending && resolved && again == mirror);
     REQUIRE(overlap_ordered && "in-flight read must keep old source bytes");
+    if (legacy_owner) {
+        REQUIRE(!disjoint_direct && "legacy owner must hold the whole mirror while the old fence is pending");
+        REQUIRE(historical_pre && mapped[128] == 0x41);
+        check_legacy_replay(mirror, old_out, new_out);
+        nvn_gpu_buf_release(old_out, NULL, NULL);
+        nvn_gpu_buf_release(middle_out, NULL, NULL);
+        nvn_gpu_buf_release(new_out, NULL, NULL);
+        rp_buf_reset();
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
+        vkDestroySemaphore(dev.device, gate, NULL);
+        REQUIRE(!s2a_vk_device_destroy(&dev, 1));
+        printf("RESULT: PASS（%s：旧整镜像栅栏、无冲突直写、同提交页账及三次真实读回正确）\n",
+               core_default ? "基础稳健访问自动退旧页账" : "Robustness2 显式 0 退旧页账");
+        return 0;
+    }
     REQUIRE(disjoint_direct && "disjoint bytes in the same page must use host memcpy while the old fence is held");
     REQUIRE(historical_pre && "old overlap belongs in PRE, without staging the disjoint bytes");
     nvn_gpu_copy_buf(active, mirror, 128, middle_out, 0, 16);
