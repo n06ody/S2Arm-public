@@ -472,11 +472,48 @@ static VKAPI_ATTR VkResult VKAPI_CALL fake_past_timing(VkDevice device, VkSwapch
         uint32_t *count, VkPastPresentationTimingGOOGLE *timings) {
     (void)device; (void)swapchain; (void)timings; *count = 0; return VK_SUCCESS;
 }
+#endif
+#ifdef S2A_DESC_REBIND_TEST
+static PFN_vkCmdBindDescriptorSets g_real_bind_descriptor_sets;
+static _Atomic int g_desc_trace_on;
+static unsigned g_desc_trace_count;
+static struct desc_rebind_call {
+    VkPipelineLayout layout;
+    VkDescriptorSet sets[2];
+    uint32_t first, count, offsets, offset;
+    pthread_t thread;
+} g_desc_trace[8];
+static VKAPI_ATTR void VKAPI_CALL trace_bind_descriptor_sets(
+        VkCommandBuffer cb, VkPipelineBindPoint point, VkPipelineLayout layout, uint32_t first,
+        uint32_t count, const VkDescriptorSet *sets, uint32_t offsets, const uint32_t *dynamic) {
+    if (atomic_load(&g_desc_trace_on) && point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        unsigned i = g_desc_trace_count++;
+        if (i < sizeof g_desc_trace / sizeof *g_desc_trace) {
+            g_desc_trace[i] = (struct desc_rebind_call){
+                .layout = layout, .first = first, .count = count, .offsets = offsets,
+                .offset = offsets && dynamic ? dynamic[0] : 0, .thread = pthread_self()
+            };
+            if (count <= 2) memcpy(g_desc_trace[i].sets, sets, count * sizeof *sets);
+        }
+    }
+    g_real_bind_descriptor_sets(cb, point, layout, first, count, sets, offsets, dynamic);
+}
+#endif
+#if defined(S2A_C883_TEST) || defined(S2A_DESC_REBIND_TEST)
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __real_vkGetDeviceProcAddr(VkDevice, const char *);
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice device, const char *name) {
+#ifdef S2A_C883_TEST
     if (g_shown_timing_test == 1 && !strcmp(name, "vkGetPastPresentationTimingGOOGLE"))
         return (PFN_vkVoidFunction)fake_past_timing;
-    return __real_vkGetDeviceProcAddr(device, name);
+#endif
+    PFN_vkVoidFunction fn = __real_vkGetDeviceProcAddr(device, name);
+#ifdef S2A_DESC_REBIND_TEST
+    if (fn && !strcmp(name, "vkCmdBindDescriptorSets")) {
+        g_real_bind_descriptor_sets = (PFN_vkCmdBindDescriptorSets)fn;
+        return (PFN_vkVoidFunction)trace_bind_descriptor_sets;
+    }
+#endif
+    return fn;
 }
 #endif
 static nvn_gpu_open_desc g_desc;
@@ -8072,6 +8109,113 @@ static void c85_descriptor_reuse(const char *dir) {
     nvn_gpu_buf_release(vb,NULL,NULL); nvn_gpu_buf_release(rb,NULL,NULL); nvn_gpu_shader_release(vs); nvn_gpu_shader_release(fs); nvn_gpu_shader_release(plain); free(vm);free(fm);
 }
 
+#ifdef S2A_DESC_REBIND_TEST
+// Group 0 is a sampled image; group 1 is a UBO. Update each separately, then
+// redraw with no descriptor changes. The actual Vulkan calls and strip pixels
+// are both observed after draining the selected recording path.
+static void t_descriptor_rebind(const char *dir) {
+    const uint32_t align = (uint32_t)g_dev.properties.limits.minUniformBufferOffsetAlignment;
+    const uint32_t stride = align > 16 ? align : 16;
+    nvn_gpu_layout_ent ents[2] = {
+        {.set = 0, .binding = 0, .cls = NVN_GPU_RES_TEX_SAMP, .count = 1, .access = NVN_GPU_ACC_R, .stages = 1u << NVN_GPU_SH_FS},
+        {.set = 1, .binding = 0, .cls = NVN_GPU_RES_UBO, .count = 1, .access = NVN_GPU_ACC_R, .stages = 1u << NVN_GPU_SH_FS}
+    };
+    nvn_gpu_layout layout = {.ent = ents, .nent = 2};
+    nvn_gpu_shader vs = NULL, fs = NULL;
+    void *vm = NULL, *fm = NULL;
+    CHECK(load_shader_pair(dir, "tri3.vert", "descriptor_rebind.frag", NULL, &layout, &vs, &fs, &vm, &fm),
+          "DESC_REBIND shader pair");
+    if (!vs || !fs) goto shaders;
+    nvn_gpu_err e = {0};
+    nvn_gpu_pipe_desc pd;
+    fill_gpipe_desc(&pd, vs, fs, 0);
+    nvn_gpu_pipe pipe = NULL;
+    CHECK(OK(nvn_gpu_pipe_get(&pd, NVN_GPU_PIPE_SYNC, &pipe, &e)), "DESC_REBIND pipeline: %s", e.why);
+    if (!pipe) goto shaders;
+    const float magenta[4] = {1, 0, 1, 1}, cyan[4] = {0, 1, 1, 1};
+    uint8_t *constants = calloc(1, (size_t)stride + sizeof cyan);
+    CHECK(constants != NULL, "DESC_REBIND constants allocation");
+    if (!constants) goto shaders;
+    memcpy(constants, magenta, sizeof magenta);
+    memcpy(constants + stride, cyan, sizeof cyan);
+    struct c208_env target = {0};
+    target.ba = make_buf((uint64_t)stride + sizeof cyan, NVN_GPU_MEM_SHARED, constants);
+    free(constants);
+    target.vb = full_vb();
+    target.out = make_tex(10, 1, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER);
+    target.ov = make_view(target.out);
+    target.rb = make_buf(64, NVN_GPU_MEM_SHARED, NULL);
+    nvn_gpu_tex yellow = make_tex(1, 1, NVN_FORMAT_RGBA8, NVN_GPU_TEX_SAMPLED);
+    nvn_gpu_tex blue = make_tex(1, 1, NVN_FORMAT_RGBA8, NVN_GPU_TEX_SAMPLED);
+    nvn_gpu_view yv = make_view(yellow), bv = make_view(blue);
+    nvn_gpu_samp samp = NULL;
+    samp_par sp = {0};
+    CHECK(OK(nvn_gpu_samp_create(&sp, &samp, &e)), "DESC_REBIND sampler: %s", e.why);
+    nvn_gpu_cmd upload = begin_cmd();
+    const uint8_t y[4] = {255, 255, 0, 255}, b[4] = {0, 0, 255, 255};
+    nvn_gpu_tex_upload(upload, yellow, 0, 0, NULL, y, 4, 4);
+    nvn_gpu_tex_upload(upload, blue, 0, 0, NULL, b, 4, 4);
+    uint64_t signal_id = nvn_gpu_fence_done() + 1;
+    CHECK(OK(nvn_gpu_cmd_commit(upload, signal_id, on_done, NULL, &e)), "DESC_REBIND upload: %s", e.why);
+    CHECK(OK(nvn_gpu_fence_wait(signal_id, 5000000000ull, &e)), "DESC_REBIND upload wait: %s", e.why);
+
+    nvn_gpu_cmd c;
+    c208_begin(&c, &target, pipe);
+    nvn_gpu_binding binds[2] = {0};
+    binds[0].cls = NVN_GPU_RES_TEX_SAMP;
+    binds[0].u.ts.view = yv;
+    binds[0].u.ts.samp = samp;
+    binds[1].ent = 1;
+    binds[1].cls = NVN_GPU_RES_UBO;
+    binds[1].u.b.buf = target.ba;
+    binds[1].u.b.len = sizeof cyan;
+    g_desc_trace_count = 0;
+    memset(g_desc_trace, 0, sizeof g_desc_trace);
+    atomic_store(&g_desc_trace_on, 1);
+    for (unsigned i = 0; i < 4; i++) {
+        c208_pixel_draw(c, (int)i);
+        if (i == 1) binds[1].u.b.off = stride;
+        if (i == 2) binds[0].u.ts.view = bv;
+        nvn_gpu_bind(c, NVN_GPU_SH_FS, binds, 2);
+        c208_draw(c);
+    }
+    static const uint8_t pixels[4][4] = {{255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}, {0, 0, 255, 255}};
+    const int pixels_ok = c208_finish(c, &target, signal_id + 1, 4, pixels, "DESC_REBIND");
+    atomic_store(&g_desc_trace_on, 0);
+    const struct desc_rebind_call *a = &g_desc_trace[0], *u = &g_desc_trace[1], *v = &g_desc_trace[2];
+    printf("DESC_REBIND draws=4 calls=%u groups=%u/%u/%u offsets=%u/%u/%u pixels=%s\n",
+           g_desc_trace_count, a->count, u->count, v->count, a->offsets, u->offsets, v->offsets, pixels_ok ? "ok" : "different");
+    CHECK(g_desc_trace_count == 3 && a->first == 0 && a->count == 2 && u->first == 1 && u->count == 1 &&
+          v->first == 0 && v->count == 1, "DESC_REBIND expected group counts 2/1/1");
+    if (g_memo_on) {
+        CHECK(a->offsets == 1 && !a->offset && u->offsets == 1 && u->offset == stride &&
+              (v->count == 1 ? v->offsets == 0 : v->offsets == 1 && v->offset == stride),
+              "DESC_REBIND full dynamic offset sequence");
+        CHECK(a->sets[1] && u->first <= 1 && 1 - u->first < u->count && a->sets[1] == u->sets[1 - u->first],
+              "DESC_REBIND dynamic offset inherits its descriptor set");
+    }
+    CHECK(a->sets[0] && v->sets[0] && a->sets[0] != v->sets[0], "DESC_REBIND changed texture owns a different set");
+    CHECK(a->layout && a->layout == u->layout && a->layout == v->layout, "DESC_REBIND same Vulkan pipeline layout");
+    if (g_desc_trace_count == 3) {
+        const int dq = getenv("S2A_TEST_NVK_DQ") != NULL;
+        const int recorded_off_thread = pthread_equal(a->thread, pthread_self()) == 0;
+        CHECK(recorded_off_thread == dq && pthread_equal(a->thread, u->thread) &&
+              pthread_equal(a->thread, v->thread), "DESC_REBIND DQ recording thread");
+    }
+
+    nvn_gpu_samp_release(samp);
+    nvn_gpu_view_release(yv); nvn_gpu_view_release(bv); nvn_gpu_view_release(target.ov);
+    nvn_gpu_tex_release(yellow); nvn_gpu_tex_release(blue); nvn_gpu_tex_release(target.out);
+    nvn_gpu_buf_release(target.ba, NULL, NULL);
+    nvn_gpu_buf_release(target.vb, NULL, NULL);
+    nvn_gpu_buf_release(target.rb, NULL, NULL);
+shaders:
+    if (vs) nvn_gpu_shader_release(vs);
+    if (fs) nvn_gpu_shader_release(fs);
+    free(vm); free(fm);
+}
+#endif
+
 // C87：4×标准样本 x=1/8、3/8、5/8、7/8；半像素红矩形覆盖其中2个，另2个保留蓝。
 // 解析后首列应为 (128,0,128,255)，其它列为蓝；不是只清同一种颜色。
 static void c87_resolve(const char *dir) {
@@ -11514,6 +11658,21 @@ int main(int argc, char **argv) {
         s2a_vk_device_destroy(&g_dev, 1);
         return g_fail ? 1 : 0;
     }
+#ifdef S2A_DESC_REBIND_TEST
+    if (argc > 2 && !strcmp(argv[2], "--desc-rebind")) {
+        memset(&g_desc, 0, sizeof g_desc);
+        g_desc.host_device = &g_dev;
+        g_desc.app_label = "nvn-backend-vk-test";
+        if (!open_backend()) return 1;
+        c85_descriptor_reuse(argv[1]);
+        t_descriptor_rebind(argv[1]);
+        nvn_gpu_err e = {0};
+        CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "DESC_REBIND close: %s", e.why);
+        printf("DESC_REBIND failures=%d\n", g_fail);
+        s2a_vk_device_destroy(&g_dev, 1);
+        return g_fail ? 1 : 0;
+    }
+#endif
     if (argc > 2 && !strcmp(argv[2], "--c63-same-view")) {   // 只跑 C63c（默认档里也跑）；给「红在被修的那一处」取证用
         memset(&g_desc, 0, sizeof g_desc); g_desc.host_device = &g_dev; g_desc.app_label = "nvn-backend-vk-test";
         if (!open_backend()) return 1;
@@ -11939,6 +12098,9 @@ int main(int argc, char **argv) {
     c83_blit();
     c84_validation_classes(); c84b_bc_block_copy();
     c85_descriptor_reuse(argv[1]);
+#ifdef S2A_DESC_REBIND_TEST
+    if (g_memo_on) t_descriptor_rebind(argv[1]);
+#endif
     c86_polygon_modes(argv[1]);
     c87_resolve(argv[1]);
     c86b_3d_slice_attach();

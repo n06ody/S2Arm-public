@@ -314,7 +314,7 @@ out=$(mktemp -d "$TMPDIR/s2a-nvn-vk.XXXXXX")
 trap 'rm -rf "$out"' EXIT
 mkdir -p "$out/shaders"
 if [ "$mode" != "--pipe-call-lifetime" ]; then
-for s in vs_store.vert vs_load.vert vs_clip.vert vs_cull.vert msaa_read.frag count_args.comp logic_float.frag logic_uint.frag logic_float_mrt.frag logic_uint_mrt.frag ubo_dyn.frag ubo_dyn9.frag ubo_dyn34.frag ubo_high.frag gs_probe.vert gs_probe.geom gs_probe.frag gs_tstrip.vert gs_tstrip.geom gs_tstrip.frag tri.vert tri.frag tri_combined.frag tri3.vert tri_solid.frag tri_invert.frag solid_green.frag solid_blue.frag out1_green.frag tex_u.frag quad.vert quad.frag inst.vert div.vert point.vert cube_at.comp quad2.frag arr.frag cube.frag cubearr.frag tex3d.frag comp.comp pushc.frag pushc.comp tbuf.comp itbuf.comp itbuf_unknown.comp itbuf_unknown_read.comp img.comp img_rgba8.comp tsamp.comp arr2.frag separate.vert samp_at.comp samp_at_i.comp samp_at_u.comp separate.frag; do
+for s in vs_store.vert vs_load.vert vs_clip.vert vs_cull.vert msaa_read.frag count_args.comp logic_float.frag logic_uint.frag logic_float_mrt.frag logic_uint_mrt.frag ubo_dyn.frag ubo_dyn9.frag ubo_dyn34.frag ubo_high.frag descriptor_rebind.frag gs_probe.vert gs_probe.geom gs_probe.frag gs_tstrip.vert gs_tstrip.geom gs_tstrip.frag tri.vert tri.frag tri_combined.frag tri3.vert tri_solid.frag tri_invert.frag solid_green.frag solid_blue.frag out1_green.frag tex_u.frag quad.vert quad.frag inst.vert div.vert point.vert cube_at.comp quad2.frag arr.frag cube.frag cubearr.frag tex3d.frag comp.comp pushc.frag pushc.comp tbuf.comp itbuf.comp itbuf_unknown.comp itbuf_unknown_read.comp img.comp img_rgba8.comp tsamp.comp arr2.frag separate.vert samp_at.comp samp_at_i.comp samp_at_u.comp separate.frag; do
     "$glslc" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/$s" -o "$out/shaders/$s.spv"
 done
 "$glslc" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/tbuf_replay.frag" -o "$out/shaders/tbuf_replay.frag.spv"
@@ -413,7 +413,7 @@ case "$mode" in
     --asan) cflags+=(-fsanitize=address,undefined -fno-omit-frame-pointer) ;;
     --shown-only) cflags+=(-DS2A_C883_TEST=1) ;;
     --pipe-call-lifetime) cflags+=(-DS2A_BACKEND_PIPE_CALL_TEST=1) ;;
-    ""|--pipe-creation-feedback|--high-binding|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg) ;;
+    ""|--pipe-creation-feedback|--high-binding|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg|--desc-rebind|--desc-rebind-neg-offset) ;;
     *) echo "未知参数：${mode}（可用 --tsan / --asan）" >&2; exit 64 ;;
 esac
 # 撤改只写入临时源码副本；逐项必须红在指定行为断言。
@@ -437,6 +437,20 @@ backend = backend.replace('#include "../../../graphics/nvn/gfx/tex/nvn_deswizzle
 (out/'deswizzle-mutant.c').write_text(backend)
 PYGPU
     src[1]="$out/deswizzle-mutant.c"
+fi
+if [ "$mode" = "--desc-rebind-neg-offset" ]; then
+    python3 - "${src[1]}" "$out" "$repo" <<'PYDESC'
+from pathlib import Path
+import sys
+source = Path(sys.argv[1]).read_text()
+needle = 'if (c->desc_bound_sets[set] != c->desc_sets[set] || offsets_changed) changed |= 1u << set;'
+assert source.count(needle) == 1
+source = source.replace(needle, '(void)offsets_changed;\n            if (c->desc_bound_sets[set] != c->desc_sets[set]) changed |= 1u << set;')
+relative = '#include "../../../graphics/nvn/gfx/tex/nvn_deswizzle.h"'
+source = source.replace(relative, '#include "' + sys.argv[3] + '/graphics/nvn/gfx/tex/nvn_deswizzle.h"')
+(Path(sys.argv[2]) / 'descriptor_rebind_mutant.c').write_text(source)
+PYDESC
+    src[1]="$out/descriptor_rebind_mutant.c"
 fi
 if [ "$mode" = --clear-capacity-neg ]; then
     python3 - "${src[1]}" "$out" <<'PYCLEAR'
@@ -591,6 +605,9 @@ case "$mode" in
     ""|--pipe-creation-feedback*) cflags+=(-DS2A_PIPE_CREATION_FEEDBACK_TEST=1); pc_wrap+=(-Wl,--wrap=vkEnumerateDeviceExtensionProperties) ;;
 esac
 if [ "$mode" = "--shown-only" ]; then pc_wrap+=(-Wl,--wrap=vkGetDeviceProcAddr); fi
+case "$mode" in
+    ""|--desc-rebind*) cflags+=(-DS2A_DESC_REBIND_TEST=1); pc_wrap+=(-Wl,--wrap=vkGetDeviceProcAddr) ;;
+esac
 case "$mode" in --gs-core|--separate-core|--separate-neg-sampler|--tbuf-*) ;;
     *) cflags+=(-DS2A_CMDPOOL_TEST=1); pc_wrap+=(-Wl,--wrap=vkBeginCommandBuffer -Wl,--wrap=vkAllocateCommandBuffers -Wl,--wrap=vkFreeCommandBuffers -Wl,--wrap=vkDestroyCommandPool -Wl,--wrap=vkResetCommandPool) ;;
 esac
@@ -638,6 +655,29 @@ if [ "$mode" = "--compute-warm-core" ]; then
         echo "【绿】计算预热 DQ=${dq}：缺省合并、显式关闭、直接与间接派发读回，VVL/SyncVal 零错误"
     done
     exit 0
+fi
+
+if [[ "$mode" == --desc-rebind* ]]; then
+    bad=0
+    for dq in 0 1; do
+        if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; else unset S2A_TEST_NVK_DQ; fi
+        log="$out/desc-rebind-dq$dq.log"
+        rc=0
+        timeout 120 "$out/t_backend_vk" "$out/shaders" --desc-rebind > "$log" 2>&1 || rc=$?
+        cat "$log"
+        if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then
+            echo "【红】描述符重绑 DQ=$dq 校验报错"
+            bad=1
+        elif [ "$mode" = "--desc-rebind-neg-offset" ]; then
+            if [ "$rc" -ne 1 ] || ! grep -q 'DESC_REBIND 像素 1：期望 0,255,0,255 → 255,0,0,255' "$log"; then
+                echo "【红】动态偏移负控 DQ=$dq 未命中第二笔的读回断言"
+                bad=1
+            fi
+        elif [ "$rc" -ne 0 ] || ! grep -qx 'DESC_REBIND failures=0' "$log"; then
+            bad=1
+        fi
+    done
+    exit "$bad"
 fi
 
 if [ "$mode" = "--high-binding" ]; then

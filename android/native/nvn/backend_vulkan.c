@@ -480,6 +480,9 @@ struct nvn_gpu_cmd_s {
     VkDescriptorSet dsh_set[4];
     uint8_t dsh_ok[4];
     uint8_t desc_point;             // 当前这几组绑在哪个绑定点：0 还没绑，1 图形，2 计算
+    uint8_t desc_bound;             // The emitted sets and offsets belong to desc_layout/desc_point.
+    VkDescriptorSet desc_bound_sets[4];
+    uint32_t desc_bound_offsets[32];   // Packed in set and binding order, like Vulkan's input array.
 
     uint8_t *push_data[6];        // 各阶段 push 暂存；vkCmdPushConstants 录制时拷贝入命令缓冲，段完成即放
     uint32_t push_capacity[6]; // 分配字节数，测试与管线切换共用
@@ -7437,11 +7440,48 @@ static int prs_plan(struct nvn_gpu_cmd_s *, const struct nvn_gpu_pipe_s *, int, 
 static int prs_take(struct nvn_gpu_cmd_s *, const struct nvn_gpu_pipe_s *, uint32_t, uint64_t, const struct pool_set_info *, VkDescriptorSet *, int *, uint32_t *);
 static void prs_mark(struct nvn_gpu_cmd_s *, uint32_t, const struct pool_set_info *);
 static int prs_apply(struct nvn_gpu_cmd_s *, const struct prs_plan *, uint32_t, const uint32_t *);
+// Only reuse bindings made with the exact same layout and binding point on this command buffer.
+// Binding a range with that layout cannot disturb the descriptor sets outside the range.
+static int record_descriptor_groups(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p,
+                                    VkPipelineBindPoint point, int track) {
+    uint32_t first = 0, end = p->nset;
+    if (track && c->desc_bound) {
+        uint32_t changed = 0, offset = 0;
+        for (uint32_t set = 0; set < p->nset; set++) {
+            const uint32_t n = p->dyn_all ? p->ndyn[set] : 0;
+            const int offsets_changed = n && memcmp(c->desc_bound_offsets + offset, c->dyn_off[set], n * sizeof(uint32_t));
+            if (c->desc_bound_sets[set] != c->desc_sets[set] || offsets_changed) changed |= 1u << set;
+            offset += n;
+        }
+        if (!changed) return 0;
+        first = (uint32_t)__builtin_ctz(changed);
+        end = 32u - (uint32_t)__builtin_clz(changed);
+    }
+    uint32_t offsets[32], start = 0, n_offsets = 0;
+    if (p->dyn_all) {
+        for (uint32_t set = 0; set < first; set++) start += p->ndyn[set];
+        for (uint32_t set = first; set < end; set++) {
+            const uint32_t n = p->ndyn[set];
+            memcpy(offsets + n_offsets, c->dyn_off[set], n * sizeof *offsets);
+            n_offsets += n;
+        }
+    }
+    vkCmdBindDescriptorSets(c->cb, point, p->layout, first, end - first, c->desc_sets + first,
+                            n_offsets, n_offsets ? offsets : NULL);
+    c->desc_bound = track;
+    if (track) {
+        memcpy(c->desc_bound_sets + first, c->desc_sets + first, (end - first) * sizeof *c->desc_sets);
+        memcpy(c->desc_bound_offsets + start, offsets, n_offsets * sizeof *offsets);
+    }
+    return 1;
+}
+
 // 脏组分配新对象，不能更新前一笔已经引用的组；跨阶段共用同一组时写全组。
 static int bind_descriptor_groups(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int compute) {
     const uint8_t point = compute ? 2 : 1;
     if (c->desc_layout != p->layout || c->desc_point != point) {
         c->desc_layout = p->layout; c->desc_point = point; c->desc_dirty = 0xfu;
+        c->desc_bound = 0;   // Also covers the auxiliary recorders that invalidate desc_layout or desc_point.
         memset(c->desc_sets, 0, sizeof c->desc_sets);
         memset(c->dyn_off, 0, sizeof c->dyn_off); c->dyn_dirty = 0;   // 换了布局全部重写重绑，动态偏移在下面从 binds 里重算
     }
@@ -7607,12 +7647,14 @@ static int bind_descriptor_groups(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_
     }
     const uint64_t t3 = tm ? now_ns() : 0;
     c->desc_dirty = 0; c->dyn_dirty = 0;
-    if ((dirty || dynd) && p->nset) {
-        uint32_t offs[32], no = 0;   // 动态偏移按（组号、组内动态序号）顺序拼成一串；每次绑定都把所有组的偏移一并给出
-        if (p->dyn_all) for (uint32_t s = 0; s < p->nset && s < 4; s++) for (uint32_t k = 0; k < p->ndyn[s]; k++) offs[no++] = c->dyn_off[s][k];
-        vkCmdBindDescriptorSets(c->cb, compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                p->layout, 0, p->nset, c->desc_sets, no, no ? offs : NULL);
-        if (tm && !dirty) __atomic_fetch_add(&g_dyn_rebind, 1, __ATOMIC_RELAXED);
+    if (dirty || dynd) {
+        // Pool and feedback paths can patch descriptor contents. Keep their binding
+        // and invalidation behavior, along with that of compute and texel views.
+        const int track = !compute && p->nset > 1 && !pool_mask &&
+                          c->feedback == c->feedback_stop && p->texel_binds < 0;
+        const VkPipelineBindPoint bp = compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
+        const int emitted = record_descriptor_groups(c, p, bp, track);
+        if (tm && emitted && !dirty) __atomic_fetch_add(&g_dyn_rebind, 1, __ATOMIC_RELAXED);
     }
     if (tm) { const uint64_t t4 = now_ns();
         __atomic_fetch_add(&g_desc_ns[0], (t1 - t0) + ta, __ATOMIC_RELAXED); __atomic_fetch_add(&g_desc_ns[1], (t2 - t1) - ta, __ATOMIC_RELAXED);
