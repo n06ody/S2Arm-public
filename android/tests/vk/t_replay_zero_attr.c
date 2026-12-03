@@ -20,6 +20,7 @@
 #include <sys/mman.h>
 #include <time.h>
 extern uint64_t nvn_vk_dbg_dq_recs(void);
+extern uint64_t nvn_vk_dbg_pipe_stat(int which);
 static nvn_gpu_err err;
 static atomic_int retired;
 static unsigned failures;
@@ -97,6 +98,27 @@ int rp_pass_parked(void){return 0;}void rp_pass_prepare_draw(nvn_gpu_cmd c,uint3
 void rp_pass_force_feedback(void) {}   // 高级混合每笔强制重拍（rp_draw.c）：本夹具不链 rp_pass.c，同 rp_pass_prepare_draw 补桩
 static void pass(nvn_gpu_cmd c,int clear){nvn_gpu_pass_desc p={0};p.ncolor=1;p.color[0].view=target_view;p.color[0].load=clear?NVN_GPU_LOAD_CLEAR:NVN_GPU_LOAD_LOAD;p.color[0].store=NVN_GPU_STORE_STORE;p.color[0].clear.f[3]=1;p.w=p.h=64;p.layers=1;nvn_gpu_pass_begin(c,&p);pass_open=1;}
 int rp_pass_begin(nvn_gpu_cmd c){if(!pass_open)pass(c,0);return 1;}void rp_pass_flush(nvn_gpu_cmd c){if(pass_open){nvn_gpu_pass_end(c);pass_open=0;}}
+static void draw_blend_variants(const p_draw *draw) {
+    const uint64_t initial = nvn_vk_dbg_pipe_stat(1);
+    for (unsigned enabled = 0; enabled < 2; enabled++) {
+        rp_S.color.blend_en = enabled;
+        for (unsigned variant = 0; variant < 2; variant++) {
+            rp_S.blend[0] = (blend_st){
+                .src_rgb = variant ? NVN_BLEND_FUNC_SRC_ALPHA : NVN_BLEND_FUNC_ONE,
+                .dst_rgb = NVN_BLEND_FUNC_ZERO, .src_a = NVN_BLEND_FUNC_ONE, .dst_a = NVN_BLEND_FUNC_ZERO,
+                .eq_rgb = variant ? NVN_BLEND_EQUATION_SUB : NVN_BLEND_EQUATION_ADD,
+                .eq_a = NVN_BLEND_EQUATION_ADD,
+            };
+            rp_pso_dirty = 1;
+            rp_draw(active, draw, NULL, draw);
+        }
+        const uint64_t pipes = nvn_vk_dbg_pipe_stat(1) - initial;
+        const unsigned expected = enabled ? 3 : 1;
+        printf("blend-pipe-key dq=%d enabled=%u pipelines=%llu expected=%u\n",
+               dq, enabled, (unsigned long long)pipes, expected);
+        REQUIRE(pipes == expected);
+    }
+}
 // mode 0：只设了 attr0（nattr=1），location 3 在属性表外；mode 1：nattr=4，attr3 的格式是 0、流号指着已用的流 0。
 static void run_case(struct s2a_vk_device *d,const char *dir,int mode){
  nvn_gpu_open_desc od={0};od.host_device=d;od.app_label="real-replay-zero-attr";GPU(nvn_gpu_open(&od,&err));
@@ -112,12 +134,14 @@ static void run_case(struct s2a_vk_device *d,const char *dir,int mode){
  rp_S.vbuf[0].address=(uint64_t)(uintptr_t)(guest+256);rp_S.vbuf[0].size=96;rp_S.color.logic_op=3;rp_S.chmask.mask=15;rp_S.poly.mode=NVN_POLYGON_MODE_FILL;
  GPU(nvn_gpu_cmd_begin(NULL,&active,&err));serial++;
  pass(active,1);unsigned before=emitted;
- p_draw a={0};a.prim=4;a.count=6;a.instances=1;rp_draw(active,&a,NULL,&a);
+ p_draw a={0};a.prim=4;a.count=6;a.instances=1;
+ if (mode == 0) draw_blend_variants(&a);
+ else rp_draw(active,&a,NULL,&a);
  rp_pass_flush(active);nvn_gpu_copy_tex_buf(active,tex,0,0,NULL,rb,0,256,16384);GPU(nvn_gpu_cmd_commit(active,1,done,NULL,&err));GPU(nvn_gpu_fence_wait(1,5000000000ull,&err));
  const uint8_t *q=nvn_gpu_buf_cpu(rb);unsigned bad=0;for(unsigned i=0;i<4096;i++)if(q[i*4]!=255||q[i*4+1]||q[i*4+2]||q[i*4+3]!=255)bad++;
  failures+=bad;
  printf("zero-attr mode=%d：画了 %u 笔，未接 %u 种，首像素 %u,%u,%u,%u，不符像素 %u（期望 location 3 读到 0 → 全红）\n",mode,emitted-before,nvn_unimpl_kinds(),q[0],q[1],q[2],q[3],bad);
- REQUIRE(emitted-before==1);REQUIRE(nvn_unimpl_kinds()==0);
+ REQUIRE(emitted-before==(mode == 0 ? 4u : 1u));REQUIRE(nvn_unimpl_kinds()==0);
  rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);int t=atomic_load(&retired)+1;nvn_gpu_buf_release(rb,retirement,NULL);struct timespec pause={0,1000000};for(int i=0;i<5000&&atomic_load(&retired)<t;i++)nanosleep(&pause,NULL);GPU(nvn_gpu_close(5000000000ull,&err));
 }
 enum { UI2F_NONE, UI2F_INDEX, UI2F_VERTEX, UI2F_INDEX_RANGE, UI2F_VERTEX_RANGE,

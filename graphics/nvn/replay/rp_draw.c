@@ -1850,9 +1850,11 @@ static nvn_gpu_pipe_desc replay_pipe_desc(const p_set_rt *rt, uint32_t prim, int
                 if (!preview) {
                     char nm[40]; snprintf(nm, sizeof nm, "blend_unsupported_fmt_0x%x", (unsigned)pd.cfmt[i]); nvn_unimpl("draw", nm, rec);
                 }
-                pd.color.blend_en &= (uint8_t)~(1u << i); memset(&pd.blend[i], 0, sizeof pd.blend[i]);
+                pd.color.blend_en &= (uint8_t)~(1u << i);
             }
         }
+        // 混合关闭时因子和方程不参与管线，留着会把同一条配方拆开。
+        if (!(pd.color.blend_en & (1u << i))) memset(&pd.blend[i], 0, sizeof pd.blend[i]);
     }
     // 只放着色器真读的属性（attr_mask）和它们用到的流（同旧首遇路径 nvn_vk_first_draw.c 按 attr_mask 取 location）。
     // 游戏设了格式、着色器不读的属性原先也烘进管线：同一程序因这些属性的格式 / 偏移 / 流步长不同就多出管线变体（换管线、首遇编译都跟着涨；
