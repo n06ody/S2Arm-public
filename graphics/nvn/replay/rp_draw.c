@@ -2448,7 +2448,8 @@ afbc_draw_rebind:;
         }
         struct rp_sample_slot *slot = prebind && e->count == 1 && e->cls == NVN_GPU_RES_TEX_SAMP && e->src_reg2 == UINT16_MAX
             ? &g_prebind.slots[st][i] : NULL;
-        if (slot && reuse && !rp_args_dirty[st] && rp_args_ubo[st] && slot->serial) {
+        // 直接槽的句柄不依赖 UBO。登记、内容与映射代际已在本笔 pin 时核对。
+        if (slot && reuse && !rp_args_dirty[st] && slot->serial) {
             tv[st][i] = slot->view;
             ts[st][i] = slot->sampler;
             continue;
