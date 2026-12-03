@@ -10,6 +10,7 @@ static VkBuffer original[2], bound[16];
 static VkDeviceSize offsets[16];
 static VkBuffer *capture;
 static PFN_vkCmdBindVertexBuffers real_bind;
+static PFN_vkCmdBindVertexBuffers2EXT real_sized_bind;
 static _Atomic unsigned retired_buffers;
 
 int __real_nvn_plat_flag(const char *, int);
@@ -28,15 +29,30 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateBuffer(VkDevice device, const VkBu
 _Static_assert(__builtin_types_compatible_p(__typeof__(&__wrap_vkCreateBuffer), PFN_vkCreateBuffer),
                "vkCreateBuffer signature");
 
-static VKAPI_ATTR void VKAPI_CALL observe_bind(VkCommandBuffer cmd, uint32_t first, uint32_t count,
-                                              const VkBuffer *buffers, const VkDeviceSize *offset) {
+static void note_bind(uint32_t first, uint32_t count, const VkBuffer *buffers, const VkDeviceSize *offset) {
     REQUIRE(observed_draws < 5 && count && first < 16 && count <= 16 - first);
     binds[observed_draws]++;
     for (uint32_t i = 0; i < count; i++) { bound[first + i] = buffers[i]; offsets[first + i] = offset[i]; }
+}
+
+static VKAPI_ATTR void VKAPI_CALL observe_bind(VkCommandBuffer cmd, uint32_t first, uint32_t count,
+                                              const VkBuffer *buffers, const VkDeviceSize *offset) {
+    note_bind(first, count, buffers, offset);
     real_bind(cmd, first, count, buffers, offset);
 }
 _Static_assert(__builtin_types_compatible_p(__typeof__(&observe_bind), PFN_vkCmdBindVertexBuffers),
                "vkCmdBindVertexBuffers signature");
+
+static VKAPI_ATTR void VKAPI_CALL observe_sized_bind(VkCommandBuffer cmd, uint32_t first, uint32_t count,
+                                                    const VkBuffer *buffers, const VkDeviceSize *offset,
+                                                    const VkDeviceSize *sizes, const VkDeviceSize *strides) {
+    note_bind(first, count, buffers, offset);
+    REQUIRE(sizes && !strides);
+    for (uint32_t i = 0; i < count; i++) REQUIRE(sizes[i] == 256 - offset[i]);
+    real_sized_bind(cmd, first, count, buffers, offset, sizes, strides);
+}
+_Static_assert(__builtin_types_compatible_p(__typeof__(&observe_sized_bind), PFN_vkCmdBindVertexBuffers2EXT),
+               "vkCmdBindVertexBuffers2EXT signature");
 
 static PFN_vkVoidFunction observe_command(const char *name) {
     return !strcmp(name, "vkCmdBindVertexBuffers") ? (PFN_vkVoidFunction)observe_bind : NULL;
@@ -67,6 +83,8 @@ int main(int argc, char **argv) {
     REQUIRE(!s2a_vk_device_create(&device, why, sizeof why));
     real_bind = (PFN_vkCmdBindVertexBuffers)__real_vkGetDeviceProcAddr(device.device, "vkCmdBindVertexBuffers");
     REQUIRE(real_bind);
+    real_sized_bind = device.bind_vertex_buffers2;
+    if (real_sized_bind) device.bind_vertex_buffers2 = observe_sized_bind;
     observer_reset();
     observed_command = observe_command;
     observed_sample_sets = no_sample_sets;

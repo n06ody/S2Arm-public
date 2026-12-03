@@ -458,6 +458,10 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         else if (has_device_extension(out->physical, "VK_KHR_robustness2"))
             robust2_ext = "VK_KHR_robustness2";
     }
+    const int has_vbuf2 = has_device_extension(out->physical, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT vbuf2_supported = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT,
+    };
     VkPhysicalDeviceRobustness2FeaturesEXT robust2_supported = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
     };
@@ -486,6 +490,7 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
             query.pNext = &border;
         }
         if (descriptor_query) { descriptor_supported.pNext = query.pNext; query.pNext = &descriptor_supported; }
+        if (has_vbuf2) { vbuf2_supported.pNext = query.pNext; query.pNext = &vbuf2_supported; }
         if (robust2_ext) { robust2_supported.pNext = query.pNext; query.pNext = &robust2_supported; }
         vkGetPhysicalDeviceFeatures2(out->physical, &query);
         if (descriptor_query) {
@@ -524,7 +529,7 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     const int want_cache_ctl = prop_int("debug.s2a.nvk_pipe_cache_ctl", 1) != 0;
     const int cache_ctl_enable = want_cache_ctl && has_cache_ctl &&
                                  cache_ctl_supported.pipelineCreationCacheControl == VK_TRUE;
-    const char *device_ext[28];
+    const char *device_ext[29];
     uint32_t device_ext_count = 0;
     const uint32_t robust2_ext_at = device_ext_count;
     if (robust2_supported.robustBufferAccess2) {
@@ -540,6 +545,9 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         out->robust_buffer_access2_enabled = out->robust_uniform_alignment && out->robust_storage_alignment;
         if (out->robust_buffer_access2_enabled) device_ext[device_ext_count++] = robust2_ext;
     }
+    const uint32_t vbuf2_ext_at = device_ext_count;
+    int vbuf2_enabled = has_vbuf2 && vbuf2_supported.extendedDynamicState && out->robust_buffer_access2_enabled;
+    if (vbuf2_enabled) device_ext[device_ext_count++] = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
     if (hqr_enable) device_ext[device_ext_count++] = VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME;
     // 反馈没有独立的 feature 位。实例仍申请 1.1，物理设备报 1.3 也须实际启用 EXT。
     const int pipe_feedback_core = s2a_vk_effective_api(out->properties.apiVersion) >= VK_API_VERSION_1_3;
@@ -798,6 +806,14 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         robust2_enabled.pNext = (void *)device_info.pNext;
         device_info.pNext = &robust2_enabled;
     }
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT vbuf2_features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT,
+        .extendedDynamicState = VK_TRUE,
+    };
+    if (vbuf2_enabled) {
+        vbuf2_features.pNext = (void *)device_info.pNext;
+        device_info.pNext = &vbuf2_features;
+    }
     if (gpl.graphicsPipelineLibrary) {
         gpl.pNext = (void *)device_info.pNext;
         device_info.pNext = &gpl;
@@ -813,6 +829,18 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         device_info.pNext = gpl.pNext;
         gpl.graphicsPipelineLibrary = VK_FALSE;
         S2A_DLOG("[s2a] vk graphics pipeline library: device create rejected (%d), retry without GPL\n", (int)device_result);
+        device_result = vkCreateDevice(out->physical, &device_info, NULL, &out->device);
+    }
+    if (vbuf2_enabled &&
+        (device_result == VK_ERROR_FEATURE_NOT_PRESENT || device_result == VK_ERROR_EXTENSION_NOT_PRESENT)) {
+        const uint32_t tail = device_info.enabledExtensionCount - vbuf2_ext_at - 1;
+        memmove(device_ext + vbuf2_ext_at, device_ext + vbuf2_ext_at + 1, tail * sizeof device_ext[0]);
+        device_info.enabledExtensionCount--;
+        device_info.pNext = vbuf2_features.pNext;
+        vbuf2_enabled = 0;
+        out->device_extension_count = device_info.enabledExtensionCount;
+        S2A_DLOG("[s2a] vk sized vertex binding: device create rejected (%d), retry without extended dynamic state\n",
+                 (int)device_result);
         device_result = vkCreateDevice(out->physical, &device_info, NULL, &out->device);
     }
     if (out->robust_buffer_access2_enabled &&
@@ -831,6 +859,12 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     S2A_DLOG("[s2a] vk robust buffer access2: enabled=%d uniform_align=%llu storage_align=%llu\n",
              out->robust_buffer_access2_enabled, (unsigned long long)out->robust_uniform_alignment,
              (unsigned long long)out->robust_storage_alignment);
+    if (vbuf2_enabled) {
+        out->bind_vertex_buffers2 = (PFN_vkCmdBindVertexBuffers2EXT)vkGetDeviceProcAddr(out->device, "vkCmdBindVertexBuffers2EXT");
+        out->bind_vbuf2_enabled = out->bind_vertex_buffers2 != NULL;
+    }
+    S2A_DLOG("[s2a] vk sized vertex binding: ext=%d feature=%d enabled=%d\n",
+             has_vbuf2, vbuf2_supported.extendedDynamicState == VK_TRUE, out->bind_vbuf2_enabled);
     if (hqr_enable) {
         out->reset_query_pool = (PFN_vkResetQueryPoolEXT)vkGetDeviceProcAddr(out->device, "vkResetQueryPoolEXT");
         out->host_query_reset_enabled = out->reset_query_pool != NULL;

@@ -147,8 +147,8 @@ static nvn_gpu_upload_route mirror_upload_range_locked(nvn_gpu_buf b, uint64_t o
     return route;
 }
 
-nvn_gpu_upload_route nvn_gpu_buf_mirror_upload(nvn_gpu_buf b, uint64_t off, const void *src, uint64_t *bytes, int ordered) {
-    if (ordered || !b || !src || !bytes || !*bytes) return NVN_GPU_UPLOAD_MAIN;
+nvn_gpu_upload_route nvn_gpu_buf_mirror_upload(nvn_gpu_buf b, uint64_t off, const void *src, uint64_t *bytes, int flags) {
+    if ((flags & NVN_GPU_UPLOAD_ORDERED) || !b || !src || !bytes || !*bytes) return NVN_GPU_UPLOAD_MAIN;
     const int owner = g.mirror_owner;
     if (owner) {
         if (atomic_load_explicit(&g_mirror_uploads, memory_order_relaxed) & MIRROR_UPLOAD_CLOSED)
@@ -160,7 +160,10 @@ nvn_gpu_upload_route nvn_gpu_buf_mirror_upload(nvn_gpu_buf b, uint64_t off, cons
         if (b->mirror_generation && b->mapped && (b->memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
             off <= b->bytes && *bytes <= b->bytes - off) {
             route = owner ? mirror_upload_range_locked(b, off, bytes) : NVN_GPU_UPLOAD_DIRECT;
-            if (route == NVN_GPU_UPLOAD_DIRECT) memcpy(b->mapped + off, src, (size_t)*bytes);
+            if (route == NVN_GPU_UPLOAD_DIRECT) {
+                if (flags & NVN_GPU_UPLOAD_FORBID_DIRECT) route = NVN_GPU_UPLOAD_PRE;
+                else memcpy(b->mapped + off, src, (size_t)*bytes);
+            }
         }
         mirror_upload_leave();
     }

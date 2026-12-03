@@ -64,7 +64,7 @@
 #include "spirv_compliance.h"   // #1865 统一装载闸：能力 / 扩展 / 存储类字节声明扫描
 #include "../capprobe/capprobe.h"
 #include "direct/sha256.h"
-_Static_assert(NVN_GPU_CONTRACT_VERSION == 31, "核对 Vulkan 后端与新版 NVN GPU 契约");
+_Static_assert(NVN_GPU_CONTRACT_VERSION == 32, "核对 Vulkan 后端与新版 NVN GPU 契约");
 #include "nvn_vk_pass_dep.h"
 // 通道外部依赖只挡片元阶段（pass_deps）：下一个通道的顶点 / 分块可以和上一个通道的片元重叠，不再每开一个通道排空一次
 //   （0100F2C0115B6000 洞穴每帧 130 个通道，小通道每个 0.05–0.07 ms 固定开销；放松上限 GPU 忙 31.4 → 27.8 ms）。
@@ -502,7 +502,7 @@ struct nvn_gpu_cmd_s {
     uint32_t pass_natt;
     nvn_gpu_dyn dyn;
     int has_dyn;
-    struct { nvn_gpu_buf buf, bound; uint64_t off, bound_off; } vbuf[16];
+    struct { nvn_gpu_buf buf, bound; uint64_t off, size, bound_off, bound_size; } vbuf[16];
     struct { nvn_gpu_binding b; } binds[6][64];   // 每阶段一张表，bind 只替换该阶段
     uint32_t nbinds[6];
     uint8_t pool_active;
@@ -532,7 +532,7 @@ struct nvn_gpu_cmd_s {
         VkPipeline gpipe;                                  // 绑着的图形管线（空 = 不知道）
         uint8_t vp_ok, sc_ok, bc_ok, st_ok, db_ok, ib_ok;
         VkViewport vp; VkRect2D sc; float bc[4]; uint32_t st[2][3]; float db[3];
-        uint16_t vb_ok; VkBuffer vb[16]; VkDeviceSize vboff[16];
+        uint16_t vb_ok; VkBuffer vb[16]; VkDeviceSize vboff[16], vbsz[16];
         VkBuffer ib; VkDeviceSize ioff; VkIndexType it;
         uint8_t push_ok[6]; VkPipelineLayout push_layout[6]; uint32_t push_off[6], push_bytes[6], push_gen[6];
     } es;
@@ -670,6 +670,7 @@ struct nvn_gpu_vk {
     int dirty_on, dirty_subgroup, dirty_copy_attempted;
     int land_readback;
     int mirror_owner;
+    int sized_vbuf;
     int vbuf_batch;                 // 会话内固定；debug.s2a.nvk_replay_cpu_cuts 缺省开启
     int xfer_batch;                 // 会话内固定；debug.s2a.nvk_xfer_batch 缺省 1
     int tex_upload_pool;            // 会话内固定；debug.s2a.nvk_tex_upload_pool 缺省 1
@@ -2919,8 +2920,9 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     memset(g_sh_ht, 0, sizeof g_sh_ht);
     g_sh_shared = g_sh_made = 0;
     g.dev = dev;
-    // 会话内保持固定。未启用 Robustness2 时默认沿用页账和整镜像栅栏。
-    g.mirror_owner = nvn_plat_flag("nvk_buf_range_owner", dev->robust_buffer_access2_enabled) != 0;
+    // 会话内保持固定。默认仅在 Robustness2 和有限顶点绑定均可用时启用范围所有权。
+    g.sized_vbuf = dev->robust_buffer_access2_enabled && dev->bind_vbuf2_enabled;
+    g.mirror_owner = nvn_plat_flag("nvk_buf_range_owner", g.sized_vbuf) != 0;
     if (s2a_vk_effective_api(dev->properties.apiVersion) >= VK_API_VERSION_1_1)
         g.image_requirements2 = (PFN_vkGetImageMemoryRequirements2)vkGetDeviceProcAddr(dev->device, "vkGetImageMemoryRequirements2");
     g.dedicated_rt_alloc = g.image_requirements2 && nvn_plat_flag("nvk_dedicated_rt_alloc", 1) == 1;
@@ -2963,7 +2965,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
         }
     }
     g.d = dev->device;
-    vk_dq_init(g.d);
+    vk_dq_init(g.d, dev->bind_vertex_buffers2);
     g.phys = dev->physical;
     g.dirty_on = nvn_plat_flag("nvk_land_bitmap", 1) != 0;
     if (g.dirty_on && dev->properties.apiVersion >= VK_API_VERSION_1_1) {
@@ -7191,13 +7193,22 @@ void nvn_gpu_set_dyn(nvn_gpu_cmd ch, const nvn_gpu_dyn *d) {
     c->has_dyn = 1;
 }
 
-void nvn_gpu_set_vbuf(nvn_gpu_cmd ch, uint32_t stream, nvn_gpu_buf bh, uint64_t off) {
+void nvn_gpu_set_vbuf_range(nvn_gpu_cmd ch, uint32_t stream, nvn_gpu_buf bh, uint64_t off, uint64_t bytes) {
     struct nvn_gpu_cmd_s *c = ch;
     if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
     if (stream >= 16) { set_sticky(c, NVN_GPU_E_ARG, "顶点流 %u 越界", stream); return; }
+    if (g.sized_vbuf && bh && (off >= bh->bytes || bytes > bh->bytes - off)) {
+        set_sticky(c, NVN_GPU_E_ARG, "顶点流 %u 范围越界", stream);
+        return;
+    }
     c->vbuf[stream].buf = bh;
     c->vbuf[stream].off = off;
+    c->vbuf[stream].size = bytes;
     if (bh) cmd_ref(c, bh, REF_BUF);   // 绑定只保活；实际 fetch 由 nvn_gpu_draw 登记
+}
+
+void nvn_gpu_set_vbuf(nvn_gpu_cmd ch, uint32_t stream, nvn_gpu_buf bh, uint64_t off) {
+    nvn_gpu_set_vbuf_range(ch, stream, bh, off, 0);
 }
 
 // 先按地址查活视图表，再保活，绝不把旧 u.b 的 buffer 指针当作 view 解引用。
@@ -7836,7 +7847,8 @@ static void mirror_draw_vbufs(struct nvn_gpu_cmd_s *c, const nvn_gpu_draw_args *
             }
         }
         const uint64_t attr_end = p->vfetch[s].last;
-        uint64_t available = off <= b->bytes ? b->bytes - off : 0;
+        const uint64_t bound_size = c->vbuf[s].bound_size;
+        uint64_t available = bound_size;
         // 普通 robustBufferAccess 允许按 stride 向下取整的绑定边界；越界可读 backing 内其它字节。
         if (stride && g.dev->core_features.robustBufferAccess) available -= available % stride;
         if (known && first <= last && last <= UINT32_MAX && !(p->vfetch_unknown >> s & 1) &&
@@ -7845,8 +7857,8 @@ static void mirror_draw_vbufs(struct nvn_gpu_cmd_s *c, const nvn_gpu_draw_args *
             const uint64_t hi = last * stride + attr_end;
             mirror_use(c, b, off + lo, hi - lo);
         } else if (g.dev->robust_buffer_access2_enabled && off < b->bytes) {
-            // 仍未知顶点序号，但 Robustness2 保证不会读到 Vulkan 绑定点之前。
-            mirror_use(c, b, off, b->bytes - off);
+            // 顶点号未知时保护整个实际绑定；Robustness2 限制越界取数。
+            mirror_use(c, b, off, bound_size);
         } else mirror_use(c, b, 0, b->bytes);
     }
 }
@@ -7953,10 +7965,14 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
         if (!c->vbuf[s].buf) continue;
         VkBuffer vb = c->vbuf[s].buf->buffer;
         VkDeviceSize off = c->vbuf[s].off;
-        if ((c->es.vb_ok >> s & 1) && c->es.vb[s] == vb && c->es.vboff[s] == off) continue;
-        c->es.vb[s] = vb; c->es.vboff[s] = off; c->es.vb_ok |= (uint16_t)(1u << s);
+        const uint64_t buffer_size = c->vbuf[s].buf->bytes;
+        const VkDeviceSize tail = off < buffer_size ? buffer_size - off : 0;
+        const VkDeviceSize size = g.sized_vbuf && c->vbuf[s].size ? c->vbuf[s].size : tail;
+        if ((c->es.vb_ok >> s & 1) && c->es.vb[s] == vb && c->es.vboff[s] == off && c->es.vbsz[s] == size) continue;
+        c->es.vb[s] = vb; c->es.vboff[s] = off; c->es.vbsz[s] = size; c->es.vb_ok |= (uint16_t)(1u << s);
         c->vbuf[s].bound = c->vbuf[s].buf;
         c->vbuf[s].bound_off = off;
+        c->vbuf[s].bound_size = size;
         changed_vbuf |= 1u << s;
     }
     // 只发送连续的变化槽。位图仅低 16 位，按首槽右移后取反必非零，可数出这一段的连续 1。
@@ -7964,7 +7980,9 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
     while (changed_vbuf) {
         uint32_t first = (uint32_t)__builtin_ctz(changed_vbuf);
         uint32_t count = g.vbuf_batch ? (uint32_t)__builtin_ctz(~(changed_vbuf >> first)) : 1;
-        vkCmdBindVertexBuffers(c->cb, first, count, c->es.vb + first, c->es.vboff + first);
+        if (g.sized_vbuf)
+            dq_bind_sized_vbufs(c->cb, first, count, c->es.vb + first, c->es.vboff + first, c->es.vbsz + first);
+        else vkCmdBindVertexBuffers(c->cb, first, count, c->es.vb + first, c->es.vboff + first);
         c->es_count[ES_VB]++;
         changed_vbuf &= ~(((1u << count) - 1) << first);
     }

@@ -30,13 +30,15 @@
     X(vkCmdWriteTimestamp) X(vkCmdBindTransformFeedbackBuffersEXT) X(vkCmdBeginTransformFeedbackEXT) X(vkCmdEndTransformFeedbackEXT) X(vkCmdDrawIndirectByteCountEXT) X(vkCmdDrawIndirectCount) X(vkCmdDrawIndexedIndirectCount) X(vkCmdBeginQuery) X(vkCmdEndQuery)
 #define DQ_SYNC(X) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkAllocateCommandBuffers) X(vkResetCommandPool) X(vkQueueSubmit) X(vkQueuePresentKHR) X(vkQueueWaitIdle) X(vkDeviceWaitIdle) \
     X(vkDestroyCommandPool) X(vkFreeCommandBuffers) X(vkResetCommandBuffer)
+#define DQ_OPTIONAL_CMDS(X) X(vkCmdBindVertexBuffers2EXT)
 #define DQ_REAL(f) static PFN_##f r_##f;
+DQ_OPTIONAL_CMDS(DQ_REAL)
 DQ_CMDS(DQ_REAL)   // 命令缓冲之外的那几个入口（提交、呈现、池）直接调符号：它们没有版本 / 扩展的问题，宿主用例对其中几个打了桩
 #define DQ_OP(f) OP_##f,
-enum { OP_WRAP, DQ_CMDS(DQ_OP) OP_FILL, OP_N };   // OP_FILL：暂存填充（nvn_gpu_arena_fill），不是 Vulkan 调用
+enum { OP_WRAP, DQ_CMDS(DQ_OP) DQ_OPTIONAL_CMDS(DQ_OP) OP_FILL, OP_N };   // OP_FILL：暂存填充（nvn_gpu_arena_fill），不是 Vulkan 调用
 // 诊断读数：每类调用经过包装多少次（不管开关开没开）。backend_vulkan_wsi.inc 随「对象读数」每 300 帧打一行。
 #define DQ_NAME(f) #f,
-static const char *const g_dq_names[OP_N] = { "wrap", DQ_CMDS(DQ_NAME) "fill" };
+static const char *const g_dq_names[OP_N] = { "wrap", DQ_CMDS(DQ_NAME) DQ_OPTIONAL_CMDS(DQ_NAME) "fill" };
 static uint64_t g_dq_cnt[OP_N];
 #define DQ_COUNT(op) __atomic_fetch_add(&g_dq_cnt[op], 1, __ATOMIC_RELAXED)
 
@@ -262,6 +264,13 @@ static void dq_run(const dq_rec_hdr *h) {
         r_vkCmdBindDescriptorSets(cb, a->bp, a->l, a->first, a->n, s, a->ndyn, a->ndyn ? (const uint32_t *)(s + a->n) : NULL); break; }
     case OP_vkCmdBindVertexBuffers: { const a_range *a = (const void *)p; const VkBuffer *b = (const void *)(p + sizeof *a);
         r_vkCmdBindVertexBuffers(cb, a->first, a->n, b, (const VkDeviceSize *)(b + a->n)); break; }
+    case OP_vkCmdBindVertexBuffers2EXT: {
+        const a_range *a = (const void *)p;
+        const VkBuffer *b = (const void *)(p + sizeof *a);
+        const VkDeviceSize *o = (const void *)(b + a->n);
+        r_vkCmdBindVertexBuffers2EXT(cb, a->first, a->n, b, o, o + a->n, NULL);
+        break;
+    }
     case OP_vkCmdBindIndexBuffer: { const a_index *a = (const void *)p; r_vkCmdBindIndexBuffer(cb, a->b, a->off, a->t); break; }
     case OP_vkCmdSetViewport: { const a_range *a = (const void *)p; r_vkCmdSetViewport(cb, a->first, a->n, (const VkViewport *)(p + sizeof *a)); break; }
     case OP_vkCmdSetScissor: { const a_range *a = (const void *)p; r_vkCmdSetScissor(cb, a->first, a->n, (const VkRect2D *)(p + sizeof *a)); break; }
@@ -478,6 +487,22 @@ static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdBindDescriptorSets(VkCommandBuffer
 static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdBindVertexBuffers(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkBuffer *b, const VkDeviceSize *o) {
     { DQ_BEGIN(OP_vkCmdBindVertexBuffers, a_range, DQ_ARR(VkBuffer, b, n) + DQ_ARR(VkDeviceSize, o, n)); *a = (a_range){first, n}; dq_put(&at_, b, DQ_ARR(VkBuffer, b, n)); dq_put(&at_, o, DQ_ARR(VkDeviceSize, o, n)); dq_rec_end(base_); return; }
     direct: DQ_DIRECT(vkCmdBindVertexBuffers, cb, first, n, b, o); }
+// 只传绑定长度。步长仍由管线描述给出。
+static DQ_U void dq_bind_sized_vbufs(VkCommandBuffer cb, uint32_t first, uint32_t n,
+                                    const VkBuffer *b, const VkDeviceSize *o, const VkDeviceSize *sizes) {
+    {
+        DQ_BEGIN(OP_vkCmdBindVertexBuffers2EXT, a_range,
+                 DQ_ARR(VkBuffer, b, n) + DQ_ARR(VkDeviceSize, o, n) + DQ_ARR(VkDeviceSize, sizes, n));
+        *a = (a_range){first, n};
+        dq_put(&at_, b, DQ_ARR(VkBuffer, b, n));
+        dq_put(&at_, o, DQ_ARR(VkDeviceSize, o, n));
+        dq_put(&at_, sizes, DQ_ARR(VkDeviceSize, sizes, n));
+        dq_rec_end(base_);
+        return;
+    }
+direct:
+    DQ_DIRECT(vkCmdBindVertexBuffers2EXT, cb, first, n, b, o, sizes, NULL);
+}
 static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdBindIndexBuffer(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, VkIndexType t) {
     { DQ_BEGIN(OP_vkCmdBindIndexBuffer, a_index, 0); *a = (a_index){b, off, t}; (void)at_; dq_rec_end(base_); return; } direct: DQ_DIRECT(vkCmdBindIndexBuffer, cb, b, off, t); }
 static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdSetBlendConstants(VkCommandBuffer cb, const float c[4]) {
@@ -557,9 +582,10 @@ static void dq_poll(void) {
     if (on != DQ_ON()) { atomic_store_explicit(&g_dq_on, on, memory_order_relaxed); VKLOG("两级回放%s（debug.s2a.nvk_dq）", on ? "开：vkCmd* 调用交给录制线程" : "关：回放线程自己录"); }
 }
 // 设备建好之后、第一处 Vulkan 命令之前调一次。取不到环内存就一直按「关」走。
-static void vk_dq_init(VkDevice dev) {
+static void vk_dq_init(VkDevice dev, PFN_vkCmdBindVertexBuffers2EXT bind_vertex_buffers2) {
 #define DQ_GET(f) r_##f = (PFN_##f)vkGetDeviceProcAddr(dev, #f);
     DQ_CMDS(DQ_GET)
+    r_vkCmdBindVertexBuffers2EXT = bind_vertex_buffers2;
     // The instance requests Vulkan 1.1: use the explicitly enabled KHR aliases.
     r_vkCmdDrawIndirectCount = (PFN_vkCmdDrawIndirectCount)vkGetDeviceProcAddr(dev, "vkCmdDrawIndirectCountKHR");
     r_vkCmdDrawIndexedIndirectCount = (PFN_vkCmdDrawIndexedIndirectCount)vkGetDeviceProcAddr(dev, "vkCmdDrawIndexedIndirectCountKHR");

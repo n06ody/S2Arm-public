@@ -184,7 +184,7 @@ static void log_drop(struct mirror *m) { free(m->stale); free(m->stale_sum); m->
 // 弱链接[replay]：nvn_gpu_buf_mirror_track
 // 弱链接[replay]：nvn_gpu_buf_mirror_upload
 int nvn_gpu_buf_mirror_track(nvn_gpu_buf b, nvn_gpu_mirror_snapshot_fn snapshot, const void *user) __attribute__((weak));
-nvn_gpu_upload_route nvn_gpu_buf_mirror_upload(nvn_gpu_buf b, uint64_t off, const void *src, uint64_t *bytes, int ordered) __attribute__((weak));
+nvn_gpu_upload_route nvn_gpu_buf_mirror_upload(nvn_gpu_buf b, uint64_t off, const void *src, uint64_t *bytes, int flags) __attribute__((weak));
 static int mirror_snapshot(nvn_gpu_buf b, const void *pool, uint64_t off, uint64_t bytes, void *dst);
 void nvn_vk_cold_mirror_track(nvn_gpu_buf) __attribute__((weak));
 void nvn_vk_cold_mirror_host_write(nvn_gpu_buf, uint64_t, uint64_t) __attribute__((weak));
@@ -322,7 +322,7 @@ static int gw_covers_page(const struct shadow *s, int mi, uint64_t k, size_t ps,
 
 // 把游戏内存的 [a, b)（池内偏移）传进镜像，绕开 GPU 写过、还没回写落地的那些段：
 // 那些字节镜像里的才是新的，游戏内存里是旧的（同步按页，一页里别的字节脏了不能连它一起盖回去）。
-static uint64_t sync_write(nvn_gpu_cmd xc, uint8_t *direct, struct shadow *s, struct mirror *m, uint64_t a, uint64_t b, int ordered) {
+static uint64_t sync_write(nvn_gpu_cmd xc, uint8_t *direct, struct shadow *s, struct mirror *m, uint64_t a, uint64_t b, int flags) {
     uint64_t host_bytes = 0;
     while (a < b) {
         uint64_t stop = b, skip_to = 0;   // 找起点落在 [a, b) 里最靠前的一段；a 本身在某段里就先跳过去
@@ -334,7 +334,7 @@ static uint64_t sync_write(nvn_gpu_cmd xc, uint8_t *direct, struct shadow *s, st
         uint64_t bytes = stop - a;
         int host_write = direct != NULL;
         if (m->range_owner || (direct && nvn_gpu_buf_mirror_track && nvn_gpu_buf_mirror_upload)) {
-            nvn_gpu_upload_route route = nvn_gpu_buf_mirror_upload(m->buf, a, s->mem + a, &bytes, ordered);
+            nvn_gpu_upload_route route = nvn_gpu_buf_mirror_upload(m->buf, a, s->mem + a, &bytes, flags);
             host_write = route == NVN_GPU_UPLOAD_DIRECT;
             if (!host_write) {
                 uint64_t last = route == NVN_GPU_UPLOAD_MAIN ? rp_sub_serial() : 0;
@@ -636,7 +636,9 @@ static inline void sync_cpu_run(struct shadow *s, struct mirror *m, const uint8_
         const int cleared = clear_xfer_buf(a, b - a);
         uint64_t last = rp_sub_serial();
         if (m->range_owner) {
-            uint64_t host_bytes = sync_write(NULL, NULL, s, m, lo, hi, landing || cleared);
+            // sync_write 已裁掉在途落地的字节。其余字节仍可录前置传输。
+            int flags = cleared ? NVN_GPU_UPLOAD_ORDERED : landing ? NVN_GPU_UPLOAD_FORBID_DIRECT : 0;
+            uint64_t host_bytes = sync_write(NULL, NULL, s, m, lo, hi, flags);
             rp_perf_add(RP_PERF_BUF_SYNC_DIRECT_KB, host_bytes / 1024);
         } else {
             last = 0;

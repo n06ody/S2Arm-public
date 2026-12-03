@@ -39,7 +39,7 @@
 extern "C" {
 #endif
 
-#define NVN_GPU_CONTRACT_VERSION 31   // 改任何签名或语义 +1；两个后端与核心同批改，t_nvn_backend.c 的签名表同批改
+#define NVN_GPU_CONTRACT_VERSION 32   // 改任何签名或语义 +1；两个后端与核心同批改，t_nvn_backend.c 的签名表同批改
 /* 定稿 #1（调用形式）：链接期直接调用 nvn_gpu_*。每个平台构建只链一个后端，Metal 3 / 4 的选择留在 Metal 后端内部。
    理由：零间接、可内联；同进程 A/B 对照没有真实消费者，不为它新增注册实体（vickwv 同意）。 */
 
@@ -192,6 +192,8 @@ uint8_t *nvn_gpu_buf_cpu(nvn_gpu_buf b);   // CPU 地址（DEVICE 为 NULL）。
 // 可选池镜像上传（后端持有使用区间）。新镜像在交给任何命令前登记。
 // 写入 [off, off+*bytes) 的首段，回填本次处理的正字节数。DIRECT 已拷贝，PRE/MAIN 由回放录有序传输。
 // PRE 排在本段主命令前、已提交命令后；MAIN 排在本段已录主命令后。池镜像仅由同一回放提交线程使用。
+// ORDERED 强制走 MAIN；FORBID_DIRECT 禁止直写，未与本段命令冲突的字节仍可走 PRE。
+enum { NVN_GPU_UPLOAD_ORDERED = 1, NVN_GPU_UPLOAD_FORBID_DIRECT = 2 };
 typedef enum {
     NVN_GPU_UPLOAD_PRE, NVN_GPU_UPLOAD_MAIN, NVN_GPU_UPLOAD_DIRECT
 } nvn_gpu_upload_route;
@@ -199,7 +201,7 @@ typedef enum {
 // snapshot 仅在提交线程录制时调用；user 保持有效到 replay 释放镜像。登记返回 1 表示启用区间所有权。
 typedef int (*nvn_gpu_mirror_snapshot_fn)(nvn_gpu_buf b, const void *user, uint64_t off, uint64_t bytes, void *dst);
 int nvn_gpu_buf_mirror_track(nvn_gpu_buf b, nvn_gpu_mirror_snapshot_fn snapshot, const void *user);
-nvn_gpu_upload_route nvn_gpu_buf_mirror_upload(nvn_gpu_buf b, uint64_t off, const void *src, uint64_t *bytes, int ordered);
+nvn_gpu_upload_route nvn_gpu_buf_mirror_upload(nvn_gpu_buf b, uint64_t off, const void *src, uint64_t *bytes, int flags);
 // 释放。retired 可为 NULL；非 NULL 时在最后一次使用（总则 ①–④）结束后恰好调一次。线程：[任意]。NULL 句柄无操作。
 void nvn_gpu_buf_release(nvn_gpu_buf b, nvn_gpu_retired_fn retired, void *user);
 // 本 cmd 会经 GPU 地址间接用到 b（总则 ④）：后端保活到该 cmd 完成，并保证执行时驻留（Metal 驻留集 / useResource；Vulkan 只保活）。线程：[提交]。
@@ -422,6 +424,8 @@ typedef struct {
 void nvn_gpu_set_pipe(nvn_gpu_cmd c, nvn_gpu_pipe p);       // 线程：[提交]，通道内
 void nvn_gpu_set_dyn(nvn_gpu_cmd c, const nvn_gpu_dyn *d);   // 线程：[提交]，通道内
 void nvn_gpu_set_vbuf(nvn_gpu_cmd c, uint32_t stream, nvn_gpu_buf b, uint64_t off);   // b = NULL 解绑（读 0）
+// 可选：把 NVN 的非零绑定长度交给能实际限制顶点取数的后端。旧入口仍可用。
+void nvn_gpu_set_vbuf_range(nvn_gpu_cmd c, uint32_t stream, nvn_gpu_buf b, uint64_t off, uint64_t bytes);
 
 // 绑定一项：ent 是当前管线该阶段着色器布局（nvn_gpu_layout.ent[]）里的下标，cls 必须与该项一致。
 /* 定稿 #5：首版沿安卓现行四 set + descriptor pool，不要求 push descriptor。核心管 NVN 状态与「NVN 句柄 → 资源」的解析（描述符池、tex_base / samp_base、

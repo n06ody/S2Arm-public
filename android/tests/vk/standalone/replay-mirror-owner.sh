@@ -22,7 +22,7 @@ for f in graphics/nvn/replay/rp_draw.c graphics/nvn/replay/rp_buf.c graphics/nvn
 done
 build_test() {
     cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
-    -ffunction-sections -fdata-sections -DS2A_LAND_READBACK_TEST -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" \
+    -ffunction-sections -fdata-sections -DS2A_LAND_READBACK_TEST -DS2A_GPU_LAND_TEST -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" \
     -Wl,--gc-sections -Wl,--wrap=vkQueueSubmit,--wrap=vkGetDeviceProcAddr,--wrap=vkGetPhysicalDeviceFeatures2 \
     -lvulkan -lpthread -lm -o "$out/test"
 }
@@ -48,6 +48,14 @@ for dq in 0 1; do
     run_arm "indirect-dq$dq" indirect "$out/tri3.vert.spv" "$out/solid_green.frag.spv"
     run_arm "descriptor-dq$dq" descriptor "$out/mirror_descriptor.comp.spv"
     run_arm "descriptor-basic-dq$dq" descriptor-basic "$out/mirror_descriptor.comp.spv"
+    run_arm "landing-gap-dq$dq" landing-gap
+    run_arm "landing-hit-dq$dq" landing-hit
+    run_arm "landing-clear-dq$dq" landing-clear
+    run_arm "sized-indirect-dq$dq" sized-indirect "$out/mirror_fetch.vert.spv" "$out/solid_green.frag.spv"
+    run_arm "sized-u32-dq$dq" sized-u32 "$out/mirror_fetch.vert.spv" "$out/solid_green.frag.spv"
+    run_arm "sized-fallback-dq$dq" sized-fallback "$out/mirror_fetch.vert.spv" "$out/solid_green.frag.spv"
+    run_arm "sized-off-default-dq$dq" sized-off-default
+    run_arm "sized-missing-entry-default-dq$dq" sized-missing-entry-default
     run_arm "land-dq$dq" land
     run_arm "land-stage-dq$dq" land-stage
 done

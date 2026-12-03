@@ -682,7 +682,7 @@ int main(int argc, char **argv) {
     const char *only = argc > 1 ? argv[1] : NULL;
 #define WANT(id) (!only || !strcmp(only, id))
     pthread_t wd; pthread_create(&wd, NULL, watchdog_main, NULL); pthread_detach(wd);
-    vk_dq_init((VkDevice)(uintptr_t)0x1);
+    vk_dq_init((VkDevice)(uintptr_t)0x1, NULL);
     CHECK(g_dq_ring != NULL && g_dq_on, "队列没起来（环内存 / 录制线程）");
     if (!g_dq_ring) { printf("dq_queue_test：队列没起来\n"); return 1; }
     if (argc == 2 && !strcmp(argv[1], "--two-drainers-only")) {

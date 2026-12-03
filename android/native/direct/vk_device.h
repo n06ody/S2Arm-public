@@ -76,6 +76,8 @@ struct s2a_vk_device {
     int calibrated_timestamps;
     VkPhysicalDeviceFeatures core_features;
     int robust_buffer_access2_enabled;
+    int bind_vbuf2_enabled;
+    PFN_vkCmdBindVertexBuffers2EXT bind_vertex_buffers2;
     VkDeviceSize robust_uniform_alignment, robust_storage_alignment;
     uint32_t device_extension_count;
     // descriptor indexing 仅建可选设备能力；编译器的 non-uniform profile 仍独立关闭。

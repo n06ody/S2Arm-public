@@ -7,6 +7,7 @@
 #define rp_fence_done dispatch_fixture_done
 #define rp_xfer_cmd dispatch_fixture_xfer
 #define nvn_plat_flag dispatch_fixture_flag
+#define __wrap_vkGetDeviceProcAddr dispatch_fixture_get_proc
 #include "t_replay_dispatch_barrier.c"
 #undef main
 #undef rp_sub_serial
@@ -14,6 +15,9 @@
 #undef rp_fence_done
 #undef rp_xfer_cmd
 #undef nvn_plat_flag
+#undef __wrap_vkGetDeviceProcAddr
+
+#include <pthread.h>
 
 static uint64_t serial = 1, submit_fence = 1;
 static nvn_gpu_cmd pre;
@@ -22,7 +26,8 @@ static VkFence held_fence;
 static uint64_t hold_value = 1;
 static unsigned pre_writes, main_writes;
 static int land_override;
-static int basic_robustness;
+static int basic_robustness, hide_sized_bind, hide_sized_entry;
+static int force_clear_order;
 static int owner_override = -1;
 
 int nvn_plat_flag(const char *name, int fallback) {
@@ -70,12 +75,18 @@ extern __typeof__(vkGetPhysicalDeviceFeatures2) __real_vkGetPhysicalDeviceFeatur
 extern __typeof__(vkGetPhysicalDeviceFeatures2) __wrap_vkGetPhysicalDeviceFeatures2;
 VKAPI_ATTR void VKAPI_CALL __wrap_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice d, VkPhysicalDeviceFeatures2 *features) {
     __real_vkGetPhysicalDeviceFeatures2(d, features);
-    if (basic_robustness) {
-        for (VkBaseOutStructure *p = features->pNext; p; p = p->pNext) {
-            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT)
-                ((VkPhysicalDeviceRobustness2FeaturesEXT *)p)->robustBufferAccess2 = VK_FALSE;
-        }
+    for (VkBaseOutStructure *p = features->pNext; p; p = p->pNext) {
+        if (basic_robustness && p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT)
+            ((VkPhysicalDeviceRobustness2FeaturesEXT *)p)->robustBufferAccess2 = VK_FALSE;
+        if (hide_sized_bind && p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT)
+            ((VkPhysicalDeviceExtendedDynamicStateFeaturesEXT *)p)->extendedDynamicState = VK_FALSE;
     }
+}
+
+extern __typeof__(vkGetDeviceProcAddr) __wrap_vkGetDeviceProcAddr;
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice dev, const char *name) {
+    if (hide_sized_entry && name && !strcmp(name, "vkCmdBindVertexBuffers2EXT")) return NULL;
+    return dispatch_fixture_get_proc(dev, name);
 }
 
 static void require_bytes(nvn_gpu_buf buf, unsigned n, uint8_t value) {
@@ -108,31 +119,48 @@ static nvn_gpu_shader load_shader(const char *path, nvn_gpu_stage stage, const n
     return shader;
 }
 
-enum fetch_arm { FETCH_DIRECT, FETCH_INDEXED, FETCH_INSTANCE, FETCH_ZERO, FETCH_INDIRECT };
+enum fetch_arm {
+    FETCH_DIRECT, FETCH_INDEXED, FETCH_INSTANCE, FETCH_ZERO, FETCH_INDIRECT,
+    FETCH_SIZED_INDIRECT, FETCH_SIZED_U32, FETCH_SIZED_FALLBACK,
+};
+extern void nvn_gpu_set_vbuf_range(nvn_gpu_cmd, uint32_t, nvn_gpu_buf, uint64_t, uint64_t) __attribute__((weak));
+
+static void set_sized_stream(nvn_gpu_cmd c, nvn_gpu_buf b, uint64_t size) {
+    if (nvn_gpu_set_vbuf_range) nvn_gpu_set_vbuf_range(c, 1, b, 0, size);
+    else nvn_gpu_set_vbuf(c, 1, b, 0);
+}
 static void run_vertex_fetch(const struct s2a_vk_device *dev, const char *vert, const char *frag, enum fetch_arm arm) {
     const nvn_gpu_open_desc open = {.host_device = (void *)dev};
     GPU(nvn_gpu_open(&open, &err));
-    const int indexed = arm == FETCH_INDEXED, shifted = arm == FETCH_INSTANCE || arm == FETCH_ZERO;
+    const int sized = arm >= FETCH_SIZED_INDIRECT;
+    const int u32 = arm == FETCH_SIZED_U32;
+    const int indexed = arm == FETCH_INDEXED || u32;
+    const int shifted = arm == FETCH_INSTANCE || arm == FETCH_ZERO || sized;
     const float vertices[8][4] = {
         [4] = {-1, -1, 0, 1}, [5] = {3, -1, 0, 1}, [6] = {-1, 3, 0, 1},
     };
     uint8_t contents[sizeof vertices];
     memcpy(contents, vertices, sizeof contents);
-    if (indexed) {
+    if (indexed && !u32) {
         const uint16_t indices[] = {7, 8, 9};
         memcpy(contents + 112, indices, sizeof indices);
     }
     if (shifted) {
         float shifts[8][4] = {{0}};
-        const unsigned first = arm == FETCH_ZERO ? 0 : 3, last = arm == FETCH_ZERO ? 0 : 4;
+        const unsigned first = sized ? 0 : arm == FETCH_ZERO ? 0 : 3;
+        const unsigned last = sized ? 3 : arm == FETCH_ZERO ? 0 : 4;
         for (unsigned i = 0; i < 8; ++i) if (i < first || i > last) shifts[i][0] = 100.0f;
         memcpy(contents, shifts, sizeof shifts);
     }
-    nvn_gpu_buf mirror, rb, positions = NULL, indirect = NULL;
+    nvn_gpu_buf mirror, rb, positions = NULL, indirect = NULL, index = NULL;
     GPU(nvn_gpu_buf_create(sizeof contents, NVN_GPU_MEM_SHARED, contents, &mirror, &err));
     REQUIRE(nvn_gpu_buf_mirror_track(mirror, NULL, NULL));
     if (shifted) GPU(nvn_gpu_buf_create(sizeof vertices, NVN_GPU_MEM_SHARED, vertices, &positions, &err));
-    if (arm == FETCH_ZERO || arm == FETCH_INDIRECT) {
+    if (u32) {
+        const uint32_t indices[] = {4, 5, 6};
+        GPU(nvn_gpu_buf_create(sizeof indices, NVN_GPU_MEM_SHARED, indices, &index, &err));
+    }
+    if (arm == FETCH_ZERO || arm == FETCH_INDIRECT || (sized && !u32)) {
         const VkDrawIndirectCommand cmd = {.vertexCount = 3, .instanceCount = 1, .firstVertex = 4};
         GPU(nvn_gpu_buf_create(sizeof cmd, NVN_GPU_MEM_SHARED, &cmd, &indirect, &err));
     }
@@ -157,7 +185,7 @@ static void run_vertex_fetch(const struct s2a_vk_device *dev, const char *vert, 
         pipe_desc.attr[1].fmt = NVN_FORMAT_RGBA32F;
         pipe_desc.attr[1].stream = 1;
         pipe_desc.stream[1].stride = arm == FETCH_ZERO ? 0 : sizeof vertices[0];
-        pipe_desc.stream[1].divisor = arm == FETCH_ZERO ? 1 : 2;
+        pipe_desc.stream[1].divisor = sized ? 0 : arm == FETCH_ZERO ? 1 : 2;
     }
     pipe_desc.chmask.mask = 0xf;
     pipe_desc.poly.mode = NVN_POLYGON_MODE_FILL;
@@ -166,17 +194,20 @@ static void run_vertex_fetch(const struct s2a_vk_device *dev, const char *vert, 
     GPU(nvn_gpu_pipe_get(&pipe_desc, NVN_GPU_PIPE_SYNC, &pipe, &err));
     nvn_gpu_cmd c;
     GPU(nvn_gpu_cmd_begin(NULL, &c, &err));
-    nvn_gpu_set_vbuf(c, 1, mirror, 0);  // inactive in the direct and indexed arms
+    if (sized) set_sized_stream(c, mirror, 112);
+    else nvn_gpu_set_vbuf(c, 1, mirror, 0);  // inactive in the direct and indexed arms
     const nvn_gpu_pass_desc pass = {.ncolor = 1, .w = 4, .h = 4, .layers = 1,
                                    .color = {{.view = view, .load = NVN_GPU_LOAD_CLEAR,
                                               .store = NVN_GPU_STORE_STORE}}};
-    const nvn_gpu_dyn dyn = {.origin_ll = 1, .nvp = 1, .has_sc = 1,
-                             .vp = {{0, 0, 4, 4, 0, 1}}, .sc = {0, 0, 4, 4}};
+    nvn_gpu_dyn dyn = {.origin_ll = 1, .nvp = 1, .has_sc = 1,
+                       .vp = {{0, 0, 4, 4, 0, 1}}, .sc = {0, 0, 4, 4}};
+    if (sized) dyn.sc[2] = 2;
     const nvn_gpu_draw_args draw = {
         .prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .first = indexed || indirect ? 0 : 4, .count = 3,
         .instances = arm == FETCH_INSTANCE ? 3 : 1, .base_instance = arm == FETCH_INSTANCE ? 3 : 0,
-        .ibuf = indexed ? mirror : NULL, .ioff = 112, .itype = 1, .base_vertex = -3,
-        .vertex_min = 4, .vertex_max = 6, .vertex_range_known = (uint8_t)indexed,
+        .ibuf = u32 ? index : indexed ? mirror : NULL, .ioff = u32 ? 0 : 112, .itype = u32 ? 2 : 1,
+        .base_vertex = u32 ? 0 : -3,
+        .vertex_min = 4, .vertex_max = 6, .vertex_range_known = (uint8_t)(indexed && !u32),
         .ind = indirect,
     };
     nvn_gpu_pass_begin(c, &pass);
@@ -184,11 +215,19 @@ static void run_vertex_fetch(const struct s2a_vk_device *dev, const char *vert, 
     nvn_gpu_set_dyn(c, &dyn);
     nvn_gpu_set_vbuf(c, 0, positions ? positions : mirror, 0);
     nvn_gpu_draw(c, &draw);
+    if (sized) {
+        // Draw into separate halves so replaying both records with the final
+        // size also fails. Only the second draw must get zero shift for vertices 4..6.
+        set_sized_stream(c, mirror, 64);
+        dyn.sc[0] = 2;
+        nvn_gpu_set_dyn(c, &dyn);
+        nvn_gpu_draw(c, &draw);
+    }
     nvn_gpu_pass_end(c);
     nvn_gpu_copy_tex_buf(c, tex, 0, 0, NULL, rb, 0, 16, 64);
     const uint8_t poison[16] = {0x53};
-    const unsigned live = arm == FETCH_INSTANCE ? 48 : arm == FETCH_ZERO ? 0 : 64;
-    const unsigned gap = arm == FETCH_ZERO ? 16 : live - 16;
+    const unsigned live = sized || arm == FETCH_ZERO ? 0 : arm == FETCH_INSTANCE ? 48 : 64;
+    const unsigned gap = sized ? 112 : arm == FETCH_ZERO ? 16 : live - 16;
     uint64_t bytes = sizeof poison;
     const nvn_gpu_upload_route disjoint = nvn_gpu_buf_mirror_upload(mirror, gap, poison, &bytes, 0);
     REQUIRE(bytes == sizeof poison);
@@ -196,7 +235,7 @@ static void run_vertex_fetch(const struct s2a_vk_device *dev, const char *vert, 
     bytes = sizeof poison;
     REQUIRE(nvn_gpu_buf_mirror_upload(mirror, live, poison, &bytes, 0) == NVN_GPU_UPLOAD_MAIN);
     REQUIRE(bytes == sizeof poison && !memcmp(nvn_gpu_buf_cpu(mirror) + live, contents + live, sizeof poison));
-    if (indexed) {
+    if (indexed && !u32) {
         bytes = 2;
         REQUIRE(nvn_gpu_buf_mirror_upload(mirror, 116, poison, &bytes, 0) == NVN_GPU_UPLOAD_MAIN);
         REQUIRE(nvn_gpu_buf_cpu(mirror)[116] == contents[116]);
@@ -207,7 +246,12 @@ static void run_vertex_fetch(const struct s2a_vk_device *dev, const char *vert, 
     GPU(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &err));
     const uint8_t green[4] = {0, 255, 0, 255};
     const uint8_t *pixels = nvn_gpu_buf_cpu(rb);
-    for (unsigned i = 0; i < 16; ++i) REQUIRE(!memcmp(pixels + 4 * i, green, sizeof green));
+    const uint8_t black[4] = {0};
+    for (unsigned i = 0; i < 16; ++i) {
+        const uint8_t *expected = hide_sized_bind || (sized && i % 4 < 2) ? black : green;
+        REQUIRE(!memcmp(pixels + 4 * i, expected, sizeof green) &&
+                "sized bind must rebind on size alone and fetch zero beyond the stream");
+    }
     if (arm == FETCH_DIRECT) {
         // 预热配方的五位流号可以编码 16。合法上界仍应建成管线。
         pipe_desc.attr[0].stream = 15;
@@ -219,7 +263,7 @@ static void run_vertex_fetch(const struct s2a_vk_device *dev, const char *vert, 
                 !pipe && strstr(err.why, "顶点流 16 越界"));
         puts("RESULT: PASS（五位流号 16 返回 E_ARG，流 15 正常建管线）");
     }
-    if (arm == FETCH_INDIRECT) {
+    if (arm == FETCH_INDIRECT || hide_sized_bind) {
         REQUIRE(disjoint == NVN_GPU_UPLOAD_MAIN && outside == contents[gap] &&
                 "unknown indirect vertex fetches must protect the backing");
     } else {
@@ -230,6 +274,7 @@ static void run_vertex_fetch(const struct s2a_vk_device *dev, const char *vert, 
     nvn_gpu_buf_release(rb, NULL, NULL);
     nvn_gpu_buf_release(positions, NULL, NULL);
     nvn_gpu_buf_release(indirect, NULL, NULL);
+    nvn_gpu_buf_release(index, NULL, NULL);
     nvn_gpu_view_release(view);
     nvn_gpu_tex_release(tex);
     nvn_gpu_shader_release(vs);
@@ -237,8 +282,9 @@ static void run_vertex_fetch(const struct s2a_vk_device *dev, const char *vert, 
     GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     static const char *const names[] = {
         "直接顶点", "负 baseVertex 索引", "实例除数与非零 firstInstance", "间接零步长", "间接范围未知",
+        "间接有限流", "U32 有限流", "无范围绑定能力退回整尾",
     };
-    printf("RESULT: PASS（%s实际绘制 16 个绿像素，保住消费区间内的字节）\n", names[arm]);
+    printf("RESULT: PASS（%s：实际 16 像素和消费区间上传路线均正确）\n", names[arm]);
 }
 
 static void run_descriptor_ranges(const struct s2a_vk_device *dev, const char *shader_path) {
@@ -328,6 +374,87 @@ static void run_descriptor_ranges(const struct s2a_vk_device *dev, const char *s
            basic_robustness ? "基础稳健访问保全镜像" : "Robustness2 直写相邻区间且丢弃越界写");
 }
 
+static pthread_mutex_t land_test_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t land_test_cv = PTHREAD_COND_INITIALIZER;
+static int land_paused, land_resume;
+static uint64_t land_key, land_id;
+
+void rp_test_pool_gone(void) {}
+void rp_test_land_copy(void *dst, const void *src, size_t bytes) {
+    pthread_mutex_lock(&land_test_mu);
+    land_paused = 1;
+    pthread_cond_broadcast(&land_test_cv);
+    while (!land_resume) pthread_cond_wait(&land_test_cv, &land_test_mu);
+    pthread_mutex_unlock(&land_test_mu);
+    memcpy(dst, src, bytes);
+}
+
+int rp_pass_tex_clear_xfer(nvn_gpu_cmd c, const struct rp_tex_clear_access *access) {
+    // Inject the ordering result of a clear overlapping this whole upload.
+    return force_clear_order && access->addr == (uintptr_t)guest && access->len == sizeof guest;
+}
+
+static void land_done(void *user, const nvn_gpu_done *d) {
+    REQUIRE(d->status == NVN_GPU_DONE_OK);
+    rp_buf_gpu_write_land(land_key, land_id, 1);
+}
+
+static void run_landing_upload(const struct s2a_vk_device *dev, int overlap, int clear) {
+    const nvn_gpu_open_desc open = {.host_device = (void *)dev};
+    GPU(nvn_gpu_open(&open, &err));
+    untracked = 1;
+    const uint64_t base = (uintptr_t)guest;
+    nvn_gpu_buf mirror, old, result;
+    GPU(nvn_gpu_buf_create(16, NVN_GPU_MEM_SHARED, NULL, &old, &err));
+    GPU(nvn_gpu_buf_create(sizeof guest, NVN_GPU_MEM_SHARED, NULL, &result, &err));
+    GPU(nvn_gpu_cmd_begin(NULL, &active, &err));
+    memset(guest, 0x41, sizeof guest);
+    REQUIRE(rp_buf_resolve(active, base, sizeof guest, &mirror, NULL));
+    nvn_gpu_fill_buf(active, mirror, 256, 16, UINT32_C(0x53535353));
+    land_id = rp_buf_gpu_write_note(base + 256, 16, &land_key);
+    REQUIRE(land_id);
+    GPU(nvn_gpu_cmd_commit(active, 1, land_done, NULL, &err));
+    pthread_mutex_lock(&land_test_mu);
+    while (!land_paused) pthread_cond_wait(&land_test_cv, &land_test_mu);
+    pthread_mutex_unlock(&land_test_mu);
+    REQUIRE(!rp_fence_done(1) && guest[256] == 0x41);
+
+    serial = 2;
+    submit_fence = 3;
+    GPU(nvn_gpu_cmd_begin(NULL, &active, &err));
+    GPU(nvn_gpu_cmd_begin(NULL, &pre, &err));
+    if (overlap) nvn_gpu_copy_buf(active, mirror, 0, old, 0, 16);
+    memset(guest, 0x72, 256);
+    memset(guest + 272, 0x72, sizeof guest - 272);
+    force_clear_order = clear;
+    nvn_gpu_buf again;
+    REQUIRE(rp_buf_resolve(active, base, sizeof guest, &again, NULL) && again == mirror);
+    const unsigned main_count = main_writes, pre_count = pre_writes;
+    nvn_gpu_copy_buf(active, mirror, 0, result, 0, sizeof guest);
+    GPU(nvn_gpu_cmd_commit(pre, 2, done, NULL, &err));
+    GPU(nvn_gpu_cmd_commit(active, 3, done, NULL, &err));
+    active = pre = NULL;
+    pthread_mutex_lock(&land_test_mu);
+    land_resume = 1;
+    pthread_cond_broadcast(&land_test_cv);
+    pthread_mutex_unlock(&land_test_mu);
+    GPU(nvn_gpu_fence_wait(3, S2A_TEST_FENCE_NS, &err));
+    if (overlap) require_bytes(old, 16, 0x41);
+    const uint8_t *p = nvn_gpu_buf_cpu(result);
+    for (unsigned i = 0; i < sizeof guest; i++) {
+        const uint8_t expect = i >= 256 && i < 272 ? 0x53 : 0x72;
+        REQUIRE(p[i] == expect && guest[i] == expect);
+    }
+    REQUIRE(main_count == (clear ? 2u : (unsigned)overlap) &&
+            "landing alone must stage disjoint writes in PRE and preserve MAIN for conflicts");
+    REQUIRE(pre_count == (clear ? 0u : 2u));
+    nvn_gpu_buf_release(old, NULL, NULL);
+    nvn_gpu_buf_release(result, NULL, NULL);
+    rp_buf_reset();
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
+    printf("RESULT: PASS（暂停落地，PRE %u，MAIN %u，真实 GPU 读回及落地正确）\n", pre_count, main_count);
+}
+
 static VkResult allow_staging(uint64_t signal) { return VK_SUCCESS; }
 
 static void readback_done(void *user, const nvn_gpu_done *d) {
@@ -396,22 +523,31 @@ static void check_legacy_replay(nvn_gpu_buf mirror, nvn_gpu_buf old_out, nvn_gpu
 int main(int argc, char **argv) {
     const int core_default = argc == 2 && !strcmp(argv[1], "core-default");
     const int robust2_off = argc == 2 && !strcmp(argv[1], "robust2-off");
-    const int legacy_owner = core_default || robust2_off;
+    const int sized_off_default = argc == 2 && !strcmp(argv[1], "sized-off-default");
+    hide_sized_entry = argc == 2 && !strcmp(argv[1], "sized-missing-entry-default");
+    const int legacy_owner = core_default || robust2_off || sized_off_default || hide_sized_entry;
+    hide_sized_bind = sized_off_default || (argc == 4 && !strcmp(argv[1], "sized-fallback"));
     const int descriptor_basic = argc == 3 && !strcmp(argv[1], "descriptor-basic");
     basic_robustness = descriptor_basic || core_default;
-    if (descriptor_basic) owner_override = 1;
+    if (descriptor_basic || (hide_sized_bind && !sized_off_default)) owner_override = 1;
     if (robust2_off) owner_override = 0;
     struct s2a_vk_device dev;
     char why[256];
     REQUIRE(!s2a_vk_device_create(&dev, why, sizeof why));
     REQUIRE(dev.core_features.robustBufferAccess);
     REQUIRE(dev.robust_buffer_access2_enabled == !basic_robustness);
+    if (hide_sized_bind || hide_sized_entry)
+        REQUIRE(!dev.bind_vbuf2_enabled && !dev.bind_vertex_buffers2);
     if (argc > 1 && !legacy_owner) {
         if (argc == 4 && !strcmp(argv[1], "vertex")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_DIRECT);
         else if (argc == 4 && !strcmp(argv[1], "indexed")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_INDEXED);
         else if (argc == 4 && !strcmp(argv[1], "instance")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_INSTANCE);
         else if (argc == 4 && !strcmp(argv[1], "zero")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_ZERO);
         else if (argc == 4 && !strcmp(argv[1], "indirect")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_INDIRECT);
+        else if (argc == 4 && !strcmp(argv[1], "sized-indirect")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_SIZED_INDIRECT);
+        else if (argc == 4 && !strcmp(argv[1], "sized-u32")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_SIZED_U32);
+        else if (argc == 4 && !strcmp(argv[1], "sized-fallback")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_SIZED_FALLBACK);
+        else if (argc == 2 && !strncmp(argv[1], "landing-", 8)) run_landing_upload(&dev, !strcmp(argv[1], "landing-hit"), !strcmp(argv[1], "landing-clear"));
         else if (argc == 3 && (!strcmp(argv[1], "descriptor") || descriptor_basic)) run_descriptor_ranges(&dev, argv[2]);
         else if (argc == 2 && !strcmp(argv[1], "land")) run_land_policy(&dev, 0);
         else if (argc == 2 && !strcmp(argv[1], "land-stage")) run_land_policy(&dev, 1);
@@ -475,7 +611,8 @@ int main(int argc, char **argv) {
         vkDestroySemaphore(dev.device, gate, NULL);
         REQUIRE(!s2a_vk_device_destroy(&dev, 1));
         printf("RESULT: PASS（%s：旧整镜像栅栏、无冲突直写、同提交页账及三次真实读回正确）\n",
-               core_default ? "基础稳健访问自动退旧页账" : "Robustness2 显式 0 退旧页账");
+               core_default ? "基础稳健访问自动退旧页账" :
+               sized_off_default ? "无范围绑定能力自动退旧页账" : "Robustness2 显式 0 退旧页账");
         return 0;
     }
     REQUIRE(disjoint_direct && "disjoint bytes in the same page must use host memcpy while the old fence is held");

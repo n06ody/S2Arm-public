@@ -71,7 +71,9 @@ int nvn_vk_cold_guard_draw(nvn_gpu_cmd, const nvn_gpu_draw_args *) __attribute__
 // 弱链接[replay]：nvn_vattr_must_cpu_decode
 // 弱链接[replay]：nvn_vattr_cpu_decode
 // 弱链接[replay]：rp_buf_cpu_read_source
+// 弱链接[replay]：nvn_gpu_set_vbuf_range
 // 弱链接[replay]：rp_buf_cpu_snapshot
+void nvn_gpu_set_vbuf_range(nvn_gpu_cmd, uint32_t, nvn_gpu_buf, uint64_t, uint64_t) __attribute__((weak));
 int nvn_vattr_must_cpu_decode(uint32_t fmt) __attribute__((weak));
 int nvn_vattr_cpu_decode(uint32_t fmt, const uint8_t *src, float out[4]) __attribute__((weak));
 int rp_buf_cpu_read_source(uint64_t addr, uint64_t len, const uint8_t **source) __attribute__((weak));
@@ -2572,7 +2574,13 @@ afbc_draw_rebind:;
     DT(RP_PERF_D_PIPE);
     nvn_gpu_dyn dyn; if (!fill_dyn(&dyn, tw, th, rec)) goto draw_done;
     nvn_gpu_set_dyn(c, &dyn);
-    for (int i = 0; i < 16; i++) if (streams >> i & 1) nvn_gpu_set_vbuf(c, (uint32_t)i, vb_buf[i], vb_off[i]);
+    if (nvn_gpu_set_vbuf_range) {
+        for (int i = 0; i < 16; i++) if (streams >> i & 1)
+            nvn_gpu_set_vbuf_range(c, (uint32_t)i, vb_buf[i], vb_off[i], rp_S.vbuf[i].size);
+    } else {
+        for (int i = 0; i < 16; i++) if (streams >> i & 1)
+            nvn_gpu_set_vbuf(c, (uint32_t)i, vb_buf[i], vb_off[i]);
+    }
     for (int i = 0; i < 16 && decoded.mask; i++) if (decoded.mask >> i & 1)
         nvn_gpu_set_vbuf(c, decoded.stream[i], decoded.slice[i].buf, decoded.slice[i].off);
     if (zattr) {   // 零属性的流：每笔从暂存区取 16 字节全 0
