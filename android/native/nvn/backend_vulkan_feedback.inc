@@ -293,12 +293,15 @@ static int feedback_restart(struct nvn_gpu_cmd_s *c, uint16_t read_mask, int cop
     }
     if (d.depth.view) d.depth.load = NVN_GPU_LOAD_LOAD;
     if (d.stencil.view) d.stencil.load = NVN_GPU_LOAD_LOAD;
+    if (c->sync_passes) nvn_gpu_sync_pass_note(c, NVN_SYNC_PASS_FEEDBACK, 0);
     nvn_gpu_pass_end(c); // CLEAR / 前面几笔写已落地；只读的新物理通道从 LOAD 开始（活动的遮挡查询在这里结束）
     if (cont_ok) occl_spare_reset(c, &cont);   // 通道外：新要的续段块整块重置（重置只能在通道外）
     if (copy) for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next)
         if (!feedback_make(c, f)) return 0;
     c->feedback_read_mask = read_mask;
+    if (c->sync_passes) c->sync_continuation = NVN_SYNC_PASS_FEEDBACK;
     nvn_gpu_pass_begin(c, &d);
+    if (c->sync_passes) c->sync_continuation = 0;
     if (copy) {   // 本笔新拍的快照记下通道序号（读数）
         int n = 0;
         for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next) { f->pass_serial = c->fb_pass_serial; n++; }

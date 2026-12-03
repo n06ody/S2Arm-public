@@ -3,6 +3,7 @@
 #include "nvn_obj.h"
 #include "nvn2_cmd.h"
 #include "nvn_backend.h"
+#include "nvn_sync_profile.h"
 #include "nvn_fmt_info.h"
 #include "nvn_mtl.h"
 #include "../replay/rp_state.h"
@@ -42,7 +43,15 @@ static int g_dl_unread, g_dl_lines;   // 逐笔日志（cls "draw"）：含「�
 static int g_mm_lines; static char g_mm_last[200];   // #1810：「贴图类型不符」行数与最近一行
 static char g_spill_line[300]; static const char *g_cs_note_stub;   // spill 派发日志行（回放层，cls "replay"）/ 后端给的「没走出库」原因替身
 const char *nvk_shader_cs_lib_note(const uint8_t key[8]) { (void)key; return g_cs_note_stub; }   // 弱符号的真实现在 nvk_shader.c；这里给回放核心用例一个可控替身
-void nvn_plat_log(int level, const char *cls, const char *text) { if (cls && text && !strcmp(cls, "replay") && strstr(text, "spill 派发")) snprintf(g_spill_line, sizeof g_spill_line, "%s", text); if (cls && text && !strcmp(cls, "tex") && strstr(text, "贴图类型不符")) { g_mm_lines++; snprintf(g_mm_last, sizeof g_mm_last, "%s", text); } if (cls && text && !strcmp(cls, "draw")) { if (strstr(text, "读不到")) g_dl_unread++; if (strstr(text, " 存")) g_dl_lines++; } if (cls && !strcmp(cls, "tex-reupload-summary")) { snprintf(g_tdiag_summary, sizeof g_tdiag_summary, "%s", text); g_tdiag_summaries++; return; } if (cls && !strcmp(cls, "tex-reupload")) { if (g_tdiag_n < 32) snprintf(g_tdiag_lines[g_tdiag_n], 320, "%s", text); g_tdiag_n++; return; } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "类型 3 句柄的采样器号")) { g_csd_lines++; snprintf(g_csd_line, sizeof g_csd_line, "%s", text); } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "常量缓冲句柄指向没登记的贴图号")) { g_ubo_zero_lines++; snprintf(g_ubo_zero_line, sizeof g_ubo_zero_line, "%s", text); } if (cls && !strcmp(cls, "poolstats")) { if (g_ps_n < 8) snprintf(g_ps_lines[g_ps_n], 320, "%s", text); g_ps_n++; return; } if(level == NVN_PLAT_LOG_RED && strstr(text,"后续不同原因详情省略（最多8）"))g_arena_truncated_lines++; if (level == NVN_PLAT_LOG_RED && strstr(text,"arena_alloc_failed rc=")) { if(g_arena_detail_lines<32)snprintf(g_arena697_lines[g_arena_detail_lines],256,"%s",text); g_arena_detail_lines++; snprintf(g_arena_detail,sizeof g_arena_detail,"%s",text); } if (level == NVN_PLAT_LOG_RED && text && strstr(text, "图形管线建失败")) { g_pf_red++; snprintf(g_pf_last, sizeof g_pf_last, "%s", text); } if (level == NVN_PLAT_LOG_RED) { g_red_lines++; snprintf(g_last_red, sizeof g_last_red, "%s", text); } }
+static char g_sync_profile_wait[2][384];
+static int g_sync_profile_n, g_flag_sync_profile;
+void nvn_plat_log(int level, const char *cls, const char *text) {
+    if (cls && !strcmp(cls, "sync-profile-wait")) {
+        if (g_sync_profile_n < 2) snprintf(g_sync_profile_wait[g_sync_profile_n], sizeof g_sync_profile_wait[0], "%s", text);
+        g_sync_profile_n++;
+        return;
+    }
+     if (cls && text && !strcmp(cls, "replay") && strstr(text, "spill 派发")) snprintf(g_spill_line, sizeof g_spill_line, "%s", text); if (cls && text && !strcmp(cls, "tex") && strstr(text, "贴图类型不符")) { g_mm_lines++; snprintf(g_mm_last, sizeof g_mm_last, "%s", text); } if (cls && text && !strcmp(cls, "draw")) { if (strstr(text, "读不到")) g_dl_unread++; if (strstr(text, " 存")) g_dl_lines++; } if (cls && !strcmp(cls, "tex-reupload-summary")) { snprintf(g_tdiag_summary, sizeof g_tdiag_summary, "%s", text); g_tdiag_summaries++; return; } if (cls && !strcmp(cls, "tex-reupload")) { if (g_tdiag_n < 32) snprintf(g_tdiag_lines[g_tdiag_n], 320, "%s", text); g_tdiag_n++; return; } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "类型 3 句柄的采样器号")) { g_csd_lines++; snprintf(g_csd_line, sizeof g_csd_line, "%s", text); } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "常量缓冲句柄指向没登记的贴图号")) { g_ubo_zero_lines++; snprintf(g_ubo_zero_line, sizeof g_ubo_zero_line, "%s", text); } if (cls && !strcmp(cls, "poolstats")) { if (g_ps_n < 8) snprintf(g_ps_lines[g_ps_n], 320, "%s", text); g_ps_n++; return; } if(level == NVN_PLAT_LOG_RED && strstr(text,"后续不同原因详情省略（最多8）"))g_arena_truncated_lines++; if (level == NVN_PLAT_LOG_RED && strstr(text,"arena_alloc_failed rc=")) { if(g_arena_detail_lines<32)snprintf(g_arena697_lines[g_arena_detail_lines],256,"%s",text); g_arena_detail_lines++; snprintf(g_arena_detail,sizeof g_arena_detail,"%s",text); } if (level == NVN_PLAT_LOG_RED && text && strstr(text, "图形管线建失败")) { g_pf_red++; snprintf(g_pf_last, sizeof g_pf_last, "%s", text); } if (level == NVN_PLAT_LOG_RED) { g_red_lines++; snprintf(g_last_red, sizeof g_last_red, "%s", text); } }
 static int g_flag_finish_lag;   // 用例设：开关 nvk_finish_lag 的值
 static int g_flag_spill = 1;    // 用例设：开关 nvk_spill（缺省同产品：开）
 static int g_flag_sync_lag;     // 用例设：开关 nvk_sync_lag 的值（产品缺省 1＝允许一格在飞；用例固定 0，测的是「真等」这条契约）
@@ -88,6 +97,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_land_merge")) return g_flag_land_merge;
     if (!strcmp(name, "nvk_vf_key")) return g_flag_vf_key;
     if (!strcmp(name, "nvk_finish_lag")) return g_flag_finish_lag;
+    if (!strcmp(name, "nvk_sync_profile")) return g_flag_sync_profile;
     if (!strcmp(name, "nvk_sync_lag")) return g_flag_sync_lag;
     if (!strcmp(name, "nvk_state_keep")) return g_flag_state_keep;
     if (!strcmp(name, "nvk_rt_cont")) return g_flag_rt_cont;
@@ -684,6 +694,10 @@ nvn_gpu_rc nvn_gpu_arena_alloc(nvn_gpu_cmd c, uint64_t bytes, uint32_t align, nv
     }
     out->buf = &g_arena_buf; out->off = g_arena_used; out->cpu = g_arena + g_arena_used; out->va = 0; g_arena_used += bytes; return (nvn_gpu_rc){NVN_GPU_OK}; }
 
+static struct nvn_sync_land *g_fake_sync_land;
+struct nvn_sync_land *nvn_gpu_sync_profile_land(uint64_t signal) {
+    return signal == 1088 ? g_fake_sync_land : NULL;
+}
 static const uint64_t *g_fake_occ; static uint32_t g_fake_nocc;   // 下一次完成时交给回调的各槽样本数
 static void fake_complete(uint32_t status) {
     for (int i = 0; i < g_npend; i++) { nvn_gpu_done d = {0}; d.signal = g_pend[i].signal; d.status = status; d.why = "替身失败";
@@ -8740,6 +8754,52 @@ static void t_registered_view_freed_with_storage(void) {
     res_fresh();
 }
 
+// 17 次主段 × 栅栏步长 64。纯探测、等待成功各发一笔独立事件，且先落客体事件。
+static void t_sync_profile_wait(int enabled) {
+    g_flag_sync_profile = enabled;
+    for (int i = 0; i < 16; i++) { nvn_be_sub_begin(); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); }
+    volatile uint32_t event = 0;
+    stream a = {0};
+    uint8_t *op = put(&a, OP_SIGNAL_EVENT, 16);
+    volatile uint32_t *dst = &event;
+    const uint32_t mode = 0, value = 7;
+    memcpy(op, &dst, 8); memcpy(op + 8, &mode, 4); memcpy(op + 12, &value, 4);
+    end(&a);
+    memset(g_pmem, 0x11, sizeof g_pmem);
+    g_buf_cpu_auto = 1;
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    nvn_be_sub_begin();
+    nvn_gpu_buf buf = NULL;
+    uint64_t off = 0;
+    const uint64_t addr = (uint64_t)(uintptr_t)g_pmem;
+    CHECK(rp_buf_resolve(&g_fake_cmd, addr, 16, &buf, &off));
+    CHECK(rp_post_gpu_write_typed(addr, 8, NVN_SYNC_WRITE_CS_SSBO));
+    CHECK(rp_post_gpu_write_typed(addr + 8, 8, NVN_SYNC_WRITE_COPY));
+    memset(buf->cpu + off, 0x22, 16);
+    nvn_be_exec(a.b);
+    nvn_be_sub_commit();
+    const uint64_t fence = nvn_be_last_fence();
+    CHECK(fence == 1088 && nvn_be_wait(fence, 0) == 0 && event == 0);
+    struct nvn_sync_land land = {0};
+    g_fake_sync_land = &land;
+    g_auto_done = 1;
+    CHECK(nvn_be_wait(fence, 1000000000) == 1 && event == 7 && g_pmem[0] == 0x22 && g_pmem[15] == 0x22);
+    g_auto_done = 0;
+    g_fake_sync_land = NULL;
+    nvn_be_pool_del(g_pmem);
+    g_buf_cpu_auto = 0;
+    if (!enabled) {
+        CHECK(!g_sync_profile_n && !land.copies && !land.begin_ns);
+        return;
+    }
+    CHECK(g_sync_profile_n == 2);
+    CHECK(land.copies == 1 && land.bytes == 16 && land.landed_bytes[NVN_SYNC_WRITERS] == 16);
+    CHECK(land.top[0].writers == ((1u << NVN_SYNC_WRITE_CS_SSBO) | (1u << NVN_SYNC_WRITE_COPY)));
+    CHECK(land.registered_bytes[NVN_SYNC_WRITE_CS_SSBO] == 8 && land.registered_bytes[NVN_SYNC_WRITE_COPY] == 8);
+    CHECK(strstr(g_sync_profile_wait[0], "fence=1088") && strstr(g_sync_profile_wait[0], "timeout_ns=0"));
+    CHECK(strstr(g_sync_profile_wait[1], "fence=1088") && strstr(g_sync_profile_wait[1], "timeout_ns=1000000000"));
+}
+
 static void t_sync_reuse_after_gpu_write(void) {
     g_flag_sync_lag = 1; g_buf_cpu_auto = 1;
     uint64_t pf[RP_PERF_N]; rp_perf_take(pf);   // 清掉前面用例的计数：下面每次真等都按回写类别核一遍（RP_PERF_WAIT_EFX_*）
@@ -9065,6 +9125,11 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--gpu-land-merge")) { t_gpu_land_merge(); printf("gpu land merge: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
 #endif
     if (argc > 1 && !strcmp(argv[1], "--cbuf-device-range")) { t_cbuf_device_range(); printf("CBUF range: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+    if (argc > 1 && (!strcmp(argv[1], "--sync-profile") || !strcmp(argv[1], "--sync-profile-off"))) {
+        t_sync_profile_wait(!strcmp(argv[1], "--sync-profile"));
+        printf("sync profile: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--sync-reuse")) { t_sync_reuse_after_gpu_write(); printf("sync reuse: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--mirror-disjoint")) { t_mirror_disjoint(); printf("mirror disjoint: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     t_invalidated_attachment_pin();

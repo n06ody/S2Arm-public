@@ -7,6 +7,7 @@
 #include "nvn_unimpl.h"
 #include "nvn_plat.h"
 #include "nvn_backend.h"
+#include "nvn_sync_profile.h"
 #include "nvn_mtl.h"   // 上沿声明（nvn_be_* 与 NVN_EV_WAIT；文件名是历史名，内容与 Metal 无关）
 #include "rp_gpu_time.h"   // 逐帧 GPU 时间：各交段处经 rp_gt_commit 记帧号，完成回调的时长累计到那一帧（nvn_be_gpu_ms）
 #include <limits.h>
@@ -49,6 +50,7 @@ struct occ_ev { uint32_t pos; uint32_t report; uint64_t addr; };   // 遮挡计�
 struct gw_ev { uint64_t pool_key, id, readback_plus_one; };   // 本段里 GPU 写进池的一段（rp_buf_gpu_write_note 的登记）
 struct sub { struct ts_segment *ts_head, *ts_current; uint32_t refs; /* 录制者/末段回调持一引用，每个 mid 回调另持一引用。 */
              struct post *p; int n, cap, nfx; /* nfx：p 里时间戳报告以外的条数 */ uint64_t t_commit; struct occ_ev *oe; int noe, oecap; uint64_t fence; struct gw_ev *gw; int ngw, gwcap; uint64_t readback_bytes;
+    struct nvn_sync_land *profile;
     uint64_t *oc; uint32_t noc, occ_base; };   // oc：中途交过段的提交，各段的遮挡槽结果按整次提交的槽号攒在这里（没拆过为 NULL）；occ_base：最后一段的第一个槽号
 // 分时读数（上屏那边每 5 秒取走一次清零）：一次队列提交里回放花的、交给后端花的、游戏等围栏花的、段从提交到完成隔了多久
 // 回放层只从这里取时刻。宿主单测（android/tests/replay_exec_time_test.c）把本文件整个编进测试 TU 时先定义
@@ -60,6 +62,31 @@ static uint64_t now_ns(void) { return s2a_rp_test_clock_ns(); }
 #else
 static uint64_t now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
 #endif
+// 进程内锁定属性，等待入口可来自多个客体线程。
+static int sync_profile_enabled(void) {
+    static _Atomic int flag = -1;
+    int on = atomic_load_explicit(&flag, memory_order_relaxed);
+    if (on < 0) {
+        on = nvn_plat_flag("nvk_sync_profile", 0) != 0;
+        atomic_store_explicit(&flag, on, memory_order_relaxed);
+    }
+    return on;
+}
+
+static void profile_wait(uint64_t start, uint64_t fence, uint64_t done, uint64_t mask, uint64_t timeout, const char *path, int rc) {
+    if (!start) return;
+    const uint64_t end = now_ns();
+    static _Atomic uint64_t waiter_ids;
+    static _Thread_local uint64_t waiter;
+    if (!waiter) waiter = atomic_fetch_add_explicit(&waiter_ids, 1, memory_order_relaxed) + 1;
+    char line[320];
+    snprintf(line, sizeof line, "fence=%llu waiter=%llu done=%llu effects=%#llx timeout_ns=%llu enter_ns=%llu return_ns=%llu path=%s rc=%d",
+             (unsigned long long)fence, (unsigned long long)waiter, (unsigned long long)done,
+             (unsigned long long)mask, (unsigned long long)timeout, (unsigned long long)start,
+             (unsigned long long)end, path, rc);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "sync-profile-wait", line);
+}
+
 // 三条时间线（每帧：游戏线程 CPU / GPU 执行 / 谁等谁）用：本线程 CPU 时间
 static uint64_t thr_cpu_ns(void) { struct timespec ts; return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) ? 0 : (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
 static _Atomic long g_sub_tid;   // 最近一次提交所在线程（上屏处比对是不是同一条线程）
@@ -175,7 +202,7 @@ static void pre_done(void *user, const nvn_gpu_done *d) {
 // 于是结束当前通道、录进主段（通道在下一笔绘制时重开）。last_sub：该资源上次同步所在的提交序号，由调用方持有。
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *last_sub) {
     if (!g_cmd) return NULL;
-    if (*last_sub == g_sub_serial) { if (rp_pass_is_open()) pf_add(RP_PERF_P_CUT_XFER, 1); rp_pass_end(g_cmd); rp_gpu_wr_gen++; return g_cmd; }
+    if (*last_sub == g_sub_serial) { if (rp_pass_is_open()) pf_add(RP_PERF_P_CUT_XFER, 1); rp_pass_end_reason(g_cmd, NVN_SYNC_PASS_TRANSFER); rp_gpu_wr_gen++; return g_cmd; }
     *last_sub = g_sub_serial;
     if (!g_pre) { nvn_gpu_err err = {0}; nvn_gpu_cmd_desc d = {0, "nvn submit pre"};
         if (!nvn_gpu_ok(nvn_gpu_cmd_begin(&d, &g_pre, &err))) { g_pre = NULL; rp_pass_end(g_cmd); rp_gpu_wr_gen++; return g_cmd; } }
@@ -229,6 +256,8 @@ static void sub_record_readback(struct sub *s, nvn_gpu_cmd c) {
     if (refs != local_refs) free(refs);
 }
 
+// 弱链接[replay]：nvn_gpu_sync_profile_land
+struct nvn_sync_land *nvn_gpu_sync_profile_land(uint64_t signal) __attribute__((weak));
 static void sub_release(struct sub *s);
 static void sub_done(void *user, const nvn_gpu_done *d) {
     if (d->status == NVN_GPU_DONE_FAILED && rp_res_byte_upload_failed) rp_res_byte_upload_failed();
@@ -251,10 +280,18 @@ static void sub_done(void *user, const nvn_gpu_done *d) {
     if (d->status != NVN_GPU_DONE_FAILED) busy_done(s->t_commit, t_done);   // 失败段没执行：不算显卡忙
     // 先落 GPU 写，再发布事件和完成序号：等待事件的 CPU 不能先看见旧内存。
     const int executed = d->status != NVN_GPU_DONE_FAILED;
+    struct nvn_sync_land *borrowed = executed && s->profile && nvn_gpu_sync_profile_land ?
+                                     nvn_gpu_sync_profile_land(d->signal) : NULL;
+    struct nvn_sync_land *profile = borrowed ? s->profile : NULL;
+    if (profile) profile->begin_ns = now_ns();
     for (int i = 0; i < s->ngw; i++) {
         const struct gw_ev *w = &s->gw[i];
         const uint8_t *staged = executed && w->readback_plus_one ? d->readback + (w->readback_plus_one - 1) : NULL;
-        rp_buf_gpu_write_land_from(w->pool_key, w->id, executed, staged);
+        rp_buf_gpu_write_land_from(w->pool_key, w->id, executed, staged, profile);
+    }
+    if (profile) {
+        profile->end_ns = now_ns();
+        *borrowed = *profile;
     }
     if (d->status != NVN_GPU_DONE_FAILED)   // 没执行的段不做任何成功回写
         for (int i = 0; i < s->n; i++) {
@@ -306,6 +343,7 @@ static void sub_done(void *user, const nvn_gpu_done *d) {
 // 中途回调与录制者各持引用，原子减到零者释放，避免 orphan 发布后再读已释放内存。
 static void sub_release(struct sub *s) {
     if (__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL)) return;
+    free(s->profile);
     ts_free(s); free(s->gw); free(s->oe); free(s->p); free(s->oc); free(s);
 }
 static void light_done(void *user, const nvn_gpu_done *d) { (void)user; (void)d; }   // 补点亮栅栏的空段：没有副作用要写回
@@ -413,7 +451,11 @@ void rp_exec_reset(void) {   // 会话收尾：遮挡计数与条件渲染的账
 void nvn_be_sub_begin(void) {
     rp_buf_hold_begin();   // 回放窗口开：到 nvn_be_sub_commit 收尾之前，别的线程销毁池不当场放镜像缓冲（rp_buf.c）
     g_sub = calloc(1, sizeof *g_sub);
-    if (g_sub) g_sub->refs = 1;
+    if (g_sub) {
+        g_sub->refs = 1;
+        if (sync_profile_enabled() && nvn_sync_profile_sample(rp_sub_fence()))
+            g_sub->profile = calloc(1, sizeof *g_sub->profile);
+    }
     rc_retire(); g_rc_npend = 0; g_rc_skip = g_rc_active = 0;
     g_occ_seg = g_occ_used; g_occ_next = 0; g_occ_base = 0; g_occ_cur = -1; g_occ_pass = 0;
     nvn_gpu_err err = {0}; nvn_gpu_cmd_desc d = {g_occ_seg ? OCC_SLOTS : 0, "nvn submit"};
@@ -470,7 +512,7 @@ static void pass_split(void) {
     if (!g_cmd || !g_sub || g_mid >= SUB_STEP - 4 || g_pass_cuts >= rp_split_pass_max || g_occ_used || g_occ_seg) return;
     int thr = nvn_plat_flag("nvk_split_pass", rp_split_pass_draws);
     if (thr <= 0 || rp_pass_draws() < thr || !rp_pass_split_ok()) return;
-    rp_pass_end(g_cmd);
+    rp_pass_end_reason(g_cmd, NVN_SYNC_PASS_LONG);
     pf_add(RP_PERF_P_CUT_LONG, 1); g_pass_cuts++;
     { uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns); g_split_base = nd; }
     pf_add(RP_PERF_SEG_CUT_PASS, 1);
@@ -632,7 +674,13 @@ static int g_wrote_since_wait;   // 本轮等待之后有没有「显卡写游�
 int nvn_be_wait(uint64_t fence, uint64_t timeout_ns) {
     if (!fence) return 1;
     uint64_t t0 = now_ns();
-    if (rp_fence_done(fence)) { uint64_t w = now_ns() - t0; pf_add(RP_PERF_WAIT_NS, w); pf_add(RP_PERF_WAIT_N, 1); pf_add(RP_PERF_WAIT_ALREADY_N, 1); fl_fence(w); return 1; }
+    const uint64_t sample = sync_profile_enabled() && nvn_sync_profile_sample(fence) ? t0 : 0;
+    uint64_t profile_done = sample ? __atomic_load_n(&g_done_fence, __ATOMIC_ACQUIRE) : 0, profile_mask = 0;
+    if (rp_fence_done(fence)) {
+        uint64_t w = now_ns() - t0; pf_add(RP_PERF_WAIT_NS, w); pf_add(RP_PERF_WAIT_N, 1); pf_add(RP_PERF_WAIT_ALREADY_N, 1); fl_fence(w);
+        if (sample) profile_wait(sample, fence, profile_done, 0, timeout_ns, "already", NVN_GPU_OK);
+        return 1;
+    }
     {   // 开关 debug.s2a.nvk_sync_lag（缺省 0 = 旧行为：真等）：
         //   1 = 允许「最多一次提交还在显卡上飞」：等的时候若这一栅栏只领先已完成值一格就不真等（返回已满足），
         //       下一次提交前换一份池镜像（照 nvk_finish_lag 的做法，见 rp_buf_frame_flip），让 CPU 回放与显卡执行重叠。
@@ -643,6 +691,7 @@ int nvn_be_wait(uint64_t fence, uint64_t timeout_ns) {
         static int lag = -1; if (lag < 0) lag = nvn_plat_flag("nvk_sync_lag", 1);
         if (lag > 0) {
             uint64_t done = __atomic_load_n(&g_done_fence, __ATOMIC_ACQUIRE);
+            if (sample) profile_done = done;
             uint64_t ahead = fence > done ? (fence - done + SUB_STEP - 1) / SUB_STEP : 0;
             int allow = (uint64_t)lag >= ahead || lag >= 2;
             if (lag == 3) {   // 每帧一次：从上屏之后补的额度里扣，扣完就真等
@@ -656,9 +705,11 @@ int nvn_be_wait(uint64_t fence, uint64_t timeout_ns) {
             // 不能放行：双镜像只保护 GPU 读，不会阻止完成回调覆盖新的 CPU 写。
             // 时间戳同样会覆盖游戏内存，SyncWait 不能像 Finish 一样排除它；只读提交仍保留重叠。
             if (__atomic_load_n(&g_wait_effect_fence, __ATOMIC_ACQUIRE) > done) {
-                if (allow) {   // 只因回写改成真等：按所等区间 (done, fence] 里待落地的回写类别记账
-                    uint64_t in = 0;
+                uint64_t in = 0;
+                if (allow || sample)
                     for (int i = 0; i < EFX_RING; i++) { const uint64_t e = __atomic_load_n(&g_efx_ring[i], __ATOMIC_ACQUIRE), ef = e & ~(uint64_t)(SUB_STEP - 1); if (ef > done && ef <= fence) in |= e & (SUB_STEP - 1); }
+                profile_mask = in;
+                if (allow) {   // 只因回写改成真等：按所等区间 (done, fence] 里待落地的回写类别记账
                     if (in & EFX_TS) pf_add(RP_PERF_WAIT_EFX_TS, 1);
                     if (in & EFX_FX) pf_add(RP_PERF_WAIT_EFX_FX, 1);
                     if (in & EFX_GW) pf_add(RP_PERF_WAIT_EFX_GW, 1);
@@ -666,13 +717,17 @@ int nvn_be_wait(uint64_t fence, uint64_t timeout_ns) {
                 }
                 allow = 0;
             }
-            if (allow) { rp_buf_frame_flip(); uint64_t w = now_ns() - t0; pf_add(RP_PERF_WAIT_NS, w); pf_add(RP_PERF_WAIT_N, 1); pf_add(RP_PERF_WAIT_FAKED_N, 1); fl_fence(w); return 1; }
+            if (allow) { rp_buf_frame_flip(); uint64_t w = now_ns() - t0; pf_add(RP_PERF_WAIT_NS, w); pf_add(RP_PERF_WAIT_N, 1); pf_add(RP_PERF_WAIT_FAKED_N, 1); fl_fence(w);
+                if (sample) profile_wait(sample, fence, profile_done, 0, timeout_ns, "lag", NVN_GPU_OK);
+                return 1;
+            }
         } }
     const uint64_t c0 = thr_cpu_ns();
     nvn_gpu_rc r = nvn_gpu_fence_wait(fence, timeout_ns, NULL);
     { uint64_t c1 = thr_cpu_ns(); if (c0 && c1 >= c0) pf_add(RP_PERF_WAIT_CPU_NS, c1 - c0); }
     __atomic_store_n(&g_wrote_since_wait, 0, __ATOMIC_RELEASE);   // 真等过：显卡写的缓冲已经落地
     { uint64_t w = now_ns() - t0; pf_add(RP_PERF_WAIT_NS, w); pf_add(RP_PERF_WAIT_N, 1); fl_fence(w); }
+    if (sample) profile_wait(sample, fence, profile_done, profile_mask, timeout_ns, "backend", r.code);
     // 时间线已失败：再等也不会完成。按「已结束」放行，让游戏线程不死等；失败本身已在 sub_done 报红
     return nvn_gpu_ok(r) || r.code == NVN_GPU_E_FAILED || r.code == NVN_GPU_E_DEVICE;
 }
@@ -688,7 +743,7 @@ static void post_event(volatile uint32_t *val, uint32_t mode, uint32_t v) {
 // 仅登记真正写到的行，不把行间 / 片间填充覆盖回游戏内存。
 // 数据相关重叠（nvk_sync_lag=4）：这一栅栏之后是否有「显卡会写游戏缓冲」的活。有 → 真等（游戏接下来要读它）；
 // 没有（只画不写）→ 放行，让 CPU 回放与显卡执行重叠。计算派发写存储缓冲 / 存储图像时走 rp_post_gpu_write* 登记，这里就是信号源。
-static int post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t copy_bytes, uint64_t row, uint64_t image, uint32_t rows, uint32_t images) {
+static int post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t copy_bytes, uint64_t row, uint64_t image, uint32_t rows, uint32_t images, unsigned writer) {
     __atomic_store_n(&g_wrote_since_wait, 1, __ATOMIC_RELEASE);
     struct sub *s = g_sub; uint64_t count = (uint64_t)rows * images;
     if (!s || !bytes || !count || count > (uint64_t)(INT_MAX - s->ngw)) return 0;
@@ -704,8 +759,11 @@ static int post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t copy_byte
     }
     // 只有单笔（存储缓冲写）才允许并进本次提交里已有的登记：多行的失败回滚只能撤掉「这一次新记的」，已有那条被扩大后缩不回去
     // （扩出去的字节从没被显卡写过，落地会拿镜像里可能偏旧的内容盖掉游戏内存）。
+    const uint16_t writers = s->profile ? (uint16_t)(1u << writer) : 0;
     for (uint32_t z = 0; z < images; z++) for (uint32_t y = 0; y < rows; y++) {
-        int merged = 0; uint64_t key = 0, id = rp_buf_gpu_write_note_prefix(addr + (uint64_t)z * image + (uint64_t)y * row, bytes, copy_bytes, &key, count == 1 ? &merged : NULL);
+        int merged = 0; uint64_t key = 0;
+        uint64_t id = rp_buf_gpu_write_note_profile(addr + (uint64_t)z * image + (uint64_t)y * row,
+                                                    bytes, copy_bytes, &key, count == 1 ? &merged : NULL, writers);
         if (!id) {
             while (s->ngw > start) { struct gw_ev v = s->gw[--s->ngw]; rp_buf_gpu_write_land(v.pool_key, v.id, 0); }
             return 0;
@@ -713,15 +771,23 @@ static int post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t copy_byte
         if (merged) continue;   // 并进了本次提交已记的一条，它的落地项已在本次提交的表里
         s->gw[s->ngw++] = (struct gw_ev){.pool_key = key, .id = id};
     }
+    if (s->profile) {
+        s->profile->registered[writer] += (uint32_t)count;
+        s->profile->registered_bytes[writer] += bytes * count;
+        s->profile->requested_bytes[writer] += copy_bytes * count;
+    }
     return 1;
 }
 int rp_post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t row, uint64_t image, uint32_t rows, uint32_t images) {
-    return post_gpu_write_rows(addr, bytes, bytes, row, image, rows, images);
+    return post_gpu_write_rows(addr, bytes, bytes, row, image, rows, images, NVN_SYNC_WRITE_T2B);
 }
 int rp_post_gpu_write_prefix(uint64_t addr, uint64_t len, uint64_t copy_len) {
-    return post_gpu_write_rows(addr, len, copy_len, len, len, 1, 1);
+    return post_gpu_write_rows(addr, len, copy_len, len, len, 1, 1, NVN_SYNC_WRITE_CS_PREFIX);
 }
-int rp_post_gpu_write(uint64_t addr, uint64_t len) { return rp_post_gpu_write_rows(addr, len, len, len, 1, 1); }
+int rp_post_gpu_write_typed(uint64_t addr, uint64_t len, unsigned writer) {
+    return post_gpu_write_rows(addr, len, len, len, len, 1, 1, writer < NVN_SYNC_WRITERS ? writer : NVN_SYNC_WRITE_OTHER);
+}
+int rp_post_gpu_write(uint64_t addr, uint64_t len) { return rp_post_gpu_write_typed(addr, len, NVN_SYNC_WRITE_OTHER); }
 
 static void post_report(uint64_t addr, uint32_t type) {
     struct sub *s = g_sub; if (!s || !addr) return;
