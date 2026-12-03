@@ -50,6 +50,8 @@ int rp_depth_zero(void) { return 0; }
 int rp_origin_lower_left(void) { return 0; }
 void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
 uint64_t rp_frame(void) { return 1; }   // #996：rp_draw 首用策略按帧号判（rp_entry.c 的替身）
+static uint64_t replay_submit;
+uint64_t rp_sub_serial(void) { return replay_submit; }
 uint64_t rp_seg_serial(void) { return 1; }
 void rp_occl_draw(nvn_gpu_cmd c) { (void)c; }
 int rp_post_gpu_write(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }
@@ -218,6 +220,7 @@ static void run_case(const char *tag, int fs_unaligned, int vs_unaligned, const 
     resolved_mask[0] = resolved_mask[1] = 0;
     nvn_gpu_buf rb = make_buf(64, NVN_GPU_MEM_SHARED, NULL);
     memset(buf_cpu(rb), 0xEE, 64);   // 没画时读回仍是哨兵，不会被误当像素
+    replay_submit++;
     nvn_gpu_cmd cmd = begin_cmd(); p_draw draw = {0}; draw.prim = 4; draw.count = 3; draw.instances = 1;
     pass_began = 0;
     rp_draw(cmd, &draw, NULL, &draw);

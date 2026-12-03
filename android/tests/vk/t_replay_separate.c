@@ -23,6 +23,8 @@ int rp_depth_zero(void) { return 0; }
 int rp_origin_lower_left(void) { return 0; }
 void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
 uint64_t rp_frame(void) { return 1; }   // #996：rp_draw 首用策略按帧号判（rp_entry.c 的替身）
+static uint64_t replay_submit;
+uint64_t rp_sub_serial(void) { return replay_submit; }
 uint64_t rp_seg_serial(void) { return segment; }
 void rp_occl_draw(nvn_gpu_cmd c) { (void)c; }
 int rp_post_gpu_write(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }
@@ -104,6 +106,7 @@ int main(int argc, char **argv) {
     bh.first = 4; bh.h[0] = (uint64_t)3 << 20; rp_state_op(OP_BIND_SAMP, &bh, sizeof bh);
     const uint8_t pixels[8] = {255,0,0,255, 0,255,0,255};
     for (int round = 0; round < 18; ++round) {
+        replay_submit++;
         nvn_gpu_cmd cmd = begin_cmd();
         // Production nvn_be_sub_begin advances the segment and dirties all
         // backend state, even when a new command reuses the same address.

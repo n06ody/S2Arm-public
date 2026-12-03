@@ -4942,6 +4942,41 @@ void nvn_vk_pipe_cache_ctl_stats(uint64_t out[3]) {
     out[1] = __atomic_load_n(&g_pipe_cache_probe_miss, __ATOMIC_RELAXED);
     out[2] = __atomic_load_n(&g_pipe_cache_probe_fail, __ATOMIC_RELAXED);
 }
+static struct gfx_pipe_activity_counters {
+    _Atomic uint64_t calls, wall_ns, compile_required, errors, last;
+} g_gfx_pipe_activity[NVK_GFX_PIPE_SOURCES];
+
+static void gfx_pipe_activity_note(VkPipelineCreateFlags flags, VkResult result, uint64_t wall_ns) {
+    unsigned source = NVK_GFX_PIPE_SYNC;
+    if (flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT) source = NVK_GFX_PIPE_PROBE;
+    else if (t_warm_scope) source = NVK_GFX_PIPE_WARM;
+    else if (t_demand_worker) source = NVK_GFX_PIPE_DEMAND;
+    struct gfx_pipe_activity_counters *c = &g_gfx_pipe_activity[source];
+    const uint64_t last = ((uint64_t)flags << 32) | (uint32_t)result;
+    atomic_store_explicit(&c->last, last, memory_order_relaxed);
+    atomic_fetch_add_explicit(&c->wall_ns, wall_ns, memory_order_relaxed);
+    if (result == VK_PIPELINE_COMPILE_REQUIRED)
+        atomic_fetch_add_explicit(&c->compile_required, 1, memory_order_relaxed);
+    else if (result != VK_SUCCESS)
+        atomic_fetch_add_explicit(&c->errors, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&c->calls, 1, memory_order_release);
+}
+
+void nvn_vk_gfx_pipe_activity(struct nvk_gfx_pipe_activity out[NVK_GFX_PIPE_SOURCES]) {
+    for (unsigned i = 0; i < NVK_GFX_PIPE_SOURCES; i++) {
+        const struct gfx_pipe_activity_counters *c = &g_gfx_pipe_activity[i];
+        const uint64_t calls = atomic_load_explicit(&c->calls, memory_order_acquire);
+        const uint64_t last = atomic_load_explicit(&c->last, memory_order_relaxed);
+        out[i] = (struct nvk_gfx_pipe_activity){
+            .calls = calls,
+            .wall_ns = atomic_load_explicit(&c->wall_ns, memory_order_relaxed),
+            .compile_required = atomic_load_explicit(&c->compile_required, memory_order_relaxed),
+            .errors = atomic_load_explicit(&c->errors, memory_order_relaxed),
+            .last_flags = (uint32_t)(last >> 32),
+            .last_vk_result = (int32_t)last,
+        };
+    }
+}
 // 在途表读数（见 pipe_inflight）：同配方需求合并等待的次数 / 表满（或停用）自己直接建的次数 /
 // 认领后复检命中的次数（省掉一次重复建）。
 // 在途表读数由 nvn_pipe_flight 内部计数（见 nvn_gpu_stats 的 pipe_inflight_* 项）
@@ -5718,6 +5753,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
     if (!use_gpl) gvr = vkCreateGraphicsPipelines(g.d, g_plc, 1, &gp, NULL, &p->pipe);
     if (s2a_fatal_note) s2a_fatal_note(NULL);
     const uint64_t wall_ns = now_ns() - pl_t0;
+    gfx_pipe_activity_note(gp.flags, gvr, wall_ns);
     if (cache_probe && gvr == VK_PIPELINE_COMPILE_REQUIRED) {
         if (compile_required) *compile_required = 1;
         destroy_pipe_objects(p);

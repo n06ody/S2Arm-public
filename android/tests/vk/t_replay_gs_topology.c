@@ -35,6 +35,8 @@ int rp_depth_zero(void) { return 0; }
 int rp_origin_lower_left(void) { return 0; }
 void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
 uint64_t rp_frame(void) { return 1; }   // #996：rp_draw 首用策略按帧号判（rp_entry.c 的替身）
+static uint64_t replay_submit;
+uint64_t rp_sub_serial(void) { return replay_submit; }
 uint64_t rp_seg_serial(void) { return 1; }
 void rp_occl_draw(nvn_gpu_cmd c) { (void)c; }
 int rp_post_gpu_write(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }
@@ -182,6 +184,7 @@ static void run_case(const struct topology_case *tc, nvn_gpu_shader gs, uint64_t
     }
 
     pass_started = pass_open = 0;
+    replay_submit++;
     nvn_gpu_cmd cmd = begin_cmd();
     // Clear explicitly so an incorrectly skipped draw reads deterministic black.
     rp_pass_begin(cmd);
