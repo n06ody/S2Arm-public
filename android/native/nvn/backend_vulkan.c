@@ -2441,6 +2441,7 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
         if (r != VK_SUCCESS) {
             pthread_mutex_lock(&g_mu);
             vk->active_segment = NULL;
+            if (r == VK_ERROR_DEVICE_LOST || !s->internal) mirror_upload_close_locked();
             if (r == VK_ERROR_DEVICE_LOST) { vk->device_lost = 1; fbpool_drain_locked(vk); }
             if (!s->internal && (!vk->failed || s->signal < vk->failed)) vk->failed = s->signal;
             pthread_cond_broadcast(&g_cv);
@@ -2510,6 +2511,7 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
         if (r != VK_SUCCESS) {
             snprintf(land_failure, sizeof land_failure, "回写暂存失效操作失败（VkResult %d）", (int)r);
             pthread_mutex_lock(&g_mu);
+            mirror_upload_close_locked();
             if (!vk->failed || s->signal < vk->failed) vk->failed = s->signal;
             vk->stats[STAT_LAND_INVALIDATE]++;
             pthread_cond_broadcast(&g_cv);
@@ -3011,6 +3013,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     for (int i = 0; i < 6; i++) __atomic_store_n(&g_stg_wr[i], 0, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&g_seg_mu);
     plc_open(d->cache_dir);   // 缓存是加速不是前提：里面任何一步失败都落到「不带缓存」，不让 open 失败
+    atomic_store_explicit(&g_mirror_uploads, 0, memory_order_release);
     g_open = 1;
     return rc(NVN_GPU_OK);
 }
@@ -3104,6 +3107,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
         return fail(err, NVN_GPU_E_ORDER, "另一个线程正在 close");
     }
     g.close_active = 1;
+    mirror_upload_close_locked();
     g.closing = 1;
     pthread_mutex_unlock(&g_mu);
     uint64_t deadline = add_sat(now_ns(), timeout_ns);
@@ -10386,7 +10390,10 @@ static void enqueue_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
     if (vk->qtail) vk->qtail->next = s;
     else vk->qhead = s;
     vk->qtail = s;
-    if (!s->internal && !submitted_add(vk, s->signal) && (!vk->failed || s->signal < vk->failed)) vk->failed = s->signal;
+    if (!s->internal && !submitted_add(vk, s->signal) && (!vk->failed || s->signal < vk->failed)) {
+        mirror_upload_close_locked();
+        vk->failed = s->signal;
+    }
     pthread_cond_broadcast(&g_cv);
     pthread_mutex_unlock(&g_mu);
 }
@@ -10395,6 +10402,7 @@ static void publish_signal(uint64_t signal, int failed) {
     pthread_mutex_lock(&g_mu);
     g.last_signal = signal;
     if (failed) {
+        mirror_upload_close_locked();
         if (!g.failed || signal < g.failed) g.failed = signal;
     } else {
         g.stats[STAT_SUBMITS]++;
@@ -10489,6 +10497,7 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
         // 再以 FAILED（rc = E_ARG）回调本段一次，signal 用调用方给的原值。
         uint64_t f = add_sat(last, 1);
         pthread_mutex_lock(&g_mu);
+        mirror_upload_close_locked();
         g.failed = g.failed ? (f < g.failed ? f : g.failed) : f;
         pthread_mutex_unlock(&g_mu);
         s->failed = 1;

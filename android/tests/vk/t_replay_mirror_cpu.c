@@ -53,8 +53,8 @@ extern void rp_buf_pool_gone(const void *mem);
 static pthread_mutex_t race_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t race_cv = PTHREAD_COND_INITIALIZER;
 static void *pause_dst;
-static int in_copy, release_copy, commit_started, commit_returned;
-static nvn_gpu_upload_route copy_route;
+static int in_copy, release_copy, query_returned, terminal_sealed, terminal_returned, late_returned;
+static nvn_gpu_upload_route copy_route, late_route;
 static nvn_gpu_buf race_buf;
 static nvn_gpu_cmd failing;
 
@@ -78,58 +78,108 @@ static void *copy_thread(void *unused) {
     return NULL;
 }
 
-static void *fail_thread(void *unused) {
+static void *query_thread(void *unused) {
+    REQUIRE(nvn_gpu_fence_done() == 0);
     pthread_mutex_lock(&race_mu);
-    commit_started = 1;
-    pthread_cond_broadcast(&race_cv);
-    pthread_mutex_unlock(&race_mu);
-    nvn_gpu_err failure = {0};
-    REQUIRE(nvn_gpu_cmd_commit(failing, 1, done, NULL, &failure).code == NVN_GPU_E_DEVICE);
-    REQUIRE(nvn_gpu_fence_failed() == 1);
-    pthread_mutex_lock(&race_mu);
-    commit_returned = 1;
+    query_returned = 1;
     pthread_cond_broadcast(&race_cv);
     pthread_mutex_unlock(&race_mu);
     return NULL;
 }
 
-static void run_failure_race(void) {
-    GPU(nvn_gpu_buf_create(64, NVN_GPU_MEM_SHARED, NULL, &race_buf, &err));
-    REQUIRE(!!nvn_gpu_buf_mirror_track(race_buf, NULL, NULL) == !owner_off);
-    pause_dst = nvn_gpu_buf_cpu(race_buf);
-    REQUIRE(pause_dst);
-    GPU(nvn_gpu_cmd_begin(NULL, &failing, &err));
-    nvn_gpu_vk_test_set_fault(1);
-    pthread_t writer, publisher;
-    REQUIRE(!pthread_create(&writer, NULL, copy_thread, NULL));
-    pthread_mutex_lock(&race_mu);
-    while (!in_copy) pthread_cond_wait(&race_cv, &race_mu);
-    REQUIRE(!pthread_create(&publisher, NULL, fail_thread, NULL));
-    while (!commit_started) pthread_cond_wait(&race_cv, &race_mu);
+// Called with race_mu held. Let the blocked actors finish before asserting a red.
+static int race_wait(const int *ready) {
     struct timespec deadline;
     REQUIRE(!clock_gettime(CLOCK_REALTIME, &deadline));
     deadline.tv_sec++;
-    while (!commit_returned) {
+    while (!*ready) {
         const int rc = pthread_cond_timedwait(&race_cv, &race_mu, &deadline);
         if (rc == ETIMEDOUT) break;
         REQUIRE(rc == 0);
     }
-    const int failure_while_copy_paused = commit_returned;
+    return *ready;
+}
+
+void nvn_gpu_vk_test_mirror_upload_sealed(void) {
+    pthread_mutex_lock(&race_mu);
+    terminal_sealed = 1;
+    pthread_cond_broadcast(&race_cv);
+    pthread_mutex_unlock(&race_mu);
+}
+
+static void *terminal_thread(void *unused) {
+    nvn_gpu_err terminal_error = {0};
+    if (failing) {
+        REQUIRE(nvn_gpu_cmd_commit(failing, 1, done, NULL, &terminal_error).code == NVN_GPU_E_DEVICE);
+        REQUIRE(nvn_gpu_fence_failed() == 1);
+    } else {
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &terminal_error));
+    }
+    pthread_mutex_lock(&race_mu);
+    terminal_returned = 1;
+    pthread_cond_broadcast(&race_cv);
+    pthread_mutex_unlock(&race_mu);
+    return NULL;
+}
+
+static void *late_copy_thread(void *unused) {
+    const uint32_t poison = UINT32_MAX;
+    uint64_t bytes = sizeof poison;
+    const nvn_gpu_upload_route route = nvn_gpu_buf_mirror_upload(race_buf, 16, &poison, &bytes, 0);
+    REQUIRE(bytes == sizeof poison);
+    pthread_mutex_lock(&race_mu);
+    late_route = route;
+    late_returned = 1;
+    pthread_cond_broadcast(&race_cv);
+    pthread_mutex_unlock(&race_mu);
+    return NULL;
+}
+
+static void run_upload_race(int closing) {
+    const uint8_t initial[64] = {0};
+    GPU(nvn_gpu_buf_create(sizeof initial, NVN_GPU_MEM_SHARED, initial, &race_buf, &err));
+    REQUIRE(!!nvn_gpu_buf_mirror_track(race_buf, NULL, NULL) == !owner_off);
+    pause_dst = nvn_gpu_buf_cpu(race_buf);
+    REQUIRE(pause_dst);
+    if (!closing) {
+        GPU(nvn_gpu_cmd_begin(NULL, &failing, &err));
+        nvn_gpu_vk_test_set_fault(1);
+    }
+    pthread_t writer, query, publisher, late_writer;
+    REQUIRE(!pthread_create(&writer, NULL, copy_thread, NULL));
+    pthread_mutex_lock(&race_mu);
+    REQUIRE(race_wait(&in_copy));
+    REQUIRE(!pthread_create(&query, NULL, query_thread, NULL));
+    const int query_while_copy_paused = race_wait(&query_returned);
+    REQUIRE(!pthread_create(&publisher, NULL, terminal_thread, NULL));
+    const int sealed_while_copy_paused = race_wait(&terminal_sealed);
+    REQUIRE(!pthread_create(&late_writer, NULL, late_copy_thread, NULL));
+    const int late_while_copy_paused = race_wait(&late_returned);
+    const int terminal_while_copy_paused = race_wait(&terminal_returned);
     release_copy = 1;
     pthread_cond_broadcast(&race_cv);
     pthread_mutex_unlock(&race_mu);
     REQUIRE(!pthread_join(writer, NULL));
+    REQUIRE(!pthread_join(query, NULL));
     REQUIRE(!pthread_join(publisher, NULL));
+    REQUIRE(!pthread_join(late_writer, NULL));
     pause_dst = NULL;
     REQUIRE(copy_route == NVN_GPU_UPLOAD_DIRECT);
-    REQUIRE(!failure_while_copy_paused && "terminal failure must serialize with the actual host copy");
-    uint64_t bytes = 4;
-    const uint32_t poison = 0;
-    REQUIRE(nvn_gpu_buf_mirror_upload(race_buf, 0, &poison, &bytes, 0) != NVN_GPU_UPLOAD_DIRECT);
-    const uint8_t *read = nvn_gpu_buf_cpu(race_buf);
-    for (unsigned i = 0; i < 4; ++i) REQUIRE(read[i] == 0x42);
-    nvn_gpu_buf_release(race_buf, NULL, NULL);
-    puts("RESULT: PASS（复制临界区与失败发布互斥，终态后拒绝直写）");
+    REQUIRE(query_while_copy_paused && "a non-publishing fence query must finish while memcpy is paused");
+    REQUIRE(sealed_while_copy_paused && "terminal must seal admission with a copy still in flight");
+    REQUIRE(late_while_copy_paused && late_route == NVN_GPU_UPLOAD_MAIN &&
+            "a sealed upload must refuse before the original copy resumes");
+    REQUIRE(!terminal_while_copy_paused && "terminal publication must wait for the actual host copy");
+    if (!closing) {
+        uint64_t bytes = 4;
+        const uint32_t poison = 0;
+        REQUIRE(nvn_gpu_buf_mirror_upload(race_buf, 0, &poison, &bytes, 0) == NVN_GPU_UPLOAD_MAIN);
+        const uint8_t *read = nvn_gpu_buf_cpu(race_buf);
+        for (unsigned i = 0; i < 4; ++i) REQUIRE(read[i] == 0x42 && read[16 + i] == 0);
+        nvn_gpu_buf_release(race_buf, NULL, NULL);
+    }
+    printf("RESULT: PASS（%s：复制期间查询可完成，终态封闭新直写并等实际复制结束，owner=%d）\n",
+           closing ? "关闭" : "失败发布", !owner_off);
 }
 
 static nvn_gpu_shader graphics_shader(const char *dir, const char *file, nvn_gpu_stage stage) {
@@ -331,8 +381,22 @@ int main(int argc, char **argv) {
     REQUIRE(!s2a_vk_device_create(&dev, why, sizeof why));
     const nvn_gpu_open_desc open = {.host_device = &dev};
     GPU(nvn_gpu_open(&open, &err));
-    if (!strncmp(argv[2], "race", 4)) run_failure_race();
-    else {
+    if (!strncmp(argv[2], "race", 4)) {
+        const int closing = !strncmp(argv[2], "race-close", 10);
+        run_upload_race(closing);
+        if (closing) {
+            // 旧映射已由 close 释放。新会话自己开租约，不得沿用旧会话的关闭位。
+            GPU(nvn_gpu_open(&open, &err));
+            nvn_gpu_buf mirror;
+            GPU(nvn_gpu_buf_create(64, NVN_GPU_MEM_SHARED, NULL, &mirror, &err));
+            REQUIRE(!!nvn_gpu_buf_mirror_track(mirror, NULL, NULL) == !owner_off);
+            const uint32_t word = UINT32_C(0x56565656);
+            uint64_t bytes = sizeof word;
+            REQUIRE(nvn_gpu_buf_mirror_upload(mirror, 0, &word, &bytes, 0) == NVN_GPU_UPLOAD_DIRECT);
+            REQUIRE(!memcmp(nvn_gpu_buf_cpu(mirror), &word, sizeof word));
+            nvn_gpu_buf_release(mirror, NULL, NULL);
+        }
+    } else {
         const int uboa = !strncmp(argv[2], "uboa", 4);
         const int native = !strcmp(argv[2], "u8-native");
         const int pending = native || strstr(argv[2], "-pending") != NULL;

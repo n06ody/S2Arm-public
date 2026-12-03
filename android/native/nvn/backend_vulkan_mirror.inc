@@ -80,13 +80,53 @@ static void mirror_retire(struct nvn_gpu_cmd_s *c) {
     c->mirror_seen = 0;
 }
 
-nvn_gpu_upload_route nvn_gpu_buf_mirror_upload(nvn_gpu_buf b, uint64_t off, const void *src, uint64_t *bytes, int ordered) {
-    if (ordered || !b->mirror_generation || !b->mapped || !(b->memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-        return NVN_GPU_UPLOAD_MAIN;
+// 同一个原子字把关门与在途计数排序。最高位只在下一次 open 复位。
+#define MIRROR_UPLOAD_CLOSED (UINT32_C(1) << 31)
+_Static_assert(sizeof(unsigned) == sizeof(uint32_t) && ATOMIC_INT_LOCK_FREE == 2,
+               "mirror uploads need lock-free 32-bit atomics");
+static _Atomic unsigned g_mirror_uploads = MIRROR_UPLOAD_CLOSED;
+// 仅终态遇到已准入的 memcpy 时等待。进程寿命容纳退到 0 后迟到的唤醒。
+static pthread_mutex_t g_mirror_drain_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_mirror_drain_cv = PTHREAD_COND_INITIALIZER;
+
+static int mirror_upload_enter(void) {
+    unsigned state = atomic_load_explicit(&g_mirror_uploads, memory_order_relaxed);
+    while (state < MIRROR_UPLOAD_CLOSED - 1) {
+        if (atomic_compare_exchange_weak_explicit(&g_mirror_uploads, &state, state + 1,
+                                                  memory_order_acq_rel, memory_order_relaxed))
+            return 1;
+    }
+    return 0;
+}
+
+static void mirror_upload_leave(void) {
+    if (atomic_fetch_sub_explicit(&g_mirror_uploads, 1, memory_order_acq_rel) == (MIRROR_UPLOAD_CLOSED | 1)) {
+        pthread_mutex_lock(&g_mirror_drain_mu);
+        pthread_cond_signal(&g_mirror_drain_cv);
+        pthread_mutex_unlock(&g_mirror_drain_mu);
+    }
+}
+
+// 持 g_mu，先封新准入，等已准入复制结束，再发布终态。
+// 计数区间内不会取 g_mu；结束复制后才退计数。
+static void mirror_upload_close_locked(void) {
+    const unsigned before = atomic_fetch_or_explicit(&g_mirror_uploads, MIRROR_UPLOAD_CLOSED, memory_order_acq_rel);
+    if (!(before & (MIRROR_UPLOAD_CLOSED - 1))) return;
+#ifdef S2A_MIRROR_UPLOAD_TEST
+    extern void nvn_gpu_vk_test_mirror_upload_sealed(void);
+    nvn_gpu_vk_test_mirror_upload_sealed();
+#endif
+    pthread_mutex_lock(&g_mirror_drain_mu);
+    while (atomic_load_explicit(&g_mirror_uploads, memory_order_acquire) != MIRROR_UPLOAD_CLOSED)
+        pthread_cond_wait(&g_mirror_drain_cv, &g_mirror_drain_mu);
+    pthread_mutex_unlock(&g_mirror_drain_mu);
+}
+
+// 调用者从检查区间到完成直写一直持有 g_mirror_mu，禁止中途登记新范围。
+static nvn_gpu_upload_route mirror_upload_range_locked(nvn_gpu_buf b, uint64_t off, uint64_t *bytes) {
     const uint64_t generation = b->mirror_generation;
     uint64_t end = off + *bytes;
     nvn_gpu_upload_route route = NVN_GPU_UPLOAD_DIRECT;
-    pthread_mutex_lock(&g_mirror_mu);
     for (const struct nvn_gpu_cmd_s *c = g_mirror_cmds; c; c = c->mirror_next) {
         const nvn_gpu_upload_route staged = c->mirror_submitted ? NVN_GPU_UPLOAD_PRE : NVN_GPU_UPLOAD_MAIN;
         if (c->mirror_unknown) {
@@ -104,14 +144,26 @@ nvn_gpu_upload_route nvn_gpu_buf_mirror_upload(nvn_gpu_buf b, uint64_t off, cons
         }
     }
     *bytes = end - off;
-    if (route == NVN_GPU_UPLOAD_DIRECT) {
-        // 终态也在 g_mu 下发布；判定和 memcpy 必须在发布前或发布后整体发生。
-        // 锁序 g_bmu → g_mirror_mu → g_mu。锁内只有主机拷贝，不等 GPU。
-        pthread_mutex_lock(&g_mu);
-        if (g.failed || g.device_lost || g.closing) route = NVN_GPU_UPLOAD_MAIN;
-        else memcpy(b->mapped + off, src, (size_t)*bytes);
-        pthread_mutex_unlock(&g_mu);
+    return route;
+}
+
+nvn_gpu_upload_route nvn_gpu_buf_mirror_upload(nvn_gpu_buf b, uint64_t off, const void *src, uint64_t *bytes, int ordered) {
+    if (ordered || !b || !src || !bytes || !*bytes) return NVN_GPU_UPLOAD_MAIN;
+    const int owner = g.mirror_owner;
+    if (owner) {
+        if (atomic_load_explicit(&g_mirror_uploads, memory_order_relaxed) & MIRROR_UPLOAD_CLOSED)
+            return NVN_GPU_UPLOAD_MAIN;
+        pthread_mutex_lock(&g_mirror_mu);
     }
-    pthread_mutex_unlock(&g_mirror_mu);
+    nvn_gpu_upload_route route = NVN_GPU_UPLOAD_MAIN;
+    if (mirror_upload_enter()) {
+        if (b->mirror_generation && b->mapped && (b->memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
+            off <= b->bytes && *bytes <= b->bytes - off) {
+            route = owner ? mirror_upload_range_locked(b, off, bytes) : NVN_GPU_UPLOAD_DIRECT;
+            if (route == NVN_GPU_UPLOAD_DIRECT) memcpy(b->mapped + off, src, (size_t)*bytes);
+        }
+        mirror_upload_leave();
+    }
+    if (owner) pthread_mutex_unlock(&g_mirror_mu);
     return route;
 }

@@ -21,13 +21,13 @@ for f in graphics/nvn/replay/rp_draw.c graphics/nvn/replay/rp_buf.c graphics/nvn
     src+=("$repo/$f")
 done
 cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
-    -ffunction-sections -fdata-sections -fno-builtin-memcpy -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" \
+    -ffunction-sections -fdata-sections -fno-builtin-memcpy -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_MIRROR_UPLOAD_TEST "${inc[@]}" "${src[@]}" \
     -Wl,--gc-sections -Wl,--wrap=vkGetDeviceProcAddr,--wrap=memcpy -lvulkan -lpthread -lm -o "$out/test"
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
 failed=0
 for dq in 0 1; do
-    for arm in uboa u8 race uboa-pending u8-pending u8-native u8-retired uboa-off u8-off race-off; do
+    for arm in uboa u8 race uboa-pending u8-pending u8-native u8-retired uboa-off u8-off race-off race-close race-close-off; do
         log="$out/$arm-dq$dq.log"
         if [[ "$arm" == u8-native ]]; then
             S2A_REPLAY_DB_DQ="$dq" timeout 25 "$out/test" "$out" "$arm" >"$log" 2>&1 || failed=1
