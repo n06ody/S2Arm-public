@@ -19,10 +19,14 @@ for shader in linear dynamic atomic translated; do
     esac
     "${GLSLC:-glslc}" --target-env=vulkan1.1 "${flags[@]}" "$repo/android/tests/vk/shaders/land_bound.comp" -o "$out/shaders/$shader.spv"
 done
+spirv-as --target-env vulkan1.1 "$repo/android/tests/vk/shaders/land_bound_wrapped.spvasm" -o "$out/shaders/wrapped.spv"
+spirv-val --target-env vulkan1.1 "$out/shaders/wrapped.spv"
 inc=(-I "$repo/build/c883-ndk")
 for d in android/tests/vkhost android/tests/vk graphics/nvn graphics/nvn/replay graphics/nvn/gfx/nvn graphics/nvn/gfx/nvn/include graphics/nvn/gfx/tex android/native android/native/nvn android/native/direct runtime/include; do
     inc+=(-I "$repo/$d")
 done
+cc -std=c11 -Wall -Wextra -Werror "${inc[@]}" "$repo/android/tests/vk/t_spirv_write_bound.c" -o "$out/host"
+"$out/host" "$out/shaders/wrapped.spv" | tee "$out/host.log"
 src=("$repo/android/tests/vk/t_replay_land_bound.c")
 for f in graphics/nvn/replay/rp_draw.c graphics/nvn/replay/rp_buf.c graphics/nvn/replay/rp_state.c graphics/nvn/replay/nvn_unimpl.c android/native/nvn/backend_vulkan.c android/native/nvn/nvn_pipe_flight.c android/native/nvn/nvn_vk_pipe_once.c android/native/direct/vk_device.c android/native/direct/gs_path.c android/native/capprobe/capprobe_host.c android/native/nvn/nvn_vk_format.c graphics/nvn/gfx/nvn/nvn_fmt_expand.c android/native/nvn/nvn_vk_bcdec.c android/native/nvn/nvn_vk_driver_cache.c android/native/direct/sha256.c; do
     src+=("$repo/$f")
@@ -35,7 +39,7 @@ build_test() {
 build_test
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
-for arm in off default dynamic atomic indirect over-bound linear translated reopen; do
+for arm in off default dynamic atomic indirect over-bound linear translated wrapped reopen; do
     timeout 120 "$out/test" "$out/shaders" "$arm" 2>&1 | tee "$out/$arm.log"
     if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/$arm.log"; then exit 1; fi
 done

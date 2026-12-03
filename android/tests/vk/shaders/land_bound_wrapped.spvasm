@@ -1,0 +1,64 @@
+; SPDX-License-Identifier: Apache-2.0
+; Copyright 2026 S2Arm contributors
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %gid
+OpExecutionMode %main LocalSize 16 1 1
+OpDecorate %gid BuiltIn GlobalInvocationId
+OpDecorate %words ArrayStride 4
+OpMemberDecorate %output 0 Offset 0
+OpDecorate %output Block
+OpDecorate %result DescriptorSet 0
+OpDecorate %result Binding 0
+OpDecorate %driver_words ArrayStride 16
+OpMemberDecorate %driver 0 Offset 0
+OpDecorate %driver Block
+OpDecorate %c0 DescriptorSet 0
+OpDecorate %c0 Binding 1
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%int = OpTypeInt 32 1
+%float = OpTypeFloat 32
+%v3uint = OpTypeVector %uint 3
+%v4uint = OpTypeVector %uint 4
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%two = OpConstant %uint 2
+%c49 = OpConstant %uint 49
+%c50 = OpConstant %uint 50
+%c60 = OpConstant %uint 60
+%c80 = OpConstant %uint 80
+%mask_literal = OpConstant %int -64
+%gid_ptr = OpTypePointer Input %v3uint
+%gid = OpVariable %gid_ptr Input
+%words = OpTypeRuntimeArray %uint
+%output = OpTypeStruct %words
+%output_ptr = OpTypePointer StorageBuffer %output
+%word_ptr = OpTypePointer StorageBuffer %uint
+%result = OpVariable %output_ptr StorageBuffer
+%driver_words = OpTypeArray %v4uint %c50
+%driver = OpTypeStruct %driver_words
+%driver_ptr = OpTypePointer Uniform %driver
+%driver_word_ptr = OpTypePointer Uniform %uint
+%c0 = OpVariable %driver_ptr Uniform
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%mask_copy = OpCopyObject %int %mask_literal
+%mask = OpBitcast %uint %mask_copy
+%stride = OpCopyObject %uint %c80
+%invocation = OpLoad %v3uint %gid
+%lane = OpCompositeExtract %uint %invocation 0
+%base_ptr = OpAccessChain %driver_word_ptr %c0 %zero %c49 %zero
+%base = OpLoad %uint %base_ptr
+%aligned = OpBitwiseAnd %uint %base %mask
+%scaled_lane = OpIMul %uint %lane %stride
+%with_tail = OpIAdd %uint %scaled_lane %c60
+%addr = OpIAdd %uint %base %with_tail
+%relative = OpISub %uint %addr %aligned
+%index = OpShiftRightLogical %uint %relative %two
+%dst = OpAccessChain %word_ptr %result %zero %index
+%value = OpIAdd %uint %lane %one
+OpStore %dst %value
+OpReturn
+OpFunctionEnd

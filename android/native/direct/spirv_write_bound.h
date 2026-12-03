@@ -43,11 +43,26 @@ static int wb_scalar(struct wb_module* m, uint32_t type) {
   return p && (wb_op(p) == SpvOpTypeInt || wb_op(p) == SpvOpTypeFloat) && p[2] == 32;
 }
 static int wb_constant(struct wb_module* m, uint32_t id, uint32_t* value) {
-  const uint32_t* p = wb_def(m, id, SpvOpConstant, 4);
-  if (!p || !wb_def(m, p[1], SpvOpTypeInt, 4) || !wb_scalar(m, p[1]))
-    return 0;
-  *value = p[3];
-  return 1;
+  // Signedness changes the interpretation, so keep the literal's 32 raw bits.
+  // Bound the walk even for malformed modules with cycles in their ID graph.
+  for (unsigned depth = 0; depth <= 72; ++depth) {
+    const uint32_t* p = wb_id(m, id)->def;
+    if (!p || wb_len(p) != 4)
+      return 0;
+    const uint32_t* type = wb_def(m, p[1], SpvOpTypeInt, 4);
+    if (!type || type[2] != 32)
+      return 0;
+    const unsigned op = wb_op(p);
+    if (op == SpvOpConstant) {
+      *value = p[3];
+      return 1;
+    }
+    if ((op != SpvOpBitcast && op != SpvOpCopyObject) || !m->budget)
+      return 0;
+    --m->budget;
+    id = p[3];
+  }
+  return 0;
 }
 
 // Index only the instructions we can prove. Unknown pointer uses (including

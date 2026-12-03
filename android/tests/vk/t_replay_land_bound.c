@@ -33,7 +33,8 @@ static void run_arm(const char* shaders, const char* arm) {
   force_off = !strcmp(arm, "off");
   const int dynamic = !strcmp(arm, "dynamic"), atomic_write = !strcmp(arm, "atomic");
   const int over_bound = !strcmp(arm, "over-bound");
-  const int translated = over_bound || !strcmp(arm, "translated");
+  const int wrapped = !strcmp(arm, "wrapped");
+  const int translated = wrapped || over_bound || !strcmp(arm, "translated");
   const int indirect = !strcmp(arm, "indirect");
   struct s2a_vk_device dev;
   char why[256];
@@ -58,7 +59,7 @@ static void run_arm(const char* shaders, const char* arm) {
     prog.nent[0]++;
   }
   layout.nent = prog.nent[0];
-  prog.sh[0] = shader(shaders, translated ? "translated" : dynamic || atomic_write ? arm : "linear", &layout);
+  prog.sh[0] = shader(shaders, wrapped || dynamic || atomic_write ? arm : translated ? "translated" : "linear", &layout);
 
   uint32_t expected[sizeof guest / sizeof(uint32_t)];
   for (unsigned i = 0; i < sizeof expected / sizeof *expected; ++i)
