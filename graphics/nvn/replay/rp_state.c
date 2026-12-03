@@ -160,6 +160,18 @@ int rp_state_op(uint32_t op, const void *a, uint32_t size) {
             return 1; }
         case OP_BIND_SAMP: { const p_bind_handles *b = a; if (b->n < 0 || b->n > 32) return 1; bh_fresh(b, 1);
             if (b->stage >= 0 && b->stage < 6 && b->first >= 0 && b->first + b->n <= 128) {
+                if (b->n >= 8) {
+                    uint8_t *bound = &rp_S.samp_bound[b->stage][b->first];
+                    uint64_t *handles = &rp_S.samp[b->stage][b->first];
+                    const size_t bytes = (size_t)b->n * sizeof *handles;
+                    // 批量比较并复制；句柄 0 是有效池项，首次显式绑定仍要记脏。
+                    if (memcmp(handles, b->h, bytes) || memchr(bound, 0, (size_t)b->n)) {
+                        memcpy(handles, b->h, bytes);
+                        memset(bound, 1, (size_t)b->n);
+                        rp_args_dirty[b->stage] = 1;
+                    }
+                    return 1;
+                }
                 for (int i = 0; i < b->n; ++i) {
                     int slot = b->first + i;
                     if (!rp_S.samp_bound[b->stage][slot] || rp_S.samp[b->stage][slot] != b->h[i]) rp_args_dirty[b->stage] = 1;
