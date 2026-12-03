@@ -106,9 +106,9 @@ nvn_gpu_view rp_view_for_plain(const tex_t *t, const view_t *v, nvn_gpu_cmd c);
 // 没被取走的待清零，下一次任何别的用途取它时照旧填零。
 nvn_gpu_view rp_view_for_attach(const tex_t *t, const view_t *v, nvn_gpu_cmd c);
 int rp_tex_take_zero(const tex_t *t);   // 1 = 这张图待清零，已取走：调用方必须让它在这个通道里整张清成零
-// 上屏用的默认视图：不经可淘汰的视图缓存（上屏线程与提交线程共用一份环会互相淘汰；
-// iOS 的 present 直接拿贴图对象，没有这层缓存）。调用方用完即 release，后端段按引用保活。
+// 上屏用的默认视图。持上屏锁借用；每次取到视图后调用 done，后端录制段另持在途引用。
 nvn_gpu_view rp_present_view(const tex_t *t);
+void rp_present_view_done(void);
 // 一段取视图的窗口：窗口内取到的缓存项不会被轮转淘汰（一笔通道要同时挂好几个附件，
 // 取第二个的时候不能把第一个已经从缓存里拿到、还没交给后端的视图放掉）。
 void rp_view_pin_begin(void);

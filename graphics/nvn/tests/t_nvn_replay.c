@@ -576,14 +576,25 @@ int s2a_guest_tick_from_host_ns(uint64_t ns, uint64_t *out) { if (g_ts_convert_f
 struct nvn_gpu_surface_s { int x; };
 static struct nvn_gpu_surface_s g_fake_surf;
 static int g_acq_script[4], g_acq_i, g_rebuilds, g_presents; static nvn_gpu_present_desc g_last_pd;   // 脚本：0 成功 / 其它 = 错误码
+static tex_t *g_acq_finalize;
+static int g_pres_view_id, g_pres_tex_ord, g_acq_view_released;
 uint64_t plat_now_ns(void) { return 5000000000ull; }
 nvn_gpu_rc nvn_gpu_drawable_acquire(nvn_gpu_surface s, uint64_t timeout_ns, void *plat_frame, nvn_gpu_drawable *out, nvn_gpu_err *err) {
     (void)s; (void)timeout_ns; (void)plat_frame; (void)err; int code = g_acq_i < 4 ? g_acq_script[g_acq_i] : 0; g_acq_i++;
+    if (g_acq_finalize) {
+        nvn_be_tex_release(g_acq_finalize);
+        nvn_be_alias_drop_pool(g_acq_finalize->pool);
+        g_acq_finalize = NULL;
+        g_acq_view_released = was_view_released(g_vid);
+        if (g_acq_view_released) code = NVN_GPU_E_TIMEOUT;   // 先报告生命周期断言，替身不解引用已释放的视图。
+    }
     memset(out, 0, sizeof *out); if (code) return (nvn_gpu_rc){code};
     out->w = 1280; out->h = 720; out->gen = 1; out->token = 1; return (nvn_gpu_rc){NVN_GPU_OK}; }
 nvn_gpu_rc nvn_gpu_surface_rebuild(nvn_gpu_surface s, nvn_gpu_err *err) { (void)s; (void)err; g_rebuilds++; return (nvn_gpu_rc){NVN_GPU_OK}; }
 nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const nvn_gpu_present_desc *d, uint64_t ticket, nvn_gpu_presented_fn presented, void *user, nvn_gpu_err *err) {
-    (void)s; (void)dr; (void)err; g_presents++; g_last_pd = *d; nvn_gpu_shown sh = {ticket, NVN_GPU_SHOWN_UNKNOWN, 0}; presented(user, &sh); return (nvn_gpu_rc){NVN_GPU_OK}; }
+    (void)s; (void)dr; (void)err; g_presents++; g_last_pd = *d;
+    g_pres_view_id = d->src->rid; g_pres_tex_ord = d->src->of->ord;
+    nvn_gpu_shown sh = {ticket, NVN_GPU_SHOWN_UNKNOWN, 0}; presented(user, &sh); return (nvn_gpu_rc){NVN_GPU_OK}; }
 
 // 绘制替身：着色器来源给一份固定布局的程序；后端记下管线描述、绑定和绘制参数
 struct nvn_gpu_shader_s { int x; }; struct nvn_gpu_pipe_s { int x; };
@@ -8213,6 +8224,52 @@ static void t_present(void) {   // 上屏：没有窗口按丢帧报；有窗口
     CHECK(nvn_be_fps_target() == 30);   // 替身宿主设的是 30
 }
 
+static void t_present_view_reuse(void) {
+    pass_fresh(); rp_present_reset(); rp_present_set_surface(&g_fake_surf, 120);
+    memset(g_acq_script, 0, sizeof g_acq_script); g_acq_i = g_presents = 0;
+    g_nrel = 0;
+    const int creates = g_view_creates, releases = g_view_releases, held = g_tex_held;
+    pool_t private_pool = g_tp;
+    tex_t images[5];
+    for (int i = 0; i < 5; i++)
+        images[i] = mk_tex(7200 + i, 4096 * i, NVN_FORMAT_RGBA8, 32, 32, 1, NVN_TEXTURE_FLAGS_DISPLAY);
+    images[4].pool = &private_pool;
+    int ords[3] = {0}, wrong_image = 0;
+    for (int i = 0; i < 96; i++) {
+        int slot = i % 3;
+        nvn_be_present(&images[slot], 0, NULL);
+        if (i < 3) ords[slot] = g_pres_tex_ord;
+        wrong_image += ords[slot] != g_pres_tex_ord;
+    }
+    CHECK(g_presents == 96 && !wrong_image && ords[0] != ords[1] && ords[1] != ords[2] && ords[0] != ords[2]);
+    printf("present default views: rotations=96 creates=%d expected=3\n", g_view_creates - creates);
+    CHECK(g_view_creates - creates == 3);
+
+    // 第五份独立存储使有界缓存淘汰。已创建的视图由缓存或当前呈现持有。
+    nvn_be_present(&images[3], 0, NULL); nvn_be_present(&images[4], 0, NULL);
+    CHECK(g_view_creates - creates - (g_view_releases - releases) <= 4);
+
+    // 取图阻塞期间，释放源图和池以退出别名表。视图至少活到后端录制结束。
+    g_acq_finalize = &images[4];
+    int old_ord = g_pres_tex_ord;
+    nvn_be_present(&images[4], 0, NULL);
+    CHECK(!g_acq_view_released && g_presents == 99 && g_pres_tex_ord == old_ord);
+    CHECK(was_view_released(g_pres_view_id) && g_tex_held == held);
+    int retired_id = g_pres_view_id;
+    nvn_be_present(&images[4], 0, NULL);   // 同序号重新建底，必须取新存储。
+    CHECK(g_pres_view_id != retired_id && g_pres_tex_ord != old_ord && g_presents == 100);
+
+    // 同一释放时序，但是 drawable 超时：没有录制，呈现仍必须归还视图。
+    g_acq_finalize = &images[4]; g_acq_i = 0; g_acq_script[0] = NVN_GPU_E_TIMEOUT;
+    uint64_t ticket = nvn_be_present(&images[4], 0, NULL);
+    CHECK(!g_acq_view_released && g_presents == 100 && nvn_be_presented_time(ticket) == -1);
+    printf("present timeout after finalize: view_released=%d expected=1\n", was_view_released(g_vid));
+    CHECK(was_view_released(g_vid) && g_tex_held == held);
+    rp_present_set_surface(NULL, 0); pass_fresh(); rp_present_reset();
+    CHECK(g_view_creates - creates == g_view_releases - releases);
+    memset(g_acq_script, 0, sizeof g_acq_script);
+}
+
 static int t_table(const char *tsv) {   // 接线表与名字表一致：值、命令名逐行对
     FILE *f = fopen(tsv, "r"); if (!f) { printf("【红】 打不开接线表 %s\n", tsv); return 1; }
     char line[512]; int rows = 0; if (!fgets(line, sizeof line, f)) { fclose(f); return 1; }
@@ -9733,6 +9790,7 @@ int main(int argc, char **argv) {
     t_present_thread_cpu();
     t_present(); t_present_adpf();
     { uint64_t tc[4]; rp_present_tc_take(tc); CHECK(tc[2] + tc[3] >= 1); }   // 真上屏路径接上了：t_present 里多次成功上屏至少配出一个样本
+    t_present_view_reuse();
     t_framelog_fence();
     t_view_pin();
     t_view_storage_key();

@@ -260,7 +260,7 @@ static uint64_t present_impl(const tex_t *t, double period_s, const int crop[4],
     __atomic_store(&g_shown[ticket % PT_RING], &zero, __ATOMIC_RELEASE);
     nvn_gpu_shown drop = {ticket, NVN_GPU_SHOWN_DROPPED, 0};
     if (!g_surf || !t) { on_shown(NULL, &drop); g_n_dropped++; pthread_mutex_unlock(&g_pmu); if (t) nvn_unimpl("present", "no_window", t); return ticket; }
-    nvn_gpu_view v = rp_present_view(t);   // 上屏视图不走可淘汰缓存：iOS present 直接拿贴图对象
+    nvn_gpu_view v = rp_present_view(t);
     if (!v) { on_shown(NULL, &drop); g_n_dropped++; pthread_mutex_unlock(&g_pmu); return ticket; }
     nvn_gpu_err err = {0}; nvn_gpu_drawable dr; nvn_gpu_rc r = {NVN_GPU_OK};
     struct timespec a0, a1; clock_gettime(CLOCK_MONOTONIC, &a0);
@@ -273,6 +273,7 @@ static uint64_t present_impl(const tex_t *t, double period_s, const int crop[4],
     clock_gettime(CLOCK_MONOTONIC, &a1);
     const uint64_t acquire_ns = (uint64_t)(a1.tv_sec - a0.tv_sec) * 1000000000ull + (uint64_t)a1.tv_nsec - (uint64_t)a0.tv_nsec;
     if (!nvn_gpu_ok(r)) {
+        rp_present_view_done();
         on_shown(NULL, &drop); g_n_dropped++;
         pthread_mutex_unlock(&g_pmu);
         if (r.code != NVN_GPU_E_TIMEOUT && nvn_unimpl("present", "acquire_failed", t) == 1) nvn_plat_log(NVN_PLAT_LOG_RED, "present", err.why);
@@ -303,7 +304,7 @@ static uint64_t present_impl(const tex_t *t, double period_s, const int crop[4],
     { struct timespec p0, p1; clock_gettime(CLOCK_MONOTONIC, &p0);
       r = nvn_gpu_present(g_surf, &dr, &d, ticket, on_shown, NULL, &err);
       clock_gettime(CLOCK_MONOTONIC, &p1); present_ns = (uint64_t)(p1.tv_sec - p0.tv_sec) * 1000000000ull + (uint64_t)p1.tv_nsec - (uint64_t)p0.tv_nsec; rp_perf_add(RP_PERF_PRESENT_NS, present_ns); }
-    nvn_gpu_view_release(v);   // 录完就放：后端段按引用保活到段完成
+    rp_present_view_done();   // 录完归还：后端段按引用保活到段完成
     if (nvn_gpu_ok(r)) {
         *accepted = 1;
         if (s2a_direct_diag_frame) s2a_direct_diag_frame();
