@@ -18,6 +18,7 @@
 #include "nvn_backend.h"
 #include "nvn_plat.h"
 #include "nvn_vk_pipe_demand.h"
+#include "nvn_vk_pipe_warm.h"
 #include "rp_shader.h"
 #include "vk_device.h"
 
@@ -576,6 +577,14 @@ int main(int argc, char **argv) {
     REQUIRE(check_solid(img1, 0, 255, 0, 255) == 0);
 
     const unsigned s1_probes = g_probe_calls, s1_misses = g_probe_misses, s1_hits = g_probe_hits;
+    struct nvk_gfx_pipe_activity activity[NVK_GFX_PIPE_SOURCES];
+    nvn_vk_gfx_pipe_activity(activity);
+    if (expect_probe_active) {
+        const struct nvk_gfx_pipe_activity *probe = &activity[NVK_GFX_PIPE_PROBE];
+        REQUIRE(probe->calls == 1 && probe->compile_required == 1 && probe->errors == 0 && probe->wall_ns > 0);
+        REQUIRE(probe->last_flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT);
+        REQUIRE(probe->last_vk_result == VK_PIPELINE_COMPILE_REQUIRED);
+    }
     nvn_vk_pipe_demand_stop();
     nvn_gpu_shader_release(vs1);
     nvn_gpu_shader_release(fs1);
@@ -705,6 +714,29 @@ int main(int argc, char **argv) {
         uint8_t imgb[BYTES];
         REQUIRE(draw_and_readback(pb, 2, imgb) == 0);
         REQUIRE(check_solid(imgb, 0, 0, 0, 255) == 0);
+    }
+
+    if (!strcmp(mode, "on")) {
+        struct nvk_gfx_pipe_activity before[NVK_GFX_PIPE_SOURCES];
+        nvn_vk_gfx_pipe_activity(before);
+        const nvn_gpu_pipe_desc future = make_desc(vs2, fs2, 0x7u);
+        int queued = 0;
+        REQUIRE(nvn_vk_pipe_demand_prefetch(&future, g_ident_a, &queued) == NVK_DEMAND_PENDING && queued == 1);
+        nvn_gpu_pipe pipe = NULL;
+        REQUIRE(nvn_vk_pipe_demand_wait(&future, g_ident_a, 10000, &pipe, wwhy, sizeof wwhy) == 0 && pipe);
+        REQUIRE(nvn_vk_pipe_demand_prefetch(&future, g_ident_a, &queued) == NVK_DEMAND_READY && queued == 0);
+        nvn_vk_gfx_pipe_activity(activity);
+        REQUIRE(activity[NVK_GFX_PIPE_PROBE].calls == before[NVK_GFX_PIPE_PROBE].calls);
+        REQUIRE(activity[NVK_GFX_PIPE_SYNC].calls == before[NVK_GFX_PIPE_SYNC].calls);
+        const struct nvk_gfx_pipe_activity *demand = &activity[NVK_GFX_PIPE_DEMAND];
+        REQUIRE(demand->calls == before[NVK_GFX_PIPE_DEMAND].calls + 1);
+        REQUIRE(demand->wall_ns > before[NVK_GFX_PIPE_DEMAND].wall_ns && demand->errors == 0);
+        REQUIRE(demand->last_flags == 0 && demand->last_vk_result == VK_SUCCESS);
+        uint8_t img[BYTES];
+        REQUIRE(draw_and_readback(pipe, 4, img) == 0);
+        REQUIRE(check_solid(img, 0, 255, 0, 255) == 0);
+        printf("pipe-cache-ctl prefetch: queue=1 warm_requeue=0 foreground_probe=0 foreground_build=0 worker=1 VkResult=%d pixels=%u/%u\n",
+               demand->last_vk_result, W * H, W * H);
     }
 
     // 负控：cold_kick 绝不走前台 cache probe

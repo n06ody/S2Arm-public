@@ -61,6 +61,8 @@ int rp_depth_zero(void) { return guest_depth_zero; }
 int rp_origin_lower_left(void) { return 0; }
 void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
 uint64_t rp_frame(void) { return 1; }   // #996：rp_draw 首用策略按帧号判（rp_entry.c 的替身）
+static uint64_t replay_submit;
+uint64_t rp_sub_serial(void) { return replay_submit; }
 uint64_t rp_seg_serial(void) { return 1; }
 void rp_occl_draw(nvn_gpu_cmd c) { (void)c; }
 int rp_post_gpu_write(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }
@@ -196,6 +198,7 @@ static void clip_control_draws(nvn_gpu_tex depth, uint64_t signal, int clamp_onl
     const float expected[] = {1.0f, clamp_only ? 0.0f : 0.25f, 1.0f};
     nvn_gpu_buf readback = make_buf(3 * 64, NVN_GPU_MEM_SHARED, NULL);
     memset(buf_cpu(readback), 0xee, 3 * 64);
+    replay_submit++;
     nvn_gpu_cmd cmd = begin_cmd();
     const p_draw draw = {.prim = 4, .count = 3, .instances = 1};
     p_depth_clamp clamp = {0};
@@ -295,6 +298,7 @@ static void test_warm_depth(nvn_gpu_tex depth) {
     pass_mode = 1;
     nvn_gpu_buf readback = make_buf(64, NVN_GPU_MEM_SHARED, NULL);
     memset(buf_cpu(readback), 0xEE, 64);
+    replay_submit++;
     nvn_gpu_cmd cmd = begin_cmd();
     p_draw draw = {.prim = 4, .count = 3, .instances = 1};
     const uint64_t hits = nvn_gpu_pipe_warm_hits();
@@ -445,6 +449,7 @@ int main(int argc, char **argv) {
     const uint64_t h0 = s2a_libpack_hits(), j0 = s2a_libpack_rejects();
     nvn_gpu_buf rbc = make_buf(64, NVN_GPU_MEM_SHARED, NULL), rbd = make_buf(64, NVN_GPU_MEM_SHARED, NULL);
     memset(buf_cpu(rbc), 0xEE, 64); memset(buf_cpu(rbd), 0xEE, 64);   // 没画时读回仍是哨兵
+    replay_submit++;
     nvn_gpu_cmd cmd = begin_cmd(); p_draw draw = {0}; draw.prim = 4; draw.count = 3; draw.instances = 1;
     // 第一笔：vs+fs（片元带支撑缓冲绑定）→ 颜色通道
     pass_mode = 0; pass_began = 0;

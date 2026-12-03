@@ -237,6 +237,12 @@ int rp_fr_perf_on(void);   // 开关（nvk_hitch_log，进程内缓存一次，�
 void rp_fr_perf_take(uint64_t out[RP_FR_N]);   // [上屏] 取走本帧分项并清零；每帧只调一次（与 rp_frame_take 同一个帧边界）
 int rp_hitch_line(char *b, size_t n, uint64_t gap_ns, uint64_t exec_ns, uint64_t draws, uint64_t subs, const uint64_t fr[RP_FR_N]);   // 长帧行（见 rp_exec.c）
 uint64_t rp_sub_serial(void);   // 第几次提交（一次提交内可复用的暂存内容按它判）
+enum rp_gfx_pipe_wait_result {
+    RP_GFX_PIPE_WAIT_READY, RP_GFX_PIPE_WAIT_TIMEOUT, RP_GFX_PIPE_WAIT_FAILED, RP_GFX_PIPE_WAIT_ABSENT, RP_GFX_PIPE_WAIT_RESULTS
+};
+struct rp_gfx_pipe_wait_activity { uint64_t calls, wall_ns; };
+// 进程累计，按 demand_wait 的返回结果分桶，未设时限时每个等待片各记一次。
+void rp_gfx_pipe_wait_activity(struct rp_gfx_pipe_wait_activity out[RP_GFX_PIPE_WAIT_RESULTS]);
 void rp_perf_take(uint64_t out[RP_PERF_N]);
 long rp_sub_tid(void);   // 最近一次提交所在线程（三条时间线：比对是不是上屏那条线程）
 void rp_draw_reset(void);

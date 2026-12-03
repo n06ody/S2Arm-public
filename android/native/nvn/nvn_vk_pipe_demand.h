@@ -43,6 +43,8 @@ void nvn_vk_pipe_demand_test_unlock_lifecycle(void);
 int  nvn_vk_pipe_demand_on(void);
 
 int  nvn_vk_pipe_demand_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], nvn_gpu_pipe *cached);
+// 预排复用需求项的键和队列，提交线程只查内存并入队。*queued 只在新增任务时为 1。
+int  nvn_vk_pipe_demand_prefetch(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], int *queued);
 // Optional cold fragment variant. Results share the worker and lifetime
 // budget, but have a separate demand identity and never wait on the caller.
 int  nvn_vk_pipe_demand_cold_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],

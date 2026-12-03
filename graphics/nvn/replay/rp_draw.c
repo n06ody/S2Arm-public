@@ -47,6 +47,7 @@ static uint64_t afbc_generation(void) { return rp_tex_afbc_generation ? rp_tex_a
 // 弱链接[replay]：nvk_pipe_warm_note_prog
 // 弱链接[replay]：nvk_shader_cs_lib_note
 // 弱链接[replay]：nvn_vk_pipe_demand_kick
+// 弱链接[replay]：nvn_vk_pipe_demand_prefetch
 // 弱链接[replay]：nvn_vk_pipe_demand_mark
 // 弱链接[replay]：nvn_vk_pipe_demand_marks
 // 弱链接[replay]：nvn_vk_pipe_demand_on
@@ -174,6 +175,7 @@ static int g_ms_off;   // #1015：当前管线是「多重采样目标上关了�
 // 状态值必须与 android/native/nvn/nvn_vk_pipe_demand.h 的 NVK_DEMAND_* 一致（那边是强定义，这里只做弱引用）。
 enum { RP_FU_DEMAND_NONE = 0, RP_FU_DEMAND_PENDING = 1, RP_FU_DEMAND_READY = 2, RP_FU_DEMAND_FAILED = 3 };
 int  nvn_vk_pipe_demand_kick(const nvn_gpu_pipe_desc *, const uint8_t[32], nvn_gpu_pipe *) __attribute__((weak));
+int  nvn_vk_pipe_demand_prefetch(const nvn_gpu_pipe_desc *, const uint8_t[32], int *) __attribute__((weak));
 int  nvn_vk_pipe_demand_wait(const nvn_gpu_pipe_desc *, const uint8_t[32], uint32_t, nvn_gpu_pipe *, char *, size_t) __attribute__((weak));
 int  nvn_vk_pipe_demand_on(void) __attribute__((weak));
 int  rp_shader_lib_reject(const struct rp_prog *p) __attribute__((weak));
@@ -502,9 +504,22 @@ int rp_pipe_fail_class(unsigned c, const char **reason, uint64_t *fails, uint64_
     return 1;
 }
 
+static struct rp_gfx_pipe_wait_activity g_pipe_wait[RP_GFX_PIPE_WAIT_RESULTS];
+
+void rp_gfx_pipe_wait_activity(struct rp_gfx_pipe_wait_activity out[RP_GFX_PIPE_WAIT_RESULTS]) {
+    for (unsigned i = 0; i < RP_GFX_PIPE_WAIT_RESULTS; i++) {
+        out[i].calls = __atomic_load_n(&g_pipe_wait[i].calls, __ATOMIC_ACQUIRE);
+        out[i].wall_ns = __atomic_load_n(&g_pipe_wait[i].wall_ns, __ATOMIC_RELAXED);
+    }
+}
+
+static void rp_pipe_prefetch_rest(const nvn_gpu_pipe_desc *pd, const p_set_rt *rt,
+                                  const uint8_t ident[32], const void *rec);
+
 // 首用取管线：kick→PENDING 时按 iOS pso_pend_take 的判定限时等/跳；可安全丢才跳，否则按 unsafe 上限等一次后标 stuck。
 // 返回 rc；*skip 非 0 = 本笔要跳过（此时 *out 为 NULL）。NONE/FAILED/ABSENT 都回退现场 SYNC 建。
-static nvn_gpu_rc rp_draw_pipe_async(const nvn_gpu_pipe_desc *pd, const p_set_rt *rt, nvn_gpu_pipe *out, nvn_gpu_err *err, int *skip) {
+static nvn_gpu_rc rp_draw_pipe_async(const nvn_gpu_pipe_desc *pd, const p_set_rt *rt, const void *rec,
+                                    nvn_gpu_pipe *out, nvn_gpu_err *err, int *skip) {
     *skip = 0; *out = NULL;
     uint8_t ident[32];
     int have_id = 0;
@@ -527,6 +542,7 @@ static nvn_gpu_rc rp_draw_pipe_async(const nvn_gpu_pipe_desc *pd, const p_set_rt
     int64_t left = s2a_fu_budget_left_ms(&g_fu_budget, frame, frame_ms);
     struct s2a_fu_verdict v = s2a_fu_wait_decide(0, late, stuck, may_skip, item_ms, frame_ms, left, unsafe_ms);
     if (v.action == S2A_FU_SKIP) { *skip = v.timeout; return rp_fu_ok(); }
+    rp_pipe_prefetch_rest(pd, rt, ident, rec);
     // wait_ms == 0 = 不设限（nvn_first_use.h；fu_unsafe_ms = 0）：按 250 ms 分片一直等到有结果，分片超时不当终局。
     const uint32_t slice = v.wait_ms ? v.wait_ms : 250;
     int w;
@@ -534,6 +550,10 @@ static nvn_gpu_rc rp_draw_pipe_async(const nvn_gpu_pipe_desc *pd, const p_set_rt
         uint64_t t0 = rp_fu_now();
         w = nvn_vk_pipe_demand_wait(pd, ident, slice, out, err ? err->why : NULL, err ? sizeof err->why : 0);
         uint64_t waited = rp_fu_now() - t0;
+        if ((unsigned)w < RP_GFX_PIPE_WAIT_RESULTS) {
+            __atomic_fetch_add(&g_pipe_wait[w].wall_ns, waited, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_pipe_wait[w].calls, 1, __ATOMIC_RELEASE);
+        }
         if (may_skip) s2a_fu_budget_spend(&g_fu_budget, frame, waited);
     } while (w == 1 && !v.wait_ms);
     if (w == 0) return rp_fu_ok();
@@ -1823,6 +1843,11 @@ static int vertex_decode(nvn_gpu_cmd c, struct rp_vertex_range vertices, uint32_
     return 1;
 }
 
+static poly_st replay_pipe_polygon(poly_st poly, int origin_ll) {
+    poly.front = (((poly.front == NVN_FRONT_FACE_CCW) != (s2a_nvn_rast_flip != 0)) != (origin_ll != 0)) ? NVN_FRONT_FACE_CCW : NVN_FRONT_FACE_CW;
+    return poly;
+}
+
 static nvn_gpu_pipe_desc replay_pipe_desc(const p_set_rt *rt, uint32_t prim, int quads, int zattr,
                                           int zstream, const struct rp_vertex_decode *decoded,
                                           int clip_neg1, uint32_t color_write_mask,
@@ -1882,15 +1907,139 @@ static nvn_gpu_pipe_desc replay_pipe_desc(const p_set_rt *rt, uint32_t prim, int
         for (int i = 0; i < 16; i++) if (zattr >> i & 1) { pd.attr[i].fmt = NVN_FORMAT_RGBA32F; pd.attr[i].offset = 0; pd.attr[i].stream = (uint32_t)zstream; }
         pd.stream[zstream].stride = 0; pd.stream[zstream].divisor = 0;
     }
-    pd.ds = rp_S.ds; pd.poly = rp_S.poly; pd.rast_discard = (uint8_t)(rp_S.rast_discard != 0);
+    pd.ds = rp_S.ds; pd.rast_discard = (uint8_t)(rp_S.rast_discard != 0);
     // Ryujinx StateUpdater.UpdateFrontFace 与 EnumConversion 合成后，Vulkan 帧缓冲绕序 = API 值 XOR 队列 flip。
     // nvn_mtl 的同一表达式也是帧缓冲绕序，不能直接当本接口的 NDC 绕序。
     // 后端 C80 会按当前窗口原点转换 NDC → 帧缓冲；这里先消去这次转换，保留建队列时固定的 flip。
     pd.origin_ll = (uint8_t)(rp_origin_lower_left() != 0);
-    pd.poly.front = (((rp_S.poly.front == NVN_FRONT_FACE_CCW) != (s2a_nvn_rast_flip != 0)) != (pd.origin_ll != 0)) ? NVN_FRONT_FACE_CCW : NVN_FRONT_FACE_CW;
+    pd.poly = replay_pipe_polygon(rp_S.poly, pd.origin_ll);
     pd.depth_clamp = (uint8_t)(rp_S.depth_clamp != 0);
     pd.clip_neg1 = (uint8_t)(g_prog->z_raw && clip_neg1);   // 程序没做 near = -w 的深度改写：交给管线（只在 CAP_DEPTH_CLIP_CTL 时会出这种程序）
     return pd;
+}
+
+// 与 nvk_shader.c::topology 的编译事实同口径。这里只接无需展开且不改变程序身份的图元。
+static int prefetch_topology(uint32_t prim) {
+    switch (prim) {
+    case NVN_DRAW_PRIMITIVE_POINTS: return 1;
+    case NVN_DRAW_PRIMITIVE_LINES: case NVN_DRAW_PRIMITIVE_LINE_STRIP: return 2;
+    case NVN_DRAW_PRIMITIVE_TRIANGLES: case NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP:
+    case NVN_DRAW_PRIMITIVE_TRIANGLE_FAN: return 3;
+    default: return 0;
+    }
+}
+
+static int prefetch_tex_range(const tex_t *t) {
+    return t->serial && t->mem && t->L.size && !(t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) &&
+        (!t->pool || !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL));
+}
+
+static int prefetch_tex_disjoint(const tex_t *a, const tex_t *b) {
+    if (!b) return 1;
+    if (a->serial == b->serial || !prefetch_tex_range(b)) return 0;
+    const uintptr_t am = (uintptr_t)a->mem, bm = (uintptr_t)b->mem;
+    return am < bm ? bm - am >= a->L.size : am - bm >= b->L.size;
+}
+
+static int prefetch_resources(const p_set_rt *rt) {
+    unsigned bindings = 0;
+    for (int st = 0; st < RP_PROG_STAGES; st++) {
+        bindings += g_prog->nent[st];
+        if (bindings > 32) return 0;
+        for (uint32_t i = 0; i < g_prog->nent[st]; i++) {
+            const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
+            if (e->access & NVN_GPU_ACC_W) return 0;
+            switch (e->src_kind) {
+            case NVN_RB_CBUF: case NVN_RB_C1: case NVN_RB_DRV0: case NVN_RB_DRV2: break;
+            case NVN_RB_TEX: {
+                if (e->count != 1 || e->src_reg >= RP_NTEX) return 0;
+                const uint64_t h = graphics_tex_handle(st, e->src_reg);
+                tex_t t;
+                if (!h || !rp_tex_snap_by_id((int)(h & 0xfffff), &t, NULL, NULL) ||
+                    !prefetch_tex_range(&t) || !prefetch_tex_disjoint(&t, rt->depth)) return 0;
+                for (int k = 0; k < rt->n; k++) if (!prefetch_tex_disjoint(&t, rt->color[k])) return 0;
+                break;
+            }
+            default: return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static int prefetch_draw_prim(op_hdr h, const void *args, uint32_t *prim) {
+    if (h.op == OP_DRAW) {
+        if (h.size != 8 + offsetof(p_draw, ind) && h.size != 8 + sizeof(p_draw)) return 0;
+        p_draw tmp;
+        const p_draw *d = draw_rec(args, h.size, &tmp);
+        if (d->ind || d->mdi_cnt || d->tfc || d->count <= 0 || d->first < 0 || d->instances < 0) return 0;
+        *prim = (uint32_t)d->prim;
+        return 1;
+    }
+    if (h.op != OP_DRAW_IDX || (h.size != 8 + sizeof(p_draw_idx_single) &&
+        h.size != 8 + offsetof(p_draw_idx, ind) && h.size != 8 + sizeof(p_draw_idx))) return 0;
+    p_draw_idx tmp;
+    const p_draw_idx *d = draw_idx_rec(args, h.size, &tmp);
+    if (d->ind || d->mdi_cnt || !d->ibuf || d->count <= 0 || (unsigned)d->itype > 2 || d->instances < 0) return 0;
+    *prim = (uint32_t)d->prim;
+    return 1;
+}
+
+static void rp_pipe_prefetch_rest(const nvn_gpu_pipe_desc *pd, const p_set_rt *rt,
+                                  const uint8_t ident[32], const void *rec) {
+    static uint64_t last_submit;
+    const uint64_t submit = rp_sub_serial();
+    if (!nvn_vk_pipe_demand_prefetch || last_submit == submit) return;
+    last_submit = submit;
+    const int topology = prefetch_topology(pd->prim);
+    if (!rec || rec != rp_draw_stream || !topology || pd->prim_restart || pd->rast_discard ||
+        pd->poly.mode != NVN_POLYGON_MODE_FILL || pd->st[2].sh || pd->st[3].sh || pd->st[4].sh ||
+        g_prog->cold || g_prog->adv_blend || g_prog->layer_out || g_prog->nusrc || (unsigned)rt->n > 8) return;
+    const uint64_t registry = rp_tex_reg_gen();
+    if (!prefetch_resources(rt)) return;
+
+    // 基于本笔正式描述，仅在副本内改已证明的光栅状态与拓扑。其余状态变化、控制流及传输均结束预览。
+    enum { PREFETCH_RECORDS = 32, PREFETCH_RECIPES = 4 };
+    struct { uint32_t prim; poly_st poly; } seen[PREFETCH_RECORDS + 1] = {{pd->prim, pd->poly}};
+    unsigned nseen = 1, queued = 0;
+    nvn_gpu_pipe_desc future = *pd;
+    op_hdr h;
+    memcpy(&h, rec, sizeof h);
+    if (h.size < sizeof h || (h.size & 7)) return;
+    const uint8_t *p = (const uint8_t *)rec + h.size;
+    for (unsigned step = 0; step < PREFETCH_RECORDS && queued < PREFETCH_RECIPES; step++, p += h.size) {
+        memcpy(&h, p, sizeof h);
+        const void *args = p + sizeof h;
+        if (h.size < sizeof h || (h.size & 7)) break;
+        if (h.op == OP_BIND_STATE) {
+            if (h.size != ((sizeof h + sizeof(p_bind_state) + 7u) & ~7u)) break;
+            p_bind_state state;
+            memcpy(&state, args, sizeof state);
+            if (state.kind != 4) break;
+            nvn_state_canon(state.kind, state.bytes);
+            poly_st poly;
+            memcpy(&poly, state.bytes, sizeof poly);
+            if (poly.mode != NVN_POLYGON_MODE_FILL) break;
+            future.poly = replay_pipe_polygon(poly, pd->origin_ll);
+            continue;
+        }
+        if (!prefetch_draw_prim(h, args, &future.prim) || prefetch_topology(future.prim) != topology) break;
+        if (rp_tex_reg_gen() != registry) break;
+        unsigned i = 0;
+        for (; i < nseen; i++)
+            if (seen[i].prim == future.prim && !memcmp(&seen[i].poly, &future.poly, sizeof future.poly)) break;
+        if (i < nseen) continue;
+        seen[nseen].prim = future.prim;
+        seen[nseen++].poly = future.poly;
+        if (g_pipe_bad.n || g_pipe_retry.n) {
+            const rp_pfail_k key = rp_pfail_key(&future);
+            if (nvn_hm_get(&g_pipe_bad, &key) ||
+                pso_retry_frame((uint64_t)(uintptr_t)nvn_hm_get(&g_pipe_retry, &key)) > rp_frame()) continue;
+        }
+        int added;
+        if (nvn_vk_pipe_demand_prefetch(&future, ident, &added) == RP_FU_DEMAND_NONE) break;
+        queued += (unsigned)added;
+    }
 }
 
 static int cold_prepare(nvn_gpu_cmd c, const nvn_gpu_pipe_desc *recipe, const nvn_gpu_draw_args *a) {
@@ -2524,7 +2673,8 @@ afbc_draw_rebind:;
         if (pf_have && rp_pfail_hit(&pfk)) { nvn_unimpl("gpu", "pipe_get_cached_fail", rec); g_skips++; g_pipe = NULL; goto draw_done; }
         const poly_st pf_poly0 = pd.poly;   // 点 / 线退回填充重试会改描述；失败表的键按本笔原样算
         int fu_skip = 0;
-        nvn_gpu_rc r = rp_fu_enabled() ? rp_draw_pipe_async(&pd, rt, &np, &err, &fu_skip)
+        const void *preview = !ind && !quads && !decoded.mask ? rec : NULL;
+        nvn_gpu_rc r = rp_fu_enabled() ? rp_draw_pipe_async(&pd, rt, preview, &np, &err, &fu_skip)
                                        : nvn_gpu_pipe_get(&pd, NVN_GPU_PIPE_SYNC, &np, &err);
         if (!fu_skip && r.code == NVN_GPU_E_UNSUPPORTED && rp_S.poly.mode != NVN_POLYGON_MODE_FILL) {   // 设备没有点 / 线填充模式：记一笔，照旧按填充画（不让这笔绘制消失）
             nvn_unimpl("gpu", "polygon_mode_not_fill", rec);

@@ -55,6 +55,8 @@ static struct fpipe g_p[MAXP]; static int g_np;
 static pthread_mutex_t g_bmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_bcv = PTHREAD_COND_INITIALIZER;
 static int g_gate[MAXP];          // 第 k 次后台建（从 0 数）的闸；缺省放行
 static int g_bg_builds, g_fg_builds, g_bg_entered;
+static int observe_prefetch, foreground_probes, kicked_at_first_wait;
+static uint32_t first_build_prim, first_build_cull;
 static int g_session = 1;         // 当前「后端会话」号：建出的管线带上它，设管线时核不能用上一局的
 static pthread_t g_main;
 static void gate_reset(void) { pthread_mutex_lock(&g_bmu); memset(g_gate, 0, sizeof g_gate); g_bg_builds = g_fg_builds = g_bg_entered = 0; pthread_mutex_unlock(&g_bmu); }
@@ -67,7 +69,12 @@ nvn_gpu_rc nvn_gpu_pipe_get(const nvn_gpu_pipe_desc *d, int mode, nvn_gpu_pipe *
     const int bg = !pthread_equal(pthread_self(), g_main);
     pthread_mutex_lock(&g_bmu);
     const int sess = g_session;   // 开建时的会话：卡在闸里跨过停局的那条仍属于上一局（真后端里它用的是上一局的着色器与设备对象）
-    if (bg) { int k = g_bg_entered++; while (k < MAXP && g_gate[k] == GATE_HOLD) pthread_cond_wait(&g_bcv, &g_bmu); g_bg_builds++; }
+    if (bg) {
+        const int k = g_bg_entered++;
+        if (!k) { first_build_prim = d->prim; first_build_cull = d->poly.cull; }
+        while (k < MAXP && g_gate[k] == GATE_HOLD) pthread_cond_wait(&g_bcv, &g_bmu);
+        g_bg_builds++;
+    }
     else g_fg_builds++;
     struct fpipe *p = NULL;
     for (int i = 0; i < g_np && !p; i++) if (g_p[i].session == sess && same_desc(&g_p[i].d, d)) p = &g_p[i];
@@ -76,7 +83,24 @@ nvn_gpu_rc nvn_gpu_pipe_get(const nvn_gpu_pipe_desc *d, int mode, nvn_gpu_pipe *
     *out = p ? &p->s : NULL;
     return (nvn_gpu_rc){p ? NVN_GPU_OK : NVN_GPU_E_OOM};
 }
+int nvn_vk_pipe_try_cached(const nvn_gpu_pipe_desc *d, nvn_gpu_pipe *out) {
+    (void)d;
+    if (pthread_equal(pthread_self(), g_main)) foreground_probes++;
+    *out = NULL;
+    return 0;
+}
 int nvn_gpu_pipe_lookup(const nvn_gpu_pipe_desc *d, nvn_gpu_pipe *out) {
+    if (observe_prefetch && d->prim == 4 && d->poly.cull == NVN_FACE_NONE &&
+        foreground_probes && pthread_equal(pthread_self(), g_main)) {
+        struct nvn_pipe_demand_stats stats;
+        nvn_vk_pipe_demand_stats(&stats);
+        if (stats.kicked) {
+            // 当前配方已经排队，worker 仍卡在闸上。此时查同一配方就是首次等待。
+            kicked_at_first_wait = (int)stats.kicked;
+            observe_prefetch = 0;
+            gate_open(0);
+        }
+    }
     pthread_mutex_lock(&g_bmu);
     struct fpipe *p = NULL;
     for (int i = 0; i < g_np && !p; i++) if (g_p[i].session == g_session && same_desc(&g_p[i].d, d)) p = &g_p[i];
@@ -100,7 +124,8 @@ int rp_shader_prog_borrow(const uint8_t identity[32], const struct rp_prog **out
 void rp_shader_prog_return(const uint8_t identity[32]) { (void)identity; __atomic_fetch_add(&g_returns, 1, __ATOMIC_RELAXED); }
 
 // ---------- 一帧：清目标（可选）→ 可选绑 SSBO / 开 TF → 若干笔绘制；返回这次提交的墙钟（毫秒） ----------
-enum { F_CLEAR = 1, F_SSBO = 2, F_TF = 4, F_READONLY = 8, F_STORAGE = 16, F_QUERY = 32, F_OCC = 64 };
+enum { F_CLEAR = 1, F_SSBO = 2, F_TF = 4, F_READONLY = 8, F_STORAGE = 16, F_QUERY = 32, F_OCC = 64,
+       F_RASTER = 128, F_BARRIER = 256 };
 static int prim_count(int prim) { return prim == 0 ? 1 : (prim == 1 || prim == 3) ? 2 : 3; }
 static double run_frame(uint64_t frame, int flags, const int *prims, int n) {
     nvn_be_set_frame(frame);
@@ -116,7 +141,19 @@ static double run_frame(uint64_t frame, int flags, const int *prims, int n) {
     if (flags & F_SSBO) { p_bind_buf *b = put(&s, OP_BIND_SSBO, sizeof *b); b->stage = 1; b->index = 0; b->addr = 0x10000; b->size = 64; }
     if (flags & F_TF) { p_tf_state *t = put(&s, OP_TF_STATE, sizeof *t); t->what = 0; }
     if (flags & F_OCC) q_counter(&s, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL);   // 复位遮挡计数：之后的笔在计数段里
-    for (int i = 0; i < n; i++) { p_draw *d = put(&s, OP_DRAW, sizeof *d); d->prim = (uint32_t)prims[i]; d->count = (uint32_t)prim_count(prims[i]); d->instances = 1; }
+    for (int i = 0; i < n; i++) {
+        if (i == 1 && (flags & F_BARRIER)) {
+            const uint32_t bits = NVN_BARRIER_INVALIDATE_TEXTURE_BIT;
+            memcpy(put(&s, OP_BARRIER, 8), &bits, sizeof bits);
+        }
+        if (flags & F_RASTER) {
+            const poly_st poly = {.cull = i > 0 ? NVN_FACE_BACK : NVN_FACE_NONE,
+                                  .front = NVN_FRONT_FACE_CCW, .mode = NVN_POLYGON_MODE_FILL};
+            put_state(&s, 4, &poly, sizeof poly);
+        }
+        p_draw *d = put(&s, OP_DRAW, sizeof *d);
+        d->prim = (uint32_t)prims[i]; d->count = (uint32_t)prim_count(prims[i]); d->instances = 1;
+    }
     end(&s);
     const uint64_t t0 = now_ns(); submit1(&s); const double ms = (double)(now_ns() - t0) / 1e6;
     fake_complete(NVN_GPU_DONE_OK);
@@ -191,6 +228,45 @@ static void c_first_frame_waits(void) {
     CHECK(g_gdraws == 1 && g_bad_draw == 0);
     CHECK(ms >= 55);
     session_end(); CASE_END("首帧目标：不跳，等到建好再画");
+}
+
+static void c_prefetch_before_wait(void) {
+    CASE_BEGIN(); session_begin();
+    foreground_probes = kicked_at_first_wait = 0;
+    observe_prefetch = 1;
+    gate_hold(0);
+    const int draws[] = {4, 4, 6, 4};
+    struct rp_gfx_pipe_wait_activity before[RP_GFX_PIPE_WAIT_RESULTS], after[RP_GFX_PIPE_WAIT_RESULTS];
+    rp_gfx_pipe_wait_activity(before);
+    run_frame(1, F_CLEAR | F_RASTER, draws, 4);
+    rp_gfx_pipe_wait_activity(after);
+    observe_prefetch = 0;
+    printf("PSO first wait: kicked=%d expected=3; foreground probes=%d expected=1; first cull=%u expected=%u\n",
+           kicked_at_first_wait, foreground_probes, first_build_cull, NVN_FACE_NONE);
+    CHECK(kicked_at_first_wait == 3);
+    CHECK(foreground_probes == 1);
+    CHECK(first_build_prim == 4 && g_bg_builds == 3 && g_fg_builds == 0);
+    CHECK(first_build_cull == NVN_FACE_NONE);
+    CHECK(g_last_set && g_last_set->d.poly.cull == NVN_FACE_BACK);
+    CHECK(g_gdraws == 4 && g_bad_draw == 0);
+    CHECK(after[RP_GFX_PIPE_WAIT_READY].calls > before[RP_GFX_PIPE_WAIT_READY].calls);
+    CHECK(after[RP_GFX_PIPE_WAIT_READY].wall_ns > before[RP_GFX_PIPE_WAIT_READY].wall_ns);
+    CHECK(after[RP_GFX_PIPE_WAIT_TIMEOUT].calls == before[RP_GFX_PIPE_WAIT_TIMEOUT].calls);
+    session_end(); CASE_END("首用先排当前配方，第一次等前预排后续唯一配方");
+}
+
+static void c_prefetch_boundary(void) {
+    CASE_BEGIN(); session_begin();
+    foreground_probes = kicked_at_first_wait = 0;
+    observe_prefetch = 1;
+    gate_hold(0);
+    const int draws[] = {4, 5, 6};
+    run_frame(1, F_CLEAR | F_BARRIER, draws, 3);
+    observe_prefetch = 0;
+    CHECK(kicked_at_first_wait == 1);
+    CHECK(foreground_probes == 3);
+    CHECK(g_gdraws == 3 && g_bad_draw == 0 && g_fg_builds == 0);
+    session_end(); CASE_END("预排止于屏障，同次提交后面的冷失配沿用正常需求路径");
 }
 // 3) 绑了存储缓冲（可能写 storage）：目标虽然满足清过 + 近两帧画过，也不可跳，等到建好才画。
 static void c_ssbo_waits(void) {
@@ -317,7 +393,8 @@ static void c_reflect(int proof, int expected_draws) {
 int main(int argc, char **argv) {
     g_main = pthread_self();
     const char *mode = argc > 1 ? argv[1] : "main";
-    if (!strcmp(mode, "unbounded")) { g_item_ms = 20; g_frame_ms = 100; g_unsafe_ms = 0; c_unbounded(); }
+    if (!strcmp(mode, "prefetch")) { c_prefetch_before_wait(); c_prefetch_boundary(); }
+    else if (!strcmp(mode, "unbounded")) { g_item_ms = 20; g_frame_ms = 100; g_unsafe_ms = 0; c_unbounded(); }
     else if (!strcmp(mode, "reflect-default")) {
         g_reflect_override = -1;
         c_reflect(F_READONLY, 2);
@@ -329,6 +406,7 @@ int main(int argc, char **argv) {
     } else {
         g_item_ms = 30; g_frame_ms = 100; g_unsafe_ms = 300;
         c_steady_skip(); c_first_frame_waits(); c_ssbo_waits(); c_occl_waits(); c_tf_not_fu_skip(); c_frame_budget(); c_stuck_cap(); c_stop_discards();
+        c_prefetch_before_wait(); c_prefetch_boundary();
     }
     CHECK(g_borrows == g_returns);
     printf("nvk_pipe_async_draw（%s）：%d 项检查，%d 项红，%d 个用例红\n", mode, g_checks, g_fail, g_case_fail);

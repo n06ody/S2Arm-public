@@ -281,7 +281,7 @@ void nvn_vk_pipe_demand_test_unlock_lifecycle(void) {
 #endif
 
 static int dem_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
-                    const uint8_t *variant_sha, nvn_gpu_pipe *cached) {
+                    const uint8_t *variant_sha, int allow_probe, nvn_gpu_pipe *cached, int *queued) {
     if (cached) *cached = NULL;
     if (!d || !prog_identity) return NVK_DEMAND_NONE;
     if (nvn_gpu_pipe_lookup(d, cached)) return NVK_DEMAND_READY;
@@ -319,7 +319,7 @@ static int dem_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
 
     // 仅本配方首次成为 BUILDER 时在 g_life_mu 锁外探测驱动 VkPipelineCache；
     // 已在途的后续重复 kick 在上面 FOLLOW 分支直接计 dedup 返回 PENDING，绝不重复探测。
-    if (!variant_sha && nvn_vk_pipe_try_cached) {
+    if (allow_probe && !variant_sha && nvn_vk_pipe_try_cached) {
         pthread_mutex_unlock(&g_life_mu);
         nvn_gpu_pipe hit = NULL;
         int cached_ok = nvn_vk_pipe_try_cached(d, &hit);
@@ -357,7 +357,7 @@ static int dem_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
     j->gen = gen;
 
     pthread_mutex_lock(&g_q_mu);
-    if (qn == DEM_MAX || (variant_sha && qn >= 8)) {
+    if (qn == DEM_MAX || (!allow_probe && qn >= 8)) {
         pthread_mutex_unlock(&g_q_mu);
         nvk_pp_abandon(&g_pp, h);
         j->used = 0;
@@ -370,17 +370,24 @@ static int dem_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
     pthread_cond_signal(&g_q_cv);
     pthread_mutex_unlock(&g_q_mu);
     __atomic_fetch_add(&g_st.kicked, 1, __ATOMIC_RELAXED);
+    if (queued) *queued = 1;
     pthread_mutex_unlock(&g_life_mu);
     return NVK_DEMAND_PENDING;
 }
 
 int nvn_vk_pipe_demand_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], nvn_gpu_pipe *cached) {
-    return dem_kick(d, prog_identity, NULL, cached);
+    return dem_kick(d, prog_identity, NULL, 1, cached, NULL);
+}
+
+int nvn_vk_pipe_demand_prefetch(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], int *queued) {
+    nvn_gpu_pipe cached = NULL;
+    *queued = 0;
+    return dem_kick(d, prog_identity, NULL, 0, &cached, queued);
 }
 
 int nvn_vk_pipe_demand_cold_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
                                 const uint8_t variant_sha[32], nvn_gpu_pipe *cached) {
-    return variant_sha ? dem_kick(d, prog_identity, variant_sha, cached) : NVK_DEMAND_NONE;
+    return variant_sha ? dem_kick(d, prog_identity, variant_sha, 0, cached, NULL) : NVK_DEMAND_NONE;
 }
 
 int nvn_vk_pipe_demand_state(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], nvn_gpu_pipe *cached) {
