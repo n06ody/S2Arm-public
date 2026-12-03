@@ -43,6 +43,7 @@
 #include "nvn_vk_land_auto.h"
 #include <unistd.h>
 #include "nvn_plat.h"   // 调试开关与一行日志（上屏段的调试色、GPU 时间读数）
+#include "nvn_diag.h"
 #include "nvn_vk_format.h"
 #include "nvn_vk_float_blend_nan.h"
 #include "nvn_pipe_flight.h"   // 配方级在途表（纯逻辑）：同配方合并成一份创建，不同配方不互相排队
@@ -71,6 +72,7 @@ _Static_assert(NVN_GPU_CONTRACT_VERSION == 29, "核对 Vulkan 后端与新版 NV
 //   此前的写按命令缓冲记在这张小表里——写的命令（拷贝 / 填充 / 清图 / 解析 / 派发 / 结束通道 / 变换反馈）一律经 nvn_vk_dq.inc 的包装，
 //   包装里按命令种类记一笔（dq_pd_kind），不靠各调用点自觉。表里查不到的命令缓冲一律按「全部待可见」算（宁多补不漏补）。
 enum { PD_SLOTS = 64 };
+uint32_t g_nvn_diag;
 static struct { _Atomic uintptr_t cb; _Atomic uint32_t pending; } g_pd[PD_SLOTS];
 static _Atomic uint32_t g_pd_next;
 #define PD_ALL (NVK_PD_W_XFER | NVK_PD_W_COMPUTE | NVK_PD_W_GSTORE | NVK_PD_W_ATTACH)
@@ -772,7 +774,6 @@ static uint64_t g_fbpool_cnt[3];   // 缺省常开、只计数（只增不清零
 void nvn_vk_fbpool_stat(uint64_t out[5]);
 void nvn_vk_fbbar_stat(uint64_t out[7]);   // 到屏障才重拍读数（backend_vulkan_feedback.inc）：借用同通道 / 跨通道、重拍原因三类、重拍绘制笔数   // 读数出口（backend_vulkan_feedback.inc）：新建 / 命中 / 淘汰 / 池里张数 / 池里字节
 static uint64_t g_draw_log_ns = 5000000000ull;         // 逐笔读数（nvn_gpu_draw 末尾）的周期，缺省 5 秒；测试钩子 nvn_gpu_vk_test_diag_timing 可缩短
-static void draw_tm_init(void) { if (!g_draw_tm) g_draw_tm = nvn_plat_flag("nvk_gputime", 0) != 0; }   // 与 GPU 时间戳同一个开关
 // 回放线程取 g_mu（nvk_gputime 开着才计）：先 trylock，没拿到的记「真等了几次、等了多久」。持 g_mu 的别的线程（游戏工作线程销毁视图、
 // 完成线程摘段）会把回放线程挡在这里；回放耗时里有多少是在这儿干等，看这一项。只用在回放线程独占的录制路径上（cmd_ref_at / 附件视图 / 建视图）。
 static uint64_t g_gmu_n, g_gmu_wait_n, g_gmu_wait_ns;
@@ -2793,6 +2794,8 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
         return fail(err, NVN_GPU_E_ARG, "host_device 不是已建好的 Vulkan 设备上下文");
 
     memset(&g, 0, sizeof g);
+    g_nvn_diag = (uint32_t)nvn_plat_flag("nvk_diag", 0) & NVN_DIAG_ALL;
+    g_draw_tm = diag_on(NVN_DIAG_GPUTIME);
     memset(g_sh_ht, 0, sizeof g_sh_ht);
     g_sh_shared = g_sh_made = 0;
     g.dev = dev;
@@ -5023,7 +5026,7 @@ void nvn_gpu_pipe_warm_tag_set(nvn_gpu_pipe p, uint64_t tag) { if (p) __atomic_s
 static struct nvn_gpu_pipe_s *pipe_find_locked(const nvn_gpu_pipe_desc *d) {
     const uint32_t ph = pipe_hash(d);
     const int walk_all = !g_pipe_ht_n || (g_pipe_ht_test & 1);   // 表建不出来（内存不够）时退回整表逐条比：慢，答案不变
-    // 计时只在 nvk_gputime 开着才取（#1130）。开关值 g_draw_tm 由绘制入口 / 每 300 帧的读数块刷新，这里只读
+    // 计时只在会话打开时启用的 GPUTIME 档进行（#1130）。
     struct timespec lk0 = {0, 0}; if (g_draw_tm) clock_gettime(CLOCK_MONOTONIC, &lk0);
     uint32_t steps = 0, cmp = 0;
     for (struct nvn_gpu_pipe_s *q = walk_all ? g.pipes : g_pipe_ht[ph & (g_pipe_ht_n - 1)]; q; q = walk_all ? q->all_next : q->hnext) {
@@ -7602,7 +7605,6 @@ static inline int diag_draw_mode(void) {
 } while (0)
 
 void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
-    draw_tm_init();   // 诊断：这笔绘制各段用时（nvk_gputime 开着才计）
     const int dtm = g_draw_tm; const uint64_t dt0 = dtm ? now_ns() : 0;
     struct nvn_gpu_cmd_s *c = ch;
     if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
@@ -10019,11 +10021,10 @@ nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gp
             if (c->adpf_seq) c->adpf_session = epoch;
         }
     }
-    {   // 调试读数（debug 开关 nvk_gputime）：段首尾各写一个 GPU 时间戳，完成时算这一段在 GPU 上从开始到结束用了多久
-        static int on = -1; if (on < 0) on = nvn_plat_flag("nvk_gputime", 0);
+    if (diag_on(NVN_DIAG_GPUTIME)) {
         VkQueryPoolCreateInfo qi; memset(&qi, 0, sizeof qi);
         qi.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO; qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = 2 + 2 * TS_PASS_MAX;
-        if (on && vkCreateQueryPool(g.d, &qi, NULL, &c->tsq) == VK_SUCCESS) {
+        if (vkCreateQueryPool(g.d, &qi, NULL, &c->tsq) == VK_SUCCESS) {
             query_pool_reset(c->cb, c->tsq, 0, 2 + 2 * TS_PASS_MAX);
             vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->tsq, 0);
         } else c->tsq = VK_NULL_HANDLE;

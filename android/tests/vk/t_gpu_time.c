@@ -74,7 +74,10 @@ void __wrap_vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice phys, uint
 int nvn_plat_flag(const char *name, int dflt) {
     if (!name) return dflt;
     if (!strcmp(name, "nvk_gpu_time")) return g_flag_off ? 0 : dflt;
-    if (!strcmp(name, "nvk_gputime")) return g_debug_ts;
+    if (!strcmp(name, "nvk_diag")) {
+        if (g_debug_ts) return 1 << 2; // GPUTIME
+        return g_legacy_mode ? 1 << 1 : 0; // LAND alone must leave GPUTIME off.
+    }
     if (!strcmp(name, "nvk_dq")) return g_dq_on;
     return dflt;
 }
@@ -113,7 +116,7 @@ static void on_done(void *user, const nvn_gpu_done *d) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) { fprintf(stderr, "usage: %s <shader_dir> <on|no-ts|off|debug-ts|no-session|legacy-debug|withdraw> <dq>\n", argv[0]); return 2; }
+    if (argc != 4) { fprintf(stderr, "usage: %s <shader_dir> <on|no-ts|off|debug-ts|no-session|legacy-debug|legacy-land|withdraw> <dq>\n", argv[0]); return 2; }
     const char *sdir = argv[1], *mode = argv[2];
     g_dq_on = atoi(argv[3]) != 0;
     const int withdraw = !strcmp(mode, "withdraw");
@@ -121,6 +124,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(mode, "off") || withdraw) g_flag_off = 1;
     else if (!strcmp(mode, "debug-ts")) g_debug_ts = 1;
     else if (!strcmp(mode, "legacy-debug")) g_debug_ts = g_legacy_mode = 1;
+    else if (!strcmp(mode, "legacy-land")) g_legacy_mode = 1;
     else if (strcmp(mode, "on") && strcmp(mode, "no-session")) return 2;
     adpf_epoch = !g_legacy_mode && strcmp(mode, "no-session") ? 19 : 0;
     const int expect_time = (!g_no_ts && !g_flag_off) || withdraw;
@@ -239,7 +243,10 @@ int main(int argc, char **argv) {
         REQUIRE(!adpf_epoch || (present_completed_ns >= present_begin && present_completed_ns <= mono_ns()));
     }
     if (g_legacy_mode) {
-        REQUIRE(legacy_segments == FRAMES * SEGS && legacy_frames == 1);
+        const int legacy_expected = g_debug_ts ? FRAMES * SEGS : 0;
+        printf("gpu-time diagnostic mask legacy_segments=%d/%d present_complete=%d/1\n",
+               legacy_segments, legacy_expected, legacy_frames);
+        REQUIRE(legacy_segments == legacy_expected && legacy_frames == 1);
         printf("gpu-time legacy dq=%d segments=%d/%d present_complete=%d\n",
                g_dq_on, legacy_segments, FRAMES * SEGS, legacy_frames);
     }

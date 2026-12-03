@@ -41,20 +41,21 @@
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 #include "nvn_plat.h"
+#include "nvn_diag.h"
 
 #ifndef TEST_TIMEOUT_S
 #define TEST_TIMEOUT_S 240
 #endif
 
 // ---- 平台桩 ----
-static _Atomic int g_flag_dq = 1, g_flag_spin = 200, g_flag_poll = 0, g_flag_wake_kb = 0, g_flag_gputime = 1;   // 后三个等活开关的缺省值就是队列的缺省行为；gputime 开着 = 队列里的读数计数器在计
+static _Atomic int g_flag_dq = 1, g_flag_spin = 200, g_flag_poll = 0, g_flag_wake_kb = 0;
+uint32_t g_nvn_diag = NVN_DIAG_GPUTIME;
 static _Atomic int g_red_logs, g_red_expected, g_red_ok;   // g_red_ok：这一段里「清空等了超过 1 秒」的自报红是预期的（背压段收尾时环里积压着 1 秒以上的活）
 int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_dq")) return atomic_load(&g_flag_dq);
     if (!strcmp(name, "nvk_dq_spin")) return atomic_load(&g_flag_spin);
     if (!strcmp(name, "nvk_dq_poll_us")) return atomic_load(&g_flag_poll);
     if (!strcmp(name, "nvk_dq_wake_kb")) return atomic_load(&g_flag_wake_kb);
-    if (!strcmp(name, "nvk_gputime")) return atomic_load(&g_flag_gputime);
     return dflt;
 }
 void nvn_plat_log(int level, const char *cls, const char *text) {
