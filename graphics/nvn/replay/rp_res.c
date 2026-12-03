@@ -76,6 +76,19 @@ typedef struct { samp_par p; uint8_t ok; nvn_gpu_samp s, sn; } sreg_t;   // sn�
 static nvn_gpu_samp g_query_sampler;
 
 static pthread_mutex_t g_rmu = PTHREAD_MUTEX_INITIALIZER;
+// 上屏最多轮转四份客体存储。独立缓存不参与提交视图的淘汰和 pin。
+// g_rmu 保护缓存和借用；rp_present.c 的 g_pmu 保证最多一个借用者。
+static struct present_view { uint64_t uid; nvn_gpu_view view; } g_present_views[4];
+static unsigned g_present_next;
+static nvn_gpu_view g_present_held, g_present_retired;
+
+static void present_view_drop(struct present_view *slot) {
+    if (!slot->view) return;
+    if (slot->view == g_present_held) g_present_retired = slot->view;
+    else nvn_gpu_view_release(slot->view);
+    *slot = (struct present_view){0};
+}
+
 static treg_t *g_treg; static int g_ntreg;
 static uint64_t g_treg_gen;   // 登记表里「编译事实看得到的内容」每变一次加一（登记 / 注销 / 清空）；rp_tex_reg_gen 给着色器来源的快路径判缓存用
 enum { POOL_EVENT_COUNT = 1024 };
@@ -1085,7 +1098,29 @@ static nvn_gpu_tex create_dense(const tex_t *t, nvn_gpu_tex_desc d) {
     return g;
 }
 
-static nvn_gpu_tex tex_resolve(const tex_t *t, nvn_gpu_cmd c, int plain) {
+// 持 g_rmu。按物理存储身份借用视图，换底及销毁会作废对应项。
+static nvn_gpu_view present_view_borrow(const tex_t *t, const struct rp_tex *x) {
+    struct present_view *free_slot = NULL;
+    for (size_t i = 0; i < sizeof g_present_views / sizeof g_present_views[0]; i++) {
+        struct present_view *slot = &g_present_views[i];
+        if (slot->uid == x->uid) return g_present_held = slot->view;
+        if (!slot->view && !free_slot) free_slot = slot;
+    }
+    nvn_gpu_view view = NULL;
+    nvn_gpu_err err = {0};
+    if (!nvn_gpu_ok(nvn_gpu_view_create(x->g, NULL, &view, &err))) {
+        if (nvn_unimpl("gpu", "view_create", t) == 1) nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", err.why);
+        return NULL;
+    }
+    if (!free_slot) {
+        free_slot = &g_present_views[g_present_next++ % (sizeof g_present_views / sizeof g_present_views[0])];
+        present_view_drop(free_slot);
+    }
+    *free_slot = (struct present_view){x->uid, view};
+    return g_present_held = view;
+}
+
+static nvn_gpu_tex tex_resolve_with_view(const tex_t *t, nvn_gpu_cmd c, int plain, nvn_gpu_view *present) {
     if (!t || !t->serial) return NULL;
     if (c && rp_pass_tex_clear_before_tex && &rp_tex_clear_active && rp_tex_clear_active)
         rp_pass_tex_clear_before_tex(c, t);
@@ -1229,10 +1264,12 @@ static nvn_gpu_tex tex_resolve(const tex_t *t, nvn_gpu_cmd c, int plain) {
     }
     nvn_gpu_tex g = x->g;
     if (tm_) rp_perf_add(RP_PERF_RES_INIT, res_now() - r1_);   // 持锁做的全部事（查表 / 新建 / 初始化 / 上传）
+    if (present) *present = present_view_borrow(t, x);
     pthread_mutex_unlock(&g_rmu);
     return g;
 }
 
+static nvn_gpu_tex tex_resolve(const tex_t *t, nvn_gpu_cmd c, int plain) { return tex_resolve_with_view(t, c, plain, NULL); }
 nvn_gpu_tex rp_tex_resolve(const tex_t *t, nvn_gpu_cmd c) { return tex_resolve(t, c, 0); }
 nvn_gpu_tex rp_tex_resolve_plain(const tex_t *t, nvn_gpu_cmd c) { return tex_resolve(t, c, 1); }
 
@@ -1417,7 +1454,11 @@ static void vf_drop(int i) {   // Hold g_rmu; invalidation must preserve handed-
     }
     memset(&g_vf[i], 0, sizeof g_vf[i]);
 }
-static void vf_drop_of(const struct rp_tex *x) { for (int i = 0; i < VF_N; i++) if (g_vf[i].view && g_vf[i].of_uid == x->uid) vf_drop(i); }   // 持 g_rmu；按存储的 uid 认，两种键的项都放
+static void vf_drop_of(const struct rp_tex *x) {
+    for (int i = 0; i < VF_N; i++) if (g_vf[i].view && g_vf[i].of_uid == x->uid) vf_drop(i);
+    for (size_t i = 0; i < sizeof g_present_views / sizeof g_present_views[0]; i++)
+        if (g_present_views[i].uid == x->uid) present_view_drop(&g_present_views[i]);
+}
 static void vf_drop_serial(uint64_t serial) {   // 持 g_rmu。serial = 0：全放。否则只放按序号记的项——按存储记的项跟着存储走，序号销毁不放（存储还在共用表里，下一个同描述的新序号接着用）
     for (int i = 0; i < VF_N; i++) if (g_vf[i].view && (!serial || (!g_vf[i].kmode && g_vf[i].serial == serial))) vf_drop(i);
 }
@@ -1480,14 +1521,16 @@ nvn_gpu_view rp_view_for(const tex_t *t, const view_t *v, nvn_gpu_cmd c) { retur
 nvn_gpu_view rp_view_for_plain(const tex_t *t, const view_t *v, nvn_gpu_cmd c) { return view_for(t, v, c, 1); }
 
 nvn_gpu_view rp_present_view(const tex_t *t) {
-    nvn_gpu_tex g = rp_tex_resolve(t, NULL);
-    if (!g) return NULL;
-    nvn_gpu_view v = NULL; nvn_gpu_err err = {0};
-    if (!nvn_gpu_ok(nvn_gpu_view_create(g, NULL, &v, &err))) {
-        if (nvn_unimpl("gpu", "view_create", t) == 1) nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", err.why);
-        return NULL;
-    }
+    nvn_gpu_view v = NULL;
+    tex_resolve_with_view(t, NULL, 0, &v);
     return v;
+}
+
+void rp_present_view_done(void) {
+    pthread_mutex_lock(&g_rmu);
+    if (g_present_retired) nvn_gpu_view_release(g_present_retired);
+    g_present_held = g_present_retired = NULL;
+    pthread_mutex_unlock(&g_rmu);
 }
 
 // 贴图对象 Finalize（rp_entry.c nvn_be_tex_release 调）：序号不再指向这份存储
@@ -2145,6 +2188,8 @@ void rp_res_reset(void) {
     atomic_store(&g_afbc_premarked, 0);
     for (int i = 0; i < g_ntreg; i++) treg_drop_view(&g_treg[i]);
     vf_drop_serial(0);
+    for (size_t i = 0; i < sizeof g_present_views / sizeof g_present_views[0]; i++) present_view_drop(&g_present_views[i]);
+    g_present_next = 0;
     for (int target = 0; target <= NVN_TEXTURE_TARGET_BUFFER; target++) for (int cls = 0; cls < 4; cls++) {
         if (g_zero[target][cls].view) nvn_gpu_view_release(g_zero[target][cls].view);
         if (g_zero[target][cls].tex) nvn_gpu_tex_release(g_zero[target][cls].tex);
