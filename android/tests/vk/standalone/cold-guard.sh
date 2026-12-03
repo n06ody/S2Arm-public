@@ -36,7 +36,7 @@ for f in android/native/nvn/backend_vulkan.c android/native/nvn/nvn_pipe_flight.
 cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 \
     -DS2A_NVK_COLD_GUARD_HOST_TEST=1 "${inc[@]}" "${src[@]}" \
-    -Wl,--wrap=vkGetDeviceProcAddr -Wl,--gc-sections -lvulkan -lpthread -lm -o "$out/test"
+    -Wl,--wrap=vkGetDeviceProcAddr,--wrap=vkQueueSubmit -Wl,--gc-sections -lvulkan -lpthread -lm -o "$out/test"
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
 cat > "$out/vk_layer_settings.txt" <<'SETTINGS'

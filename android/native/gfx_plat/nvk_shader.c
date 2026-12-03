@@ -12,6 +12,7 @@
 #include "rp_exec.h"
 #include "nvn_unimpl.h"
 #include "nvn_plat.h"
+#include "nvn_longframe.h"
 #include "nvn_refl.h"
 #include "nvn_fmt_info.h"
 #include "nvn_hmap.h"
@@ -59,6 +60,9 @@ static _Atomic unsigned g_shader_admission;
 static _Atomic int g_fu_reflection;
 static _Atomic int g_libpack_fout_adapt, g_libpack_c0_reads;
 static uint64_t now_ns(void);
+#if NVN_LONGFRAME_DIAG
+#include "nvk_longframe.inc"
+#endif
 void nvk_shader_stop(void) {
     atomic_fetch_or_explicit(&g_shader_admission, NVK_SHADER_STOP_BIT, memory_order_acq_rel);
 }
@@ -2031,15 +2035,30 @@ enum live_status { LIVE_OK, LIVE_REJECTED, LIVE_ABORT };
 uint64_t nvk_shader_live_compile_total(void) { return atomic_load_explicit(&g_n_compiled,memory_order_relaxed); }
 
 static enum live_status live_compile(uint64_t session, uint64_t generation, const char *json, size_t len,
-                                     const uint8_t identity[32], unsigned stages, struct s2a_compile_outcome *oc) {
+                                     const uint8_t identity[32], unsigned stages, struct s2a_compile_outcome *oc,
+                                     enum nvn_lf_event reason) {
     if (!shader_compile_admit()) {
         nvn_unimpl("shader", "compile_stopped", NULL);
         return LIVE_ABORT;
     }
     if (g_texpool_diag) g_pool_attempts++;
     const uint64_t trace = diag_begin(identity, stages, 1);
+#if NVN_LONGFRAME_DIAG
+    const int measure = nvn_longframe_on();
+    const int section = measure ? nvn_longframe_begin(reason, 0) : 0;
+    const uint64_t start = measure ? now_ns() : 0;
+#else
+    (void)reason;
+#endif
     const int ran = s2a_compile_request_execute(session, generation, json, len, oc);
     const int ok = !ran && oc->bytes && oc->bytes_len;
+#if NVN_LONGFRAME_DIAG
+    if (measure) {
+        const uint64_t elapsed = now_ns() - start;
+        nvn_longframe_end(section);
+        nvn_longframe_note(reason, elapsed, !ok);
+    }
+#endif
     diag_end(trace, ok);
     return ok ? LIVE_OK : LIVE_REJECTED;
 }
@@ -2155,7 +2174,7 @@ unproven:
 
 // [提交] 只吃快照：离线库 → 跨局缓存 → 现场编译 → parse + 建后端着色器。
 // 仅真实编译器拒收生成 failed entry；Stop 不作永久失败缓存。
-static struct entry *work_run(const struct work_snap *s) {
+static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_reason) {
     uint8_t *bytes = NULL; size_t len = 0; char why[256] = "";
 #ifdef S2A_ANDROID_DEBUG_ENV
     char *capture_json = NULL;
@@ -2244,7 +2263,7 @@ static struct entry *work_run(const struct work_snap *s) {
         char *json = NULL; size_t jl = 0; char gaps[1024] = "";
         if (s2a_compile_request_build(&in, &json, &jl, gaps, sizeof gaps)) { red1("request_build_failed", gaps); return NULL; }
         struct s2a_compile_outcome oc; memset(&oc, 0, sizeof oc);
-        enum live_status status = live_compile(in.session, in.generation, json, jl, s->identity, s->stages, &oc);
+        enum live_status status = live_compile(in.session, in.generation, json, jl, s->identity, s->stages, &oc, lf_reason);
 #ifdef S2A_ANDROID_DEBUG_ENV
         if (status == LIVE_OK && oc.bytes && s->preimage) {
             capture_json = json;
@@ -2819,6 +2838,10 @@ static int resolve_candidate(const struct rp_shader_req *q, const struct rp_prog
     if (s2a_input_identity_encode(&id, idbuf, sizeof idbuf, &idlen)) { nvn_unimpl("shader", "identity_encode_failed", NULL); return -1; }
     sha256(idbuf, idlen, sha);
     idg_note_ident(group, sha);   // 身份粒度诊断：这份身份第一次被用到（group=0 时空转）
+    enum nvn_lf_event lf_reason = NVN_LF_CACHE_MISS;
+#if NVN_LONGFRAME_DIAG
+    if (nvn_longframe_on()) lf_reason = nvn_longframe_identity(stages, id.keys[0], sha);
+#endif
 
     if (f->unused_unaligned_ssbo) {
         *out = nowindow_for_unused_ssbo(&id, sha, nst, idbuf);
@@ -2930,7 +2953,7 @@ static int resolve_candidate(const struct rp_shader_req *q, const struct rp_prog
     }
 #endif
     g_ubo_learned = 0;
-    if (!snap || !(ne = work_run(snap))) {
+    if (!snap || !(ne = work_run(snap, lf_reason))) {
         snap_free(snap);
         if (claimed) inflight_abort(sha);
         return -1;
@@ -3202,6 +3225,10 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
         pool_reject_tick();
         return -1;
     }
+    enum nvn_lf_event lf_reason = NVN_LF_CACHE_MISS;
+#if NVN_LONGFRAME_DIAG
+    if (nvn_longframe_on()) lf_reason = nvn_longframe_identity(1u << NVN_GPU_SH_CS, rp_S.skey[5], rq.identity);
+#endif
     pthread_mutex_lock(&g_progs_mu);
     struct entry *e = progs_get_locked(rq.identity);
     if (e && e->prog.lib_bad) e = NULL;   // 绑定核对拒收的出库版：不落命中，下去取现编
@@ -3226,7 +3253,7 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
         }
         if (!bytes && !lpe) {
             struct s2a_compile_outcome oc; memset(&oc, 0, sizeof oc);
-            enum live_status status = live_compile(rq.session, rq.generation, rq.json, rq.json_bytes, rq.identity, 32u, &oc);
+            enum live_status status = live_compile(rq.session, rq.generation, rq.json, rq.json_bytes, rq.identity, 32u, &oc, lf_reason);
             if (status == LIVE_ABORT) {
                 s2a_compile_outcome_free(&oc);
                 nvk_compute_request_release(&rq);

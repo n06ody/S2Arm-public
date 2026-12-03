@@ -6,11 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SPV_ENABLE_UTILITY_CODE
-#define inline static inline   // The generated C99 helpers have no external definition.
-#include "../../../graphics/third_party/spirv_cross/spirv.h"
-#undef inline
-#undef SPV_ENABLE_UTILITY_CODE
+#include "../direct/spirv_result.h"
 
 struct half_store_binding {
     uint32_t set;

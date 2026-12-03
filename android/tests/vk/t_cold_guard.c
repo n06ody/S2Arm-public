@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 S2Arm contributors
 #include "nvn_vk_cold_guard.h"
+#include "nvn_diag.h"
 #include "vk_die.h"
 #include "nvn_vk_cold_asset.h"
 #include "nvn_refl.h"
@@ -23,6 +24,22 @@ void nvn_gpu_vk_test_cold_args(nvn_gpu_cmd c, nvn_gpu_buf dst, uint64_t off) __a
 static nvn_gpu_err err;
 static int dq, enabled = 1;
 static unsigned dispatches, indirects, binds, epoch_binds, bad;
+extern struct nvn_gpu_diag_hooks nvn_vk_diag_hooks;
+extern void nvn_vk_diag_report_window(void);
+static nvn_gpu_buf shadow_scan;
+static uint64_t shadow_scan_off;
+static char shadow_window[3840];
+extern __typeof__(vkQueueSubmit) __real_vkQueueSubmit;
+extern __typeof__(vkQueueSubmit) __wrap_vkQueueSubmit;
+
+VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkQueueSubmit(VkQueue q, uint32_t count, const VkSubmitInfo *submits, VkFence fence) {
+    if (shadow_scan) {
+        nvn_vk_diag_hooks.shadow_write(shadow_scan, shadow_scan_off, 4, NVN_GPU_SHADOW_VETOED);
+        nvn_vk_diag_hooks.shadow_write(shadow_scan, 0, 4, NVN_GPU_SHADOW_VETOED);
+        shadow_scan = NULL;
+    }
+    return __real_vkQueueSubmit(q, count, submits, fence);
+}
 static VkPipeline last_bind;
 static PFN_vkCmdDispatch real_dispatch;
 static PFN_vkCmdDrawIndirect real_indirect;
@@ -72,10 +89,15 @@ const char *const *nvn_plat_vk_instance_exts(uint32_t *n) { *n = 0; return NULL;
 VkResult nvn_plat_vk_surface_create(VkInstance i, void *w, VkSurfaceKHR *s) { return VK_ERROR_EXTENSION_NOT_PRESENT; }
 int nvn_plat_window_size(void *w, uint32_t *x, uint32_t *y) { return 0; }
 void nvn_plat_safepoint(void) {}
-void nvn_plat_log(int l, const char *cat, const char *line) { fprintf(stderr, "[%s] %s\n", cat, line); }
+void nvn_plat_log(int l, const char *cat, const char *line) {
+    fprintf(stderr, "[%s] %s\n", cat, line);
+    if (!strcmp(cat, "diag_v1_hazard") && strstr(line, "\"scope\":\"window\",\"arm\":\"vetoed\""))
+        snprintf(shadow_window, sizeof shadow_window, "%s", line);
+}
 int nvn_plat_flag(const char *name, int def) {
     if (!strcmp(name, "nvk_dq")) return dq;
     if (enabled && !strcmp(name, "nvk_cold_guard")) return 1;
+    if (!strcmp(name, "nvk_diag")) return NVN_DIAG_HAZARD_SHADOW;
     return def;
 }
 static void done(void *user, const nvn_gpu_done *d) { REQUIRE(d->status == NVN_GPU_DONE_OK); }
@@ -291,8 +313,23 @@ static struct comparison run_case(nvn_gpu_pipe a, nvn_gpu_pipe b, nvn_gpu_pipe p
     nvn_gpu_buf_release(sentinel, NULL, NULL);
     if (alt) nvn_gpu_buf_release(alt, NULL, NULL);
     if (pre) GPU(nvn_gpu_cmd_commit(pre, ++*signal, done, NULL, &err));
+    if (mode == BIND_CHANGED) {
+        // The normal fragment binding uses alt and the producer only writes src.
+        REQUIRE(nvn_vk_diag_hooks.shadow_write && caps.min_ssbo_align <= OFF);
+        shadow_scan = src;
+        shadow_scan_off = OFF + FIRST_WORD * sizeof(uint32_t);
+    }
     GPU(nvn_gpu_cmd_commit(c, ++*signal, done, NULL, &err));
     GPU(nvn_gpu_fence_wait(*signal, S2A_TEST_FENCE_NS, &err));
+    if (mode == BIND_CHANGED) {
+        nvn_vk_diag_report_window();
+        const char *expected = enabled
+            ? "\"hits\":1,\"exact_hits\":0,\"bounded_hits\":1,\"conservative_tail_hits\":0"
+            : "\"hits\":0,\"exact_hits\":0,\"bounded_hits\":0,\"conservative_tail_hits\":0";
+        REQUIRE(strstr(shadow_window, "\"attempts\":2,\"bytes\":8,\"unobserved\":0,"));
+        printf("cold-guard shadow scan enabled=%d %s\n", enabled, shadow_window);
+        REQUIRE(strstr(shadow_window, expected) && "isolated cold scan shadow overlap");
+    }
     r.selector_dispatch = dispatches;
     r.indirect = indirects;
     r.paired_binds = epoch_binds;

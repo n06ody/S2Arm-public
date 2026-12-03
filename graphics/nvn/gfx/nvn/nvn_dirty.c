@@ -3,6 +3,7 @@
 // (measured: the game writes streamed assets into texture storage that is still being sampled, without re-registering).
 // Signal handler constraint: the page-fault path uses only atomic operations and mprotect, no allocation, no locks.
 #include "nvn_dirty.h"
+#include "nvn_longframe.h"
 #include "../../host/dm.h"
 #include <stdatomic.h>
 #include <pthread.h>
@@ -216,14 +217,29 @@ static _Atomic int g_mp_fail_logged;
 // 之前忽略返回值，失败后照样把页面记成已解除保护并声称异常已处理，会导致写异常反复触发。
 // 单测钩子（默认 NULL）：记录实际 mprotect 区间，或注入失败。生产路径不设钩子，零开销。
 int (*nvn_dirty_mp_hook)(void *addr, size_t len, int prot);
-static int mp(uintptr_t a, size_t len, int prot) {
+enum mp_cause { MP_FAULT, MP_PROACTIVE, MP_REARM };
+static int mp(uintptr_t a, size_t len, int prot, enum mp_cause cause) {
     if (nvn_dirty_mp_hook && nvn_dirty_mp_hook((void *)a, len, prot) != 0) {
         atomic_fetch_add(&g_mp_fails, 1);
         return -1;   // 注入失败：按真失败处理
     }
+#if NVN_LONGFRAME_DIAG
+    static const enum nvn_lf_event classes[] = {NVN_LF_MP_FAULT, NVN_LF_MP_PROACTIVE, NVN_LF_MP_REARM};
+    const int measure = nvn_longframe_on();
+    const int traced = measure && cause != MP_FAULT ? nvn_longframe_begin(classes[cause], 0) : 0;
+#else
+    (void)cause;
+#endif
     uint64_t t = dirty_tick();
     int rc = mprotect((void *)a, len, prot);
-    atomic_fetch_add(&g_mp_ticks, dirty_tick() - t); atomic_fetch_add(&g_mp_calls, 1); atomic_fetch_add(&g_mp_pages, len >> g_shift);
+    const uint64_t elapsed = dirty_tick() - t;
+    atomic_fetch_add(&g_mp_ticks, elapsed); atomic_fetch_add(&g_mp_calls, 1); atomic_fetch_add(&g_mp_pages, len >> g_shift);
+#if NVN_LONGFRAME_DIAG
+    if (measure) {
+        if (traced) nvn_longframe_end(traced);
+        nvn_longframe_note(classes[cause], elapsed, rc != 0);
+    }
+#endif
     if (rc != 0) {
         int e = errno;
         atomic_fetch_add(&g_mp_fails, 1);
@@ -362,7 +378,7 @@ static void log_append(dirty_log *lg, uintptr_t a, uintptr_t b) {
 // 先逐页认领（PROT→BUSY、NONE→BUSY_WRITABLE），挡住并发的加保护，再整段 mprotect：
 // 不能 mprotect 完再无条件写状态——另一线程刚把某页 NONE→BUSY→mprotect(READ)，本线程再写 NONE
 // 就留下“状态可写、内存只读”的漏检（维护方审 11-04 第 7 条）。
-static int unprotect_span_pages(range_t *r, uintptr_t first, uintptr_t last) {
+static int unprotect_span_pages(range_t *r, uintptr_t first, uintptr_t last, enum mp_cause cause) {
     for (uintptr_t k = first; k <= last; ) {
         uint8_t st = atomic_load(&r->state[k]);
         if (st == PG_PROT) { if (!atomic_compare_exchange_strong(&r->state[k], &st, PG_BUSY)) continue; }
@@ -385,7 +401,7 @@ static int unprotect_span_pages(range_t *r, uintptr_t first, uintptr_t last) {
         dirty_log *lg = atomic_load_explicit(&r->log, memory_order_acquire);
         if (lg) log_append(lg, begin, end);
     }
-    if (mp(begin, end - begin, PROT_READ | PROT_WRITE) != 0) {
+    if (mp(begin, end - begin, PROT_READ | PROT_WRITE, cause) != 0) {
         // 失败：不推进代际，按认领前状态回退，并标记跟踪不可靠（跨 VMA 的 mprotect 可能部分成功，不能假定整段未变）
         for (uintptr_t k = first; k <= last; k++) {
             uint8_t st = atomic_load(&r->state[k]);
@@ -401,9 +417,6 @@ static int unprotect_span_pages(range_t *r, uintptr_t first, uintptr_t last) {
     return 1;
 }
 // 解除 p 所在的整块。块边界以所属映射为基准（chunk_first/last_page），不越界保护相邻内存。
-static int unprotect_chunk(range_t *r, uintptr_t p) {
-    return unprotect_span_pages(r, chunk_first_page(r, p), chunk_last_page(r, p));
-}
 // Unprotect one page of a range: if protected, unprotect and stamp it; if another thread is changing its protection, wait for it to finish and look again -- if the other side was setting read-only, the page is PROT after the wait and still has to be unprotected
 // (an unprotect-before-write never reaches the fault handler, so it must be done here). Returns 1 = this page is managed by this module; 0 = it is not, or the wait on BUSY timed out
 static int release_page(range_t *r, uintptr_t p, _Atomic uint64_t *count) {
@@ -411,7 +424,8 @@ static int release_page(range_t *r, uintptr_t p, _Atomic uint64_t *count) {
         uint8_t st = atomic_load(&r->state[p]);
         if (st == PG_NONE) return atomic_load(&r->gen[p]) != 0;   // already writable (another thread just unprotected it) -> re-execute; pages never protected are not ours
         if (st == PG_PROT) {
-            if (!unprotect_chunk(r, p)) return 0;   // 失败已回退状态并置“跟踪不可靠”，不能声称已处理
+            if (!unprotect_span_pages(r, chunk_first_page(r, p), chunk_last_page(r, p), MP_FAULT))
+                return 0;   // 失败已回退状态并置“跟踪不可靠”，不能声称已处理
             if (count) atomic_fetch_add(count, 1);
             return 1;
         }
@@ -446,12 +460,12 @@ static void release_pages(range_t *r, uintptr_t p, uintptr_t q, _Atomic uint64_t
         if (any_prot) {
             if (!open) { run_first = i; open = 1; }
         } else if (open) {
-            if (unprotect_span_pages(r, run_first, i - 1)) { if (count) atomic_fetch_add(count, i - run_first); }
+            if (unprotect_span_pages(r, run_first, i - 1, MP_PROACTIVE)) { if (count) atomic_fetch_add(count, i - run_first); }
             open = 0;
         }
         i = last + 1;
     }
-    if (open && unprotect_span_pages(r, run_first, lq)) { if (count) atomic_fetch_add(count, lq - run_first + 1); }
+    if (open && unprotect_span_pages(r, run_first, lq, MP_PROACTIVE)) { if (count) atomic_fetch_add(count, lq - run_first + 1); }
 }
 static void prep_write(void *addr, size_t len) {
     if (!len) return;
@@ -513,7 +527,7 @@ int nvn_dirty_replace_range(const void *mem, size_t size) {
         uintptr_t first = chunk_first_page(r, k), last = chunk_last_page(r, k);
         if (last >= np) last = np - 1;
         if (first >= np) break;
-        if (mp(r->base + (first << g_shift), (last - first + 1) << g_shift, PROT_READ) == 0) {
+        if (mp(r->base + (first << g_shift), (last - first + 1) << g_shift, PROT_READ, MP_REARM) == 0) {
             for (uintptr_t j = first; j <= last; j++) atomic_store(&r->state[j], PG_PROT);
         } else {
             atomic_store(&g_track_unreliable, 1);
@@ -651,7 +665,7 @@ void nvn_dirty_protect(const void *addr, size_t len) {
         if (took && !open) { run = i; open = 1; }
         if (!took && open) {
             // 只有整段成功才记 PG_PROT；失败则记未跟踪并置“跟踪不可靠”，让查询走保守路径。
-            if (mp(r->base + (run << g_shift), (i - run) << g_shift, PROT_READ) == 0) {
+            if (mp(r->base + (run << g_shift), (i - run) << g_shift, PROT_READ, MP_REARM) == 0) {
                 for (uintptr_t k = run; k < i; k++) atomic_store(&r->state[k], PG_PROT);
             } else {
                 for (uintptr_t k = run; k < i; k++) atomic_store(&r->state[k], PG_NONE);

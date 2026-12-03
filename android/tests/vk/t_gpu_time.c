@@ -11,6 +11,8 @@
 //   legacy-debug 普通会话兼容路径：ADPF 使用原诊断时钟入口
 // 每段开段时锁存 ADPF 帧号。上屏段也计入 ADPF 并报告完成，单独检查它的时钟与帧号。
 // argv: <shader_dir> <mode> <dq: 0|1>
+#include <errno.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -23,14 +25,51 @@
 #include "nvn_plat.h"
 #include "vk_device.h"
 #include "rp_gpu_time.h"
+#define S2A_LONGFRAME_TEST 1
+#include "nvn_longframe.h"
+
+static int ATrace_isEnabled(void) { return 0; }
+static void ATrace_beginSection(const char *name) { (void)name; }
+static void ATrace_endSection(void) {}
+static void ATrace_setCounter(const char *name, int64_t value) { (void)name; (void)value; }
+#include "../../native/gfx_plat/nvk_longframe.inc"
 
 extern void __real_vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice, uint32_t *, VkQueueFamilyProperties *);
+extern __typeof__(vkQueueSubmit) __real_vkQueueSubmit;
+extern __typeof__(vkQueueSubmit) __wrap_vkQueueSubmit;
+_Static_assert(__builtin_types_compatible_p(__typeof__(&__wrap_vkQueueSubmit), PFN_vkQueueSubmit), "vkQueueSubmit ABI");
+extern struct nvn_gpu_diag_hooks nvn_vk_diag_hooks;
+static VkSemaphore shadow_wait;
+static VkFence shadow_fence;
+
+VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkQueueSubmit(VkQueue q, uint32_t count, const VkSubmitInfo *submits, VkFence fence) {
+    if (!shadow_wait) return __real_vkQueueSubmit(q, count, submits, fence);
+    if (count != 1 || submits->pNext || submits->waitSemaphoreCount || submits->signalSemaphoreCount)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const uint64_t value = 1;
+    const VkTimelineSemaphoreSubmitInfo timeline = {
+        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &value,
+    };
+    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo wait = *submits;
+    wait.pNext = &timeline;
+    wait.waitSemaphoreCount = 1;
+    wait.pWaitSemaphores = &shadow_wait;
+    wait.pWaitDstStageMask = &stage;
+    const VkResult rc = __real_vkQueueSubmit(q, 1, &wait, fence);
+    shadow_fence = fence;
+    shadow_wait = VK_NULL_HANDLE;
+    return rc;
+}
+
 enum { W = 256, H = 256, FRAMES = 4, SEGS = 2, FIRST_FRAME = 100 };
-static int g_no_ts, g_flag_off, g_dq_on, g_debug_ts, g_legacy_mode;
+static int g_no_ts, g_flag_off, g_dq_on, g_debug_ts, g_legacy_mode, g_sync_diag;
 static int legacy_segments, legacy_frames;
 static uint64_t adpf_epoch, present_completed_ns;
 static _Atomic uint64_t adpf_seq;
 static int present_completions;
+static int g_shadow_diag, g_all_diag;
 static struct { uint64_t ns; int calls, measured; } adpf_frames[FRAMES + 1];
 uint64_t s2a_adpf_gpu_session(void) { return adpf_epoch; }
 uint64_t s2a_adpf_gpu_seq(void) { return atomic_load(&adpf_seq); }
@@ -75,13 +114,51 @@ void __wrap_vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice phys, uint
 int nvn_plat_flag(const char *name, int dflt) {
     if (!name) return dflt;
     if (!strcmp(name, "nvk_gpu_time")) return g_flag_off ? 0 : dflt;
-    if (!strcmp(name, "nvk_gputime")) return g_debug_ts;
+    if (!strcmp(name, "nvk_diag")) {
+        if (g_all_diag) return NVN_DIAG_ALL;
+        if (g_debug_ts) return NVN_DIAG_GPUTIME;
+        if (g_sync_diag) return NVN_DIAG_SYNC | NVN_DIAG_LAND;
+        if (g_shadow_diag) return NVN_DIAG_HAZARD_SHADOW;
+        return g_legacy_mode ? NVN_DIAG_LAND : 0;
+    }
     if (!strcmp(name, "nvk_dq")) return g_dq_on;
     return dflt;
 }
+static unsigned long long diag_id;
+static unsigned diag_oversize, diag_mismatch, diag_sync_n, diag_land_n;
+static int diag_joined;
+static unsigned shadow_window_ok, shadow_total_ok, longframe_ok;
+extern void nvn_vk_diag_report_window(void) __attribute__((weak));
 void nvn_plat_log(int level, const char *cls, const char *text) {
     (void)level;
     if (cls && text && strstr(text, "GPU 时间")) printf("[%s] %s\n", cls, text);
+    if (cls && text && !strncmp(cls, "diag_v1_", 8)) {
+        unsigned long long id = 0;
+        diag_oversize += strlen(text) + strlen(cls) + 64 > 800;
+        const int decoded = sscanf(text, "{\"v\":1,\"win_id\":%llu,", &id);
+        if (!strcmp(cls, "diag_v1_core")) diag_id = id;
+        diag_mismatch += decoded != 1 || !id || id != diag_id || level == NVN_PLAT_LOG_RED;
+        if (!strcmp(cls, "diag_v1_land")) diag_land_n++;
+        if (!strcmp(cls, "diag_v1_sync")) {
+            diag_sync_n++;
+            if (strstr(text, "\"fence\":2,\"commit_n\":1,\"guest_n\":1,")) diag_joined = 1;
+        }
+        if (!strcmp(cls, "diag_v1_hazard")) {
+            const int total = strstr(text, "\"scope\":\"total\"") != NULL;
+            unsigned *seen = total ? &shadow_total_ok : &shadow_window_ok;
+            if (strstr(text, "\"arm\":\"direct\",\"attempts\":2,\"bytes\":8,\"unobserved\":0,") &&
+                strstr(text, "\"hits\":1,\"exact_hits\":1,\"bounded_hits\":0,\"conservative_tail_hits\":0"))
+                *seen |= 1;
+            if (strstr(text, "\"arm\":\"vetoed\",\"attempts\":7,\"bytes\":40,\"unobserved\":0,") &&
+                strstr(text, "\"hits\":4,\"exact_hits\":2,\"bounded_hits\":1,\"conservative_tail_hits\":1"))
+                *seen |= 2;
+            if (!total && !strstr(text, "\"final\":0,")) *seen = 0;
+        }
+        if (!strcmp(cls, "diag_v1_longframe") &&
+            strstr(text, "\"event\":\"fu_late\",\"n\":1,\"ns\":123,\"failed\":0"))
+            longframe_ok = 1;
+        printf("gpu-time %s %s\n", cls, text);
+    }
 }
 
 #define REQUIRE(cond) do { \
@@ -114,7 +191,7 @@ static void on_done(void *user, const nvn_gpu_done *d) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) { fprintf(stderr, "usage: %s <shader_dir> <on|no-ts|off|debug-ts|no-session|legacy-debug|withdraw> <dq>\n", argv[0]); return 2; }
+    if (argc != 4) { fprintf(stderr, "usage: %s <shader_dir> <on|no-ts|off|debug-ts|no-session|legacy-debug|legacy-land|sync-diag|hazard-diag|all-diag|withdraw> <dq>\n", argv[0]); return 2; }
     const char *sdir = argv[1], *mode = argv[2];
     g_dq_on = atoi(argv[3]) != 0;
     const int withdraw = !strcmp(mode, "withdraw");
@@ -122,8 +199,12 @@ int main(int argc, char **argv) {
     else if (!strcmp(mode, "off") || withdraw) g_flag_off = 1;
     else if (!strcmp(mode, "debug-ts")) g_debug_ts = 1;
     else if (!strcmp(mode, "legacy-debug")) g_debug_ts = g_legacy_mode = 1;
+    else if (!strcmp(mode, "legacy-land")) g_legacy_mode = 1;
+    else if (!strcmp(mode, "sync-diag")) g_sync_diag = 1;
+    else if (!strcmp(mode, "hazard-diag")) g_shadow_diag = 1;
+    else if (!strcmp(mode, "all-diag")) g_all_diag = g_sync_diag = g_shadow_diag = g_debug_ts = 1;
     else if (strcmp(mode, "on") && strcmp(mode, "no-session")) return 2;
-    adpf_epoch = !g_legacy_mode && strcmp(mode, "no-session") ? 19 : 0;
+    adpf_epoch = !g_legacy_mode && !g_shadow_diag && strcmp(mode, "no-session") ? 19 : 0;
     const int expect_time = (!g_no_ts && !g_flag_off) || withdraw;
 
     char vp[512], fp[512];
@@ -139,6 +220,7 @@ int main(int argc, char **argv) {
     od.host_device = &dev;
     nvn_gpu_err err = {0};
     GPU(nvn_gpu_open(&od, &err));
+    nvn_longframe_open();
 
     static const nvn_gpu_layout empty_layout = {0};
     nvn_gpu_shader vs = NULL, fs = NULL;
@@ -205,7 +287,86 @@ int main(int argc, char **argv) {
     nvn_gpu_tex_release(tex);
     nvn_gpu_shader_release(vs);
     nvn_gpu_shader_release(fs);
+    if (g_shadow_diag) {
+        REQUIRE(nvn_vk_diag_hooks.shadow_write && dev.timeline_semaphore_enabled);
+        const PFN_vkSignalSemaphoreKHR signal_semaphore =
+            (PFN_vkSignalSemaphoreKHR)vkGetDeviceProcAddr(dev.device, "vkSignalSemaphoreKHR");
+        REQUIRE(signal_semaphore != NULL);
+        const VkSemaphoreTypeCreateInfo type = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+        };
+        const VkSemaphoreCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type};
+        VkSemaphore hold = VK_NULL_HANDLE;
+        REQUIRE(vkCreateSemaphore(dev.device, &info, NULL, &hold) == VK_SUCCESS);
+
+        enum { VOLUME_OFF = 4, VOLUME_ROW = 12, VOLUME_SLICE = 24, VOLUME_END = VOLUME_OFF + 44 };
+        uint8_t data[64];
+        for (unsigned i = 0; i < sizeof data; i++) data[i] = (uint8_t)(19 + i);
+        nvn_gpu_buf src = NULL, dst = NULL, volume = NULL;
+        GPU(nvn_gpu_buf_create(sizeof data, NVN_GPU_MEM_SHARED, data, &src, &err));
+        GPU(nvn_gpu_buf_create(sizeof data, NVN_GPU_MEM_SHARED, NULL, &dst, &err));
+        GPU(nvn_gpu_buf_create(sizeof data, NVN_GPU_MEM_SHARED, data, &volume, &err));
+        const nvn_gpu_tex_desc td3 = {
+            .d = {.target = NVN_TEXTURE_TARGET_3D, .format = NVN_FORMAT_RGBA8,
+                  .width = 2, .height = 2, .depth = 2, .levels = 1},
+            .usage = NVN_GPU_TEX_SAMPLED,
+        };
+        nvn_gpu_tex tex3;
+        GPU(nvn_gpu_tex_create(&td3, &tex3, &err));
+        nvn_gpu_cmd cmd;
+        GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
+        nvn_gpu_copy_buf(cmd, src, 16, dst, 16, 16);
+        nvn_gpu_set_vbuf(cmd, 0, src, 32);
+        const NVNcopyRegion slices = {.width = 2, .height = 2, .depth = 2};
+        nvn_gpu_copy_buf_tex(cmd, volume, VOLUME_OFF, VOLUME_ROW, VOLUME_SLICE, tex3, 0, 0, &slices);
+        for (uint32_t z = 0; z < 2; z++)
+            nvn_gpu_copy_tex_buf(cmd, tex3, 0, z, NULL, dst, 32 + z * 16, 8, 16);
+        shadow_wait = hold;
+        GPU(nvn_gpu_cmd_commit(cmd, ++signal, NULL, NULL, &err));
+        const int held = shadow_fence && vkGetFenceStatus(dev.device, shadow_fence) == VK_NOT_READY &&
+                         nvn_gpu_fence_done() < signal;
+        if (held) {
+            // Real old fence is still pending. Exercise overlap without racing actual mapped writes.
+            nvn_vk_diag_hooks.shadow_write(src, 20, 4, NVN_GPU_SHADOW_DIRECT);
+            nvn_vk_diag_hooks.shadow_write(src, 0, 16, NVN_GPU_SHADOW_VETOED);
+            nvn_vk_diag_hooks.shadow_write(src, 20, 4, NVN_GPU_SHADOW_VETOED);
+            nvn_vk_diag_hooks.shadow_write(src, 36, 4, NVN_GPU_SHADOW_VETOED);
+            nvn_vk_diag_hooks.shadow_write(src, 30, 4, NVN_GPU_SHADOW_VETOED);
+            nvn_vk_diag_hooks.shadow_write(dst, 20, 4, NVN_GPU_SHADOW_VETOED);
+            nvn_vk_diag_hooks.shadow_write(volume, VOLUME_OFF + VOLUME_SLICE, 4, NVN_GPU_SHADOW_VETOED);
+            nvn_vk_diag_hooks.shadow_write(volume, VOLUME_END, 4, NVN_GPU_SHADOW_VETOED);
+        }
+        const VkSemaphoreSignalInfo release = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = hold, .value = 1,
+        };
+        REQUIRE(signal_semaphore(dev.device, &release) == VK_SUCCESS);
+        GPU(nvn_gpu_fence_wait(signal, S2A_TEST_FENCE_NS, &err));
+        REQUIRE(held);
+        vkDestroySemaphore(dev.device, hold, NULL);
+        nvn_vk_diag_hooks.shadow_write(src, 20, 4, NVN_GPU_SHADOW_DIRECT);
+        const uint8_t *mapped = nvn_gpu_buf_cpu(dst);
+        REQUIRE(!memcmp(mapped + 16, data + 16, 16));
+        for (unsigned z = 0; z < 2; z++)
+            for (unsigned y = 0; y < 2; y++)
+                REQUIRE(!memcmp(mapped + 32 + z * 16 + y * 8,
+                                data + VOLUME_OFF + z * VOLUME_SLICE + y * VOLUME_ROW, 8));
+        nvn_gpu_tex_release(tex3);
+        nvn_gpu_buf_release(src, NULL, NULL);
+        nvn_gpu_buf_release(dst, NULL, NULL);
+        nvn_gpu_buf_release(volume, NULL, NULL);
+    }
+    if (g_all_diag) nvn_longframe_note(NVN_LF_FU_LATE, 123, 0);
+    if (nvn_vk_diag_report_window) nvn_vk_diag_report_window();
+    REQUIRE(!diag_oversize && !diag_mismatch);
+    if (g_sync_diag) REQUIRE(diag_sync_n == 8 && diag_land_n == 1 && diag_joined);
+    if (g_shadow_diag) REQUIRE(shadow_window_ok == 3 && shadow_total_ok == 3);
+    if (g_all_diag) REQUIRE(longframe_ok);
+    if (!g_sync_diag && !g_shadow_diag && !g_debug_ts && !g_legacy_mode) REQUIRE(!diag_id);
+    if (g_shadow_diag) shadow_total_ok = 0;
     GPU(nvn_gpu_close(5000000000ull, &err));
+    REQUIRE(!diag_oversize && !diag_mismatch);
+    if (g_shadow_diag) REQUIRE(shadow_total_ok == 3);
+    nvn_longframe_close();
     s2a_vk_device_destroy(&dev, 1);
     free(vspv); free(fspv);
 
@@ -240,7 +401,10 @@ int main(int argc, char **argv) {
         REQUIRE(!adpf_epoch || (present_completed_ns >= present_begin && present_completed_ns <= mono_ns()));
     }
     if (g_legacy_mode) {
-        REQUIRE(legacy_segments == FRAMES * SEGS && legacy_frames == 1);
+        const int legacy_expected = g_debug_ts ? FRAMES * SEGS : 0;
+        printf("gpu-time diagnostic mask legacy_segments=%d/%d present_complete=%d/1\n",
+               legacy_segments, legacy_expected, legacy_frames);
+        REQUIRE(legacy_segments == legacy_expected && legacy_frames == 1);
         printf("gpu-time legacy dq=%d segments=%d/%d present_complete=%d\n",
                g_dq_on, legacy_segments, FRAMES * SEGS, legacy_frames);
     }

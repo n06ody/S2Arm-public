@@ -151,35 +151,19 @@ def main():
 
     if sys.argv[1:] == ['--live-compile-mutants']:
         text = original.read_text()
-        off_thread_old = (
-            'static enum live_status live_compile(uint64_t session, uint64_t generation, const char *json, size_t len,\n'
-            '                                     const uint8_t identity[32], unsigned stages, struct s2a_compile_outcome *oc) {\n'
-            '    if (!shader_compile_admit()) {\n'
-            '        nvn_unimpl("shader", "compile_stopped", NULL);\n'
-            '        return LIVE_ABORT;\n'
-            '    }\n'
-            '    if (g_texpool_diag) g_pool_attempts++;\n'
-            '    const uint64_t trace = diag_begin(identity, stages, 1);\n'
-            '    const int ran = s2a_compile_request_execute(session, generation, json, len, oc);'
-        )
+        off_thread_old = '    const int ran = s2a_compile_request_execute(session, generation, json, len, oc);'
         off_thread_new = (
+            '    struct mutant_live_arg ma = {session, generation, json, len, oc, -1};\n'
+            '    pthread_t mt; pthread_create(&mt, NULL, mutant_live_worker, &ma); pthread_join(mt, NULL);\n'
+            '    const int ran = ma.ran;'
+        )
+        off_thread_helper = (
             'struct mutant_live_arg { uint64_t session, generation; const char *json; size_t len; struct s2a_compile_outcome *oc; int ran; };\n'
             'static void *mutant_live_worker(void *p) {\n'
             '    struct mutant_live_arg *a = (struct mutant_live_arg *)p;\n'
             '    a->ran = s2a_compile_request_execute(a->session, a->generation, a->json, a->len, a->oc);\n'
             '    return NULL;\n'
             '}\n'
-            'static enum live_status live_compile(uint64_t session, uint64_t generation, const char *json, size_t len,\n'
-            '                                     const uint8_t identity[32], unsigned stages, struct s2a_compile_outcome *oc) {\n'
-            '    if (!shader_compile_admit()) {\n'
-            '        nvn_unimpl("shader", "compile_stopped", NULL);\n'
-            '        return LIVE_ABORT;\n'
-            '    }\n'
-            '    if (g_texpool_diag) g_pool_attempts++;\n'
-            '    const uint64_t trace = diag_begin(identity, stages, 1);\n'
-            '    struct mutant_live_arg ma = {session, generation, json, len, oc, -1};\n'
-            '    pthread_t mt; pthread_create(&mt, NULL, mutant_live_worker, &ma); pthread_join(mt, NULL);\n'
-            '    const int ran = ma.ran;'
         )
         mutants = [
             ('inline', off_thread_old, off_thread_new,
@@ -202,7 +186,12 @@ def main():
         for name, old, new, mode, expected in mutants:
             assert text.count(old) == 1, (name, 'mutation anchor')
             mutant = out / ('live-mutant-' + name + '.c')
-            mutant.write_text(text.replace(old, new))
+            src = text.replace(old, new)
+            if name == 'inline':
+                anchor = 'static enum live_status live_compile('
+                assert src.count(anchor) == 1
+                src = src.replace(anchor, off_thread_helper + anchor)
+            mutant.write_text(src)
             result = run('live-mutant-' + name, mutant, args=(mode,))
             assert result.returncode == 1 and expected in result.stderr, (name, result.stdout, result.stderr)
             print(f'{name}: expected assertion failure: {expected}', flush=True)

@@ -3,11 +3,23 @@
 // The result is relative to the Vulkan descriptor, including any alignment prefix.
 #pragma once
 #include "nvn_backend.h"
+#include "spirv_result.h"
 #include "spirv_workgroup.h"
 #include <stdlib.h>
 
 struct s2a_write_bound {
   uint32_t group_stride, end_first_group;
+};
+
+enum { WB_MAX_BINDINGS = 256 };
+
+struct wb_reject {
+  const char* reason;
+  uint32_t opcode, id, word;
+};
+
+struct wb_diag_id {
+  const uint32_t *definition, *invalid_use;
 };
 
 struct wb_id {
@@ -23,6 +35,8 @@ struct wb_module {
   uint32_t bound, local_x, epoch, budget;
   struct wb_id* ids;
   uint32_t* todo;
+  struct wb_diag_id* diag;
+  struct wb_reject* reject;
 };
 
 static unsigned wb_op(const uint32_t* p) {
@@ -30,6 +44,25 @@ static unsigned wb_op(const uint32_t* p) {
 }
 static unsigned wb_len(const uint32_t* p) {
   return p[0] >> 16;
+}
+static int wb_reject(struct wb_module* m, const char* reason, const uint32_t* p) {
+  if (m->reject && !m->reject->reason) {
+    m->reject->reason = reason;
+    if (p) {
+      unsigned result = s2a_spv_result_word(wb_op(p));
+      m->reject->opcode = wb_op(p);
+      m->reject->id = result && result < wb_len(p) ? p[result] : 0;
+      m->reject->word = (uint32_t)(p - m->words);
+    }
+  }
+  return 0;
+}
+static const uint32_t* wb_diag_def(const struct wb_module* m, uint32_t id) {
+  return m->diag && id < m->bound ? m->diag[id].definition : NULL;
+}
+static void wb_bad_use(struct wb_module* m, struct wb_id* d, const uint32_t* p) {
+  if (m->diag && !m->diag[d - m->ids].invalid_use)
+    m->diag[d - m->ids].invalid_use = p;
 }
 static struct wb_id* wb_id(struct wb_module* m, uint32_t id) {
   return &m->ids[id < m->bound ? id : 0];
@@ -58,7 +91,13 @@ static int wb_index(struct wb_module* m) {
   for (const uint32_t* p = m->words + 5; p < end; p += wb_len(p)) {
     unsigned len = wb_len(p), op = wb_op(p), result = 0, min = 1;
     if (!len || (size_t)(end - p) < len)
-      return 0;
+      return wb_reject(m, "instruction-length", NULL);
+    // 使用语法表记录未知定义。证明用的 def 表仍只收支持的指令。
+    if (m->diag) {
+      unsigned at = s2a_spv_result_word(op);
+      if (at && at < len && p[at] && p[at] < m->bound)
+        m->diag[p[at]].definition = p;
+    }
     switch (op) {
       case SpvOpTypeInt:
       case SpvOpTypePointer:
@@ -104,18 +143,18 @@ static int wb_index(struct wb_module* m) {
         break;
       case SpvOpMemoryModel:
         if (len != 3 || p[1] != SpvAddressingModelLogical)
-          return 0;
+          return wb_reject(m, "addressing-model", p);
         break;
       case SpvOpDecorationGroup:
       case SpvOpGroupDecorate:
       case SpvOpGroupMemberDecorate:
       case SpvOpDecorateId:
-        return 0;
+        return wb_reject(m, "decoration", p);
       case SpvOpCapability:
         if (len != 2 || p[1] == SpvCapabilityVariablePointers ||
             p[1] == SpvCapabilityVariablePointersStorageBuffer ||
             p[1] == SpvCapabilityPhysicalStorageBufferAddresses)
-          return 0;
+          return wb_reject(m, "capability", p);
         break;
       case SpvOpDecorate:
         if (len == 3 && (p[2] == SpvDecorationBufferBlock || p[2] == SpvDecorationBlock))
@@ -138,13 +177,13 @@ static int wb_index(struct wb_module* m) {
         break;
     }
     if (len < min)
-      return 0;
+      return wb_reject(m, "instruction-length", p);
     if (result) {
       if (!p[result] || p[result] >= m->bound)
-        return 0;
+        return wb_reject(m, "result-id", p);
       struct wb_id* d = &m->ids[p[result]];
       if (d->def)
-        return 0;
+        return wb_reject(m, "duplicate-id", p);
       d->def = p;
       if (op == SpvOpLabel && fn && !entry)
         entry = p[result];
@@ -174,10 +213,16 @@ static int wb_index(struct wb_module* m) {
         if (d->stores < 2)
           d->values[d->stores] = p[2];
         d->stores++;
+        if (def == SpvOpVariable && d->set && d->binding)
+          wb_bad_use(m, d, p);
       } else if ((op == SpvOpAccessChain || op == SpvOpInBoundsAccessChain) && j == 3) {
+        if (def != SpvOpVariable)
+          wb_bad_use(m, d, p);
         d->chained = 1;
-      } else
+      } else {
+        wb_bad_use(m, d, p);
         d->escaped = 1;
+      }
     }
   }
   return 1;
@@ -266,7 +311,10 @@ static int wb_builtin(struct wb_module* m, uint32_t var, struct wb_expr* out) {
   }
 }
 static int wb_eval(struct wb_module* m, uint32_t id, uint32_t driver, unsigned depth,
-                   struct wb_expr* out) {
+                   struct wb_expr* out);
+
+static int wb_eval_expr(struct wb_module* m, uint32_t id, uint32_t driver, unsigned depth,
+                        struct wb_expr* out) {
   const uint32_t* p = wb_id(m, id)->def;
   if (!p || depth > 72 || !m->budget)
     return 0;
@@ -365,6 +413,14 @@ static int wb_eval(struct wb_module* m, uint32_t id, uint32_t driver, unsigned d
   }
 }
 
+static int wb_eval(struct wb_module* m, uint32_t id, uint32_t driver, unsigned depth,
+                   struct wb_expr* out) {
+  if (wb_eval_expr(m, id, driver, depth, out))
+    return 1;
+  return wb_reject(m, depth > 72 || !m->budget ? "analysis-budget" : "index-expression",
+                   wb_diag_def(m, id));
+}
+
 static uint32_t wb_descriptor(struct wb_module* m, unsigned set, unsigned binding) {
   uint32_t var = 0;
   for (uint32_t i = 1; i < m->bound; ++i) {
@@ -379,56 +435,87 @@ static uint32_t wb_descriptor(struct wb_module* m, unsigned set, unsigned bindin
 static struct s2a_write_bound wb_slot(struct wb_module* m, uint32_t var, uint32_t driver) {
   struct s2a_write_bound unknown = {0}, result = {0};
   struct wb_id* root = wb_id(m, var);
-  if (!var || root->escaped || root->stores)
+  if (!var || root->escaped || root->stores) {
+    wb_reject(m, var ? "store-pointer-use" : "descriptor-unresolved",
+              var && m->diag ? m->diag[var].invalid_use : NULL);
     return unknown;
+  }
   const uint32_t* ptr = wb_def(m, root->def[1], SpvOpTypePointer, 4);
-  if (!ptr || (ptr[2] != SpvStorageClassUniform && ptr[2] != SpvStorageClassStorageBuffer))
+  if (!ptr || (ptr[2] != SpvStorageClassUniform && ptr[2] != SpvStorageClassStorageBuffer)) {
+    wb_reject(m, "pointer-type", wb_diag_def(m, root->def[1]));
     return unknown;
+  }
   const uint32_t* block = wb_def(m, ptr[3], SpvOpTypeStruct, 3);
-  if (!block || wb_len(block) != 3 || !m->ids[ptr[3]].member_zero || !m->ids[ptr[3]].block)
+  if (!block || wb_len(block) != 3 || !m->ids[ptr[3]].member_zero || !m->ids[ptr[3]].block) {
+    wb_reject(m, "buffer-block", wb_diag_def(m, ptr[3]));
     return unknown;
+  }
   const uint32_t* array = wb_def(m, block[2], SpvOpTypeRuntimeArray, 3);
-  if (!array || m->ids[block[2]].stride != 4 || !wb_scalar(m, array[2]))
+  if (!array || m->ids[block[2]].stride != 4 || !wb_scalar(m, array[2])) {
+    wb_reject(m, "element-layout", wb_diag_def(m, block[2]));
     return unknown;
+  }
   for (uint32_t i = 1; i < m->bound; ++i) {
     struct wb_id* d = &m->ids[i];
     const uint32_t* p = d->def;
     if (!p || (wb_op(p) != SpvOpAccessChain && wb_op(p) != SpvOpInBoundsAccessChain) || p[3] != var)
       continue;
-    if (d->chained || d->escaped)
+    if (d->chained || d->escaped) {
+      wb_reject(m, "store-pointer-use", m->diag ? m->diag[i].invalid_use : NULL);
       return unknown;
+    }
     if (!d->stores)
       continue;
     uint32_t member;
     struct wb_expr value;
     if (wb_len(p) != 6 || !wb_constant(m, p[4], &member) || member ||
         !wb_eval(m, p[5], driver, 0, &value) || value.base || value.group > UINT32_MAX / 4 ||
-        value.tail >= UINT32_MAX / 4)
+        value.tail >= UINT32_MAX / 4) {
+      wb_reject(m, "store-address", p);
       return unknown;
+    }
     uint32_t stride = value.group * 4, end = value.tail * 4 + 4;
     if (stride > result.group_stride)
       result.group_stride = stride;
     if (end > result.end_first_group)
       result.end_first_group = end;
   }
+  if (!result.end_first_group)
+    wb_reject(m, "no-store", root->def);
   return result;
 }
 
 static struct s2a_write_bound* s2a_spirv_write_bounds(const void* blob, size_t bytes,
-                                                      const char* entry,
-                                                      const nvn_gpu_layout_ent* ents,
-                                                      uint32_t count) {
-  if (!count || !blob || ((uintptr_t)blob & 3) || bytes < 20 || bytes > (4u << 20))
+                                                     const char* entry,
+                                                     const nvn_gpu_layout_ent* ents,
+                                                     uint32_t count,
+                                                     struct wb_reject* rejects,
+                                                     struct wb_reject* module_reject) {
+  struct wb_module m = {.reject = module_reject};
+  if (!count || !blob || ((uintptr_t)blob & 3) || bytes < 20 || bytes > (4u << 20)) {
+    wb_reject(&m, "module-input", NULL);
     return NULL;
+  }
   uint32_t local[3];
-  if (s2a_spirv_workgroup_size(blob, bytes, entry, local) || !local[0])
+  if (s2a_spirv_workgroup_size(blob, bytes, entry, local) || !local[0]) {
+    wb_reject(&m, "workgroup-size", NULL);
     return NULL;
-  struct wb_module m = {.words = blob, .count = bytes / 4, .local_x = local[0], .budget = 1000000};
+  }
+  m.words = blob;
+  m.count = bytes / 4;
+  m.local_x = local[0];
+  m.budget = 1000000;
   m.bound = m.words[3];
-  if (!m.bound || m.bound > 65536 || count > 256)
+  if (!m.bound || m.bound > 65536 || count > WB_MAX_BINDINGS) {
+    wb_reject(&m, "analysis-limit", NULL);
     return NULL;
+  }
   m.ids = calloc(m.bound, sizeof(*m.ids));
   m.todo = malloc((size_t)m.bound * sizeof(*m.todo));
+  if (rejects)
+    m.diag = calloc(m.bound, sizeof(*m.diag));
+  if (!m.ids || !m.todo || (rejects && !m.diag))
+    wb_reject(&m, "analysis-allocation", NULL);
   struct s2a_write_bound* bounds = NULL;
   if (m.ids && m.todo && wb_index(&m)) {
     uint32_t driver = 0;
@@ -439,17 +526,22 @@ static struct s2a_write_bound* s2a_spirv_write_bounds(const void* blob, size_t b
       if (ents[i].src_kind != NVN_RB_SBUFP || ents[i].count != 1 ||
           !(ents[i].access & NVN_GPU_ACC_W))
         continue;
+      m.reject = m.diag ? &rejects[i] : NULL;
       struct s2a_write_bound b =
           wb_slot(&m, wb_descriptor(&m, ents[i].set, ents[i].binding), driver);
       if (!b.end_first_group)
         continue;
       if (!bounds)
         bounds = calloc(count, sizeof(*bounds));
-      if (!bounds)
+      if (!bounds) {
+        m.reject = module_reject;
+        wb_reject(&m, "analysis-allocation", NULL);
         break;
+      }
       bounds[i] = b;
     }
   }
+  free(m.diag);
   free(m.todo);
   free(m.ids);
   return bounds;
