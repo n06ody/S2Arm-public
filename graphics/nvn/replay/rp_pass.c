@@ -317,13 +317,14 @@ static void pipe_shape(uint32_t cf[8], uint32_t *dfmt, uint32_t *sfmt, uint32_t 
 // 身份 = 贴图序号 + 级 + 层 + 类别（颜色 / 深度模板）：同一张图挂不同视图还是同一份存储，级 / 层取自视图记录。
 // 绘制前按宿主底图落地采样和图像依赖（rp_pass_land_reads）；通道外操作通过 rp_pass_flush 兑现剩余项。
 enum { PK_COLOR = 0, PK_DEPTH = 1 };   // 类别：颜色槽 / 深度模板
-enum { PK_ENT = 16, PK_GRP = 8 };      // 挂起项 / 目标组（一组 = 一次 SET_RT 的附件表；落地时一组开一个只做清除的通道）
+enum { PK_ENT = 16, PK_GRP = 8, PK_FULL = (1u << PK_ENT) - 1 };      // 挂起项 / 目标组（一组 = 一次 SET_RT 的附件表；落地时一组开一个只做清除的通道）
 static struct {                        // 挂起项
-    uint8_t used, kind, slot, grp;     // kind 见 PK_*；slot 颜色槽号；grp 属于哪一组目标
+    uint8_t kind, slot, grp;     // kind 见 PK_*；slot 颜色槽号；grp 属于哪一组目标
     uint8_t has_view; view_t view;     // 挂起时的视图记录（级 / 层 / 格式原样用）
     uint8_t cd, cs; float dv; uint32_t sv;   // 深度 / 模板两面与各自的清除值
     float rgba[4];                     // 颜色清除值（原始值，消费时按附件格式换算，见 color_value）
 } g_pk[PK_ENT];
+static unsigned g_pk_mask;   // 第 e 位是挂起项 e 的唯一占用标记。
 static struct {                        // 目标组：附件表 + 快照（照 P.kept 自己留一份：记录所在的命令内存在这次提交之后可能被复用）
     uint8_t used; uint64_t seq; p_set_rt rt; tex_t kept[9];
 } g_pkg[PK_GRP];
@@ -562,7 +563,9 @@ static void pk_id(int e, uint64_t *ser, uint32_t *lv, uint32_t *ly) {   // 挂�
     else slot_id(rt->color[g_pk[e].slot], rt->has_cview[g_pk[e].slot], &rt->cview[g_pk[e].slot], ser, lv, ly);
 }
 static int park_find(uint64_t ser, uint32_t lv, uint32_t ly, int kind) {   // 同一子资源的挂起项；-1 = 没有
-    for (int e = 0; e < PK_ENT; e++) if (g_pk[e].used && g_pk[e].kind == kind) {
+    for (unsigned slots = g_pk_mask; slots; slots &= slots - 1) {
+        const int e = __builtin_ctz(slots);
+        if (g_pk[e].kind != kind) continue;
         uint64_t s2; uint32_t l2, y2; pk_id(e, &s2, &l2, &y2);
         if (s2 == ser && l2 == lv && y2 == ly) return e;
     }
@@ -585,26 +588,43 @@ static int park_group(nvn_gpu_cmd c) {   // 当前目标那一组：按附件表
     if (g_pkg[g].rt.depth) { g_pkg[g].kept[8] = *g_pkg[g].rt.depth; g_pkg[g].rt.depth = &g_pkg[g].kept[8]; }
     return g;
 }
+static unsigned park_group_slots(int g) {
+    unsigned result = 0;
+    for (unsigned slots = g_pk_mask; slots; slots &= slots - 1) {
+        const int e = __builtin_ctz(slots);
+        if (g_pk[e].grp == g) result |= 1u << e;
+    }
+    return result;
+}
 static int park_slot(nvn_gpu_cmd c, int kind, int slot) {   // 取（必要时新建）一条挂起项：同子资源已挂起就改挂到当前这组并覆盖值。-1 = 记不下
-    int g = park_group(c);
-    if (g < 0) return -1;
-    const p_set_rt *rt = &g_pkg[g].rt;
-    int has_v = kind == PK_DEPTH ? rt->has_dview : rt->has_cview[slot];
+    const p_set_rt *rt = &P.rt;
+    const int has_v = kind == PK_DEPTH ? rt->has_dview : rt->has_cview[slot];
     const view_t *v = kind == PK_DEPTH ? &rt->dview : &rt->cview[slot];
     uint64_t ser; uint32_t lv, ly;
     slot_id(kind == PK_DEPTH ? rt->depth : rt->color[slot], has_v, v, &ser, &lv, &ly);
-    int e = park_find(ser, lv, ly, kind);
-    if (e >= 0) {   // 同一子资源已经挂着：改挂到当前这组，值由调用方覆盖（深度 / 模板两面在这里合起来，不能整项清掉）
-        g_pk[e].grp = (uint8_t)g; g_pk[e].slot = (uint8_t)slot;
-        g_pk[e].has_view = (uint8_t)has_v; if (has_v) g_pk[e].view = *v;
-        return e;
+    // 满表进新项：先落地最老组，再取当前组。落地开遍会回收空组，
+    // 在它之前预留的组可能被摘掉，留下提交收尾无法兑现的挂起项。
+    if (g_pk_mask == PK_FULL && park_find(ser, lv, ly, kind) < 0) park_land_oldest(c);
+    const int g = park_group(c);
+    if (g < 0) return -1;
+    int e = park_find(ser, lv, ly, kind);   // 取组也可能触发落地，按此刻的占用查。
+    if (e < 0) {
+        const unsigned free_slots = PK_FULL & ~g_pk_mask;
+        if (!free_slots) return -1;
+        e = __builtin_ctz(free_slots);
+        memset(&g_pk[e], 0, sizeof g_pk[e]);
+        g_pk_mask |= 1u << e;
+    } else if (g_pk[e].grp != g) {
+        // 改挂最后一项时释放原组。满表逐出空组腾不出槽。
+        const int old_group = g_pk[e].grp;
+        if (park_group_slots(old_group) == (1u << e)) g_pkg[old_group].used = 0;
     }
-    for (e = 0; e < PK_ENT && g_pk[e].used; e++) {}
-    if (e == PK_ENT) { park_land_oldest(c); for (e = 0; e < PK_ENT && g_pk[e].used; e++) {} }
-    if (e == PK_ENT) return -1;
-    memset(&g_pk[e], 0, sizeof g_pk[e]);
-    g_pk[e].used = 1; g_pk[e].kind = (uint8_t)kind; g_pk[e].slot = (uint8_t)slot; g_pk[e].grp = (uint8_t)g;
-    g_pk[e].has_view = (uint8_t)has_v; if (has_v) g_pk[e].view = *v;
+    // 已有项只改归属和视图，保留此前挂起的深度或模板另一面。
+    g_pk[e].kind = (uint8_t)kind;
+    g_pk[e].grp = (uint8_t)g;
+    g_pk[e].slot = (uint8_t)slot;
+    g_pk[e].has_view = (uint8_t)has_v;
+    if (has_v) g_pk[e].view = *v;
     return e;
 }
 static void park_put_color(nvn_gpu_cmd c, int i, const float rgba[4]) {
@@ -624,21 +644,21 @@ static void park_put_depth(nvn_gpu_cmd c, int do_d, float dv, int do_s, uint32_t
 static int park_color(int i) { uint64_t s; uint32_t lv, ly; slot_id(P.rt.color[i], P.rt.has_cview[i], &P.rt.cview[i], &s, &lv, &ly); return park_find(s, lv, ly, PK_COLOR); }
 static int park_depth(void) { if (!P.rt.depth) return -1; uint64_t s; uint32_t lv, ly; slot_id(P.rt.depth, P.rt.has_dview, &P.rt.dview, &s, &lv, &ly); return park_find(s, lv, ly, PK_DEPTH); }
 static int park_here(void) {   // 当前目标上还有挂起的清除（续接前必须判）
+    if (!g_pk_mask) return 0;
     for (int i = 0; i < P.rt.n && i < 8; i++) if (P.rt.color[i] && park_color(i) >= 0) return 1;
     return park_depth() >= 0;
 }
 static void park_gc(void) {   // 空了的组放掉（组位有限）
-    for (int g = 0; g < PK_GRP; g++) if (g_pkg[g].used) {
-        int any = 0; for (int e = 0; e < PK_ENT; e++) if (g_pk[e].used && g_pk[e].grp == g) any = 1;
-        if (!any) g_pkg[g].used = 0; }
+    for (int g = 0; g < PK_GRP; g++)
+        if (g_pkg[g].used && !park_group_slots(g)) g_pkg[g].used = 0;
 }
 // 落地一组：用这一组自己的附件表开一个只做清除的通道（开通道时把这一组的挂起项吃掉），开完就结束。
 // 落地要开通道，所以当前通道先收掉（调用方随后会重开它：rp_draw 的贴图解析循环在开通道之前调，见 rp_pass_land_reads）。
 // 管线形状与脏位是给「有绘制的通道」记的：落地通道一笔都不画，前后原样还原，不打扰下一笔。
 static void park_land_group(nvn_gpu_cmd c, int g) {
     if (!g_pkg[g].used) return;
-    int any = 0; for (int e = 0; e < PK_ENT; e++) if (g_pk[e].used && g_pk[e].grp == g) any = 1;
-    if (c && any) {
+    const unsigned members = park_group_slots(g);
+    if (c && members) {
         rp_pass_end(c);
         p_set_rt save_rt = P.rt; tex_t save_kept[9]; memcpy(save_kept, P.kept, sizeof save_kept);
         int save_has = P.has_rt;
@@ -650,7 +670,7 @@ static void park_land_group(nvn_gpu_cmd c, int g) {
         memcpy(P.shape_c, sc, sizeof sc); P.shape_d = sd; P.shape_s = ss; P.shape_smp = sm; P.shape_ok = sok;
         rp_pso_dirty = pso; rp_dss_dirty = dss;
     }
-    for (int e = 0; e < PK_ENT; e++) if (g_pk[e].used && g_pk[e].grp == g) g_pk[e].used = 0;
+    g_pk_mask &= ~members;
     g_pkg[g].used = 0;
 }
 static void park_land_selected(nvn_gpu_cmd c, unsigned groups) {
@@ -664,7 +684,7 @@ static void park_land_selected(nvn_gpu_cmd c, unsigned groups) {
 }
 // 提交收尾 / 开关关着时换目标：所有还挂着的组按先后落地。
 static void park_land_all(nvn_gpu_cmd c) { park_land_selected(c, (1u << PK_GRP) - 1); }
-static void park_drop_all(void) { memset(g_pk, 0, sizeof g_pk); memset(g_pkg, 0, sizeof g_pkg); g_pk_seq = 0; }
+static void park_drop_all(void) { g_pk_mask = 0; memset(g_pkg, 0, sizeof g_pkg); g_pk_seq = 0; }
 static const tex_t *park_texture(int e) {
     const p_set_rt *rt = &g_pkg[g_pk[e].grp].rt;
     return g_pk[e].kind == PK_DEPTH ? rt->depth : rt->color[g_pk[e].slot];
@@ -672,8 +692,8 @@ static const tex_t *park_texture(int e) {
 
 static void park_land_for_tex_clear(nvn_gpu_cmd c, const tex_t *t) {
     unsigned groups = 0;
-    for (int e = 0; e < PK_ENT; e++) {
-        if (!g_pk[e].used) continue;
+    for (unsigned slots = g_pk_mask; slots; slots &= slots - 1) {
+        const int e = __builtin_ctz(slots);
         if (tex_clear_overlap(park_texture(e), t)) groups |= 1u << g_pk[e].grp;
     }
     park_land_selected(c, groups);
@@ -682,8 +702,8 @@ static void park_land_for_tex_clear(nvn_gpu_cmd c, const tex_t *t) {
 static void park_land_alias_targets(nvn_gpu_cmd c, const p_set_rt *next) {
     if (!c) return;
     unsigned groups = 0;
-    for (int e = 0; e < PK_ENT; e++) {
-        if (!g_pk[e].used) continue;
+    for (unsigned slots = g_pk_mask; slots; slots &= slots - 1) {
+        const int e = __builtin_ctz(slots);
         const unsigned group = 1u << g_pk[e].grp;
         if (groups & group) continue;
         const tex_t *target = park_texture(e);
@@ -716,8 +736,8 @@ void rp_pass_land_reads(nvn_gpu_cmd c, const rp_pass_read *reads, int n) {
         tex_clear_land(c, conflicts, RP_TF_FALL_READ);
     }
     unsigned groups = 0;
-    for (int e = 0; e < PK_ENT; e++) {
-        if (!g_pk[e].used) continue;
+    for (unsigned slots = g_pk_mask; slots; slots &= slots - 1) {
+        const int e = __builtin_ctz(slots);
         const unsigned group = 1u << g_pk[e].grp;
         if (groups & group) continue;
         if (rp_tex_is_read(park_texture(e), reads, n)) groups |= group;
@@ -1153,8 +1173,8 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
     for (int i = 0; i < P.rt.n; i++) if (d.color[i].view) rp_tex_mark_gpu_written(P.rt.color[i]);
     if (P.rt.depth && (!trimmed || P.has_ds)) rp_tex_mark_gpu_written(P.rt.depth);
     PB(RP_PERF_PB_MARK);
-    for (int k = 0; k < ntake; k++) g_pk[taken[k]].used = 0;   // 开通道成功了：吃掉的挂起项移出表
-    if (pdpk >= 0) g_pk[pdpk].used = 0;
+    for (int k = 0; k < ntake; k++) g_pk_mask &= ~(1u << taken[k]);   // 开通道成功了：吃掉的挂起项移出表
+    if (pdpk >= 0) g_pk_mask &= ~(1u << pdpk);
     park_gc();
     P.open = 1; P.layered = (uint8_t)layered;
     // 通道边界不等于状态边界（开关 debug.s2a.nvk_state_keep，缺省 1 = 新行为，0 = 旧行为全部重发）。
@@ -1397,9 +1417,8 @@ uint32_t rp_pass_take_barrier(void) { uint32_t b = P.barrier_bits; P.barrier_bit
 
 // 现在挂着几条待折清除。绘制路径拿它做快路的门：0 时不必为「读之前落地」收集这一笔的贴图（稳态下几乎总是 0）。
 int rp_pass_parked(void) {
-    int n = rp_tex_clear_active;
-    if (park_on()) for (int e = 0; e < PK_ENT; e++) if (g_pk[e].used) n++;
-    return n;
+    if (!g_pk_mask) return rp_tex_clear_active;
+    return rp_tex_clear_active + (park_on() ? __builtin_popcount(g_pk_mask) : 0);
 }
 void rp_pass_reset(void) {
     rp_tex_clear_active = 0;
