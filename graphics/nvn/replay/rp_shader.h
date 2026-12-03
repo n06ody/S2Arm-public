@@ -33,6 +33,7 @@ enum rp_draw_layout_kind {
     RP_DRAW_LAYOUT_MIRROR,
     RP_DRAW_LAYOUT_CBUF,
     RP_DRAW_LAYOUT_VIEW,
+    RP_DRAW_LAYOUT_UBOA,
     RP_DRAW_LAYOUT_KINDS
 };
 #ifdef S2A_TEST_DRAW_LAYOUT
@@ -116,6 +117,8 @@ static inline void rp_prog_index_draw_layout(struct rp_prog *p, struct rp_draw_l
                     kind = RP_DRAW_LAYOUT_MIRROR; break;
                 case NVN_RB_CBUF:
                     kind = RP_DRAW_LAYOUT_CBUF; break;
+                case NVN_RB_UBOA:
+                    kind = RP_DRAW_LAYOUT_UBOA; break;
                 case NVN_RB_TBUF: case NVN_RB_FBC: case NVN_RB_TEXU:
                 case NVN_RB_TEXP: case NVN_RB_SAMPP: case NVN_RB_IMG: case NVN_RB_TEX:
                     kind = RP_DRAW_LAYOUT_VIEW; break;

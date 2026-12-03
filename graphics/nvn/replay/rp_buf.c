@@ -38,7 +38,7 @@ static int clear_xfer_buf(uint64_t addr, uint64_t len) {
 #pragma weak rp_pass_tex_clear_before_buf
 
 // off/len 是镜像持有的完整区间；copy_len 是从 off 起需要回写到客体的字节数。只在同次提交、同一镜像内合并。
-struct gpu_write { uint64_t off, len, id; uint8_t mi, landing; uint64_t sub, copy_len; };
+struct gpu_write { uint64_t off, len, id; uint8_t mi, landing; uint64_t sub, copy_len, version; };
 // 一份镜像。synced[i]：第 i 页上次同步取的脏页代号，0 = 从没同步；sub[i]：那次同步所在的提交序号；
 // checked[i]：第 i 页上次逐页核对时的全局写代号（代号没动 = 那之后游戏没写过任何被跟踪的页，这一页不用再核）。
 // use_sub / use_fence：最近一次用到这份镜像的提交（序号、栅栏值）；prev_fence：再往前一次用到它的提交的栅栏值——
@@ -351,7 +351,7 @@ static void sync_write(nvn_gpu_cmd xc, uint8_t *direct, struct shadow *s, struct
 // 重叠的几条拷的是同一份镜像里同一段字节（段完成时镜像里已是最终内容），拷一次与拷多次结果相同。
 // 只并「相交 / 首尾相接」的：并集里没有任何没被写过的字节。中间有空隙的不桥接——空隙里的镜像字节可能比游戏内存里的旧，落地会把新内容盖掉。
 uint64_t rp_buf_gpu_write_note_prefix(uint64_t addr, uint64_t len, uint64_t copy_len, uint64_t *pool_key, int *merged) {
-    static uint64_t next_id;
+    static uint64_t next_id, write_version;
     const uint8_t *mem; uint64_t size;
     if (merged) *merged = 0;
     if (!copy_len || copy_len > len) return 0;
@@ -387,7 +387,7 @@ uint64_t rp_buf_gpu_write_note_prefix(uint64_t addr, uint64_t len, uint64_t copy
             }
             if (hit >= 0) {
                 struct gpu_write *g = &s->gw[hit];
-                g->off = lo; g->len = hi - lo; g->copy_len = copy_hi - lo;
+                g->off = lo; g->len = hi - lo; g->copy_len = copy_hi - lo; g->version = ++write_version;
                 const uint64_t grow = g->len > old_sum ? g->len - old_sum : 0;   // 这一段真正新增的字节；其余是和已登记的重叠（本来要多拷一遍的）
                 rp_perf_add(RP_PERF_GW_MERGED_N, 1);
                 rp_perf_add(RP_PERF_GW_MERGED_KB, (len > grow ? len - grow : 0) / 1024);
@@ -398,7 +398,7 @@ uint64_t rp_buf_gpu_write_note_prefix(uint64_t addr, uint64_t len, uint64_t copy
         }
         if (s->ngw == s->cgw) { int nc = s->cgw ? s->cgw * 2 : 8; struct gpu_write *n = realloc(s->gw, (size_t)nc * sizeof *n); if (n) { s->gw = n; s->cgw = nc; } }
         if (s->ngw < s->cgw) { int mi = 0; mirror_pick(s, off, len, &mi);   // 和取这段缓冲时（rp_buf_resolve）挑的是同一份
-            id = ++next_id; s->gw[s->ngw++] = (struct gpu_write){.off = off, .len = len, .copy_len = copy_len, .id = id, .mi = (uint8_t)mi, .landing = 0, .sub = sub}; *pool_key = (uint64_t)(uintptr_t)mem;
+            id = ++next_id; s->gw[s->ngw++] = (struct gpu_write){.off = off, .len = len, .copy_len = copy_len, .id = id, .mi = (uint8_t)mi, .landing = 0, .sub = sub, .version = ++write_version}; *pool_key = (uint64_t)(uintptr_t)mem;
             __atomic_add_fetch(&g_gw_live, 1, __ATOMIC_RELEASE); }
     }
     pthread_mutex_unlock(&g_bmu);
@@ -439,7 +439,7 @@ int rp_buf_guest_zero(const void *src, size_t size, const void *pool) {
 #endif
 }
 
-int rp_buf_gpu_write_pending(uint64_t addr, uint64_t len) {
+static int gpu_write_pending(uint64_t addr, uint64_t len, uint64_t *version) {
     addr = buf_address(addr, len);
     const uint8_t *mem; uint64_t size;
     if (!len || !rp_pool_find(addr, len, &mem, &size)) return -1;
@@ -447,11 +447,33 @@ int rp_buf_gpu_write_pending(uint64_t addr, uint64_t len) {
     int hit = 0;
     pthread_mutex_lock(&g_bmu);
     struct shadow *s = nvn_hm_get(&g_shadow, &key);
-    if (s) hit = gpu_write_hit(s, off, off + len) || landing_hit(s, off, off + len);
+    if (s) {
+        hit = landing_hit(s, off, off + len);
+        if (!version) hit |= gpu_write_hit(s, off, off + len);
+        else {
+            int owner = -1;
+            uint64_t latest = 0;
+            for (int i = 0; i < s->ngw; i++) {
+                const struct gpu_write *w = &s->gw[i];
+                if (w->off >= off + len || w->off + w->len <= off) continue;
+                hit = 1;
+                if (owner >= 0 && owner != w->mi) { owner = -1; break; }
+                owner = w->mi;
+                if (w->version > latest) latest = w->version;
+            }
+            // CPU-owned bytes may change without a new GPU write. Only cache
+            // a pointer wholly covered by one mirror's pending writes.
+            if (owner >= 0 && gw_covers(s, owner, off, off + len)) *version = latest;
+        }
+    }
     pthread_mutex_unlock(&g_bmu);
     return hit;
 }
-int rp_buf_cpu_read_source(uint64_t addr, uint64_t len, const uint8_t **source) {
+int rp_buf_gpu_write_pending(uint64_t addr, uint64_t len) {
+    return gpu_write_pending(addr, len, NULL);
+}
+int rp_buf_cpu_read_source_version(uint64_t addr, uint64_t len, const uint8_t **source, uint64_t *version) {
+    if (version) *version = 0;
     if (!len || len > UINT64_MAX - addr || !rp_pool_find(addr, len, NULL, NULL)) return -1;
     // 整段必须在同一份后备里，不能把跨映射的读降成虚拟池字节而漏掉物理池的在途写。
     if (__atomic_load_n(&aliases_live, __ATOMIC_ACQUIRE)) {
@@ -467,9 +489,12 @@ int rp_buf_cpu_read_source(uint64_t addr, uint64_t len, const uint8_t **source) 
         }
         pthread_mutex_unlock(&g_bmu);
     }
-    const int pending = rp_buf_gpu_write_pending(addr, len);
+    const int pending = gpu_write_pending(addr, len, version);
     if (!pending) *source = (const uint8_t *)(uintptr_t)addr;
     return pending;
+}
+int rp_buf_cpu_read_source(uint64_t addr, uint64_t len, const uint8_t **source) {
+    return rp_buf_cpu_read_source_version(addr, len, source, NULL);
 }
 // 在途可以用多个登记的并集盖住一页，撤掉其中任一段就要重新检查。池首尾的半个宿主页也可能在途免同步。
 static void land_restale(struct shadow *s, int mi, uint64_t off, uint64_t len) {
