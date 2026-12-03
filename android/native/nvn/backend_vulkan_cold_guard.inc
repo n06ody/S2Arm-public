@@ -225,7 +225,7 @@ static int cold_guard_scan(nvn_gpu_cmd c, nvn_gpu_pipe a, nvn_gpu_pipe b, const 
     vkCmdPipelineBarrier(c->cb, producer_stages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 1, &read, 0, NULL);
     const struct cold_push push = {(uint32_t)((first - read_off) / 4), d->stride_words, d->count, draw->count, draw->first};
     es_reset(c);
-    if (c->desc_point == 2) c->desc_layout = VK_NULL_HANDLE;
+    compute_bind_invalidate(c);
     vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.cold_pipe);
     vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.cold_layout, 0, 1, &set, 0, NULL);
     vkCmdPushConstants(c->cb, g.cold_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);

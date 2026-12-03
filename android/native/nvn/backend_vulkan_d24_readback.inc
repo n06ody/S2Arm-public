@@ -123,6 +123,7 @@ static void d24_readback_copy(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, 
         mem_barrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
         const uint32_t params[] = {ext.width, rows, stencil};
+        compute_bind_invalidate(c);
         vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_d24_readback.pipe);
         vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_d24_readback.layout, 0, 1, &set, 0, NULL);
         vkCmdPushConstants(c->cb, g_d24_readback.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, params);
@@ -140,8 +141,6 @@ static void d24_readback_copy(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, 
     free(copies);
     c->xfer_dirty = 1;
     es_reset(c);
-    c->desc_layout = VK_NULL_HANDLE;
-    c->desc_dirty = 0xfu;
     image_barrier(c, t, VK_IMAGE_LAYOUT_GENERAL);
     cmd_ref(c, t, REF_TEX);
     cmd_ref(c, dst, REF_BUF);

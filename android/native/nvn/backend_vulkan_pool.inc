@@ -324,7 +324,7 @@ nvn_gpu_rc nvn_gpu_pool_bind(nvn_gpu_cmd c, nvn_gpu_stage st, uint32_t ent, nvn_
             pool_cmd_unref(c, t);
             return pool_bind_error(c, err, NVN_GPU_E_LAYOUT, "pool conflicts with ordinary binding");
         }
-    c->pool_binds[st][ent] = t; c->pool_active = 1; c->desc_dirty |= 1u << e->set;
+    c->pool_binds[st][ent] = t; c->pool_active = 1; c->desc[st == NVN_GPU_SH_CS].dirty |= 1u << e->set;
     return rc(NVN_GPU_OK);
 }
 void nvn_gpu_pool_release(nvn_gpu_pool_table t) {
@@ -688,10 +688,10 @@ static int pool_write_sets(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s 
         for (uint32_t i = 0; i < 64; i++) {
             nvn_gpu_pool_table t = c->pool_binds[st][i]; if (!t) continue;
             const nvn_gpu_layout_ent *e = &p->stage_ents[st][i]; if (!(dirty & (1u << e->set))) continue;
-            uint32_t j = 0; for (; j < n; j++) if (writes[j].dstSet == c->desc_sets[e->set] && writes[j].dstBinding == e->binding) break;
+            uint32_t j = 0; for (; j < n; j++) if (writes[j].dstSet == c->desc[compute].sets[e->set] && writes[j].dstBinding == e->binding) break;
             if (j < n) continue;
             VkWriteDescriptorSet w = {0}; w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            w.dstSet = c->desc_sets[e->set]; w.dstBinding = e->binding; w.descriptorCount = t->count + 1;
+            w.dstSet = c->desc[compute].sets[e->set]; w.dstBinding = e->binding; w.descriptorCount = t->count + 1;
             w.descriptorType = t->kind == NVN_GPU_POOL_IMAGE ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER;
             w.pImageInfo = t->images;
             if (t->kind == NVN_GPU_POOL_IMAGE && c->feedback != c->feedback_stop && !(canon & (1u << e->set))) {
@@ -740,7 +740,7 @@ static void pool_write_delta(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_
                 uint32_t count = 1;
                 while (j < t->nchanged && t->changed[j] == first + count) { j++; count++; }
                 writes[n++] = (VkWriteDescriptorSet){
-                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->desc_sets[e->set],
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->desc[compute].sets[e->set],
                     .dstBinding = e->binding, .dstArrayElement = first, .descriptorCount = count,
                     .descriptorType = t->kind == NVN_GPU_POOL_IMAGE ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER,
                     .pImageInfo = t->images + first,

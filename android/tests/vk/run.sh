@@ -412,6 +412,7 @@ case "$mode" in
     --tsan) cflags+=(-fsanitize=thread) ;;
     --asan) cflags+=(-fsanitize=address,undefined -fno-omit-frame-pointer) ;;
     --shown-only) cflags+=(-DS2A_C883_TEST=1) ;;
+    --compute-bind-retain) ;;
     --pipe-call-lifetime) cflags+=(-DS2A_BACKEND_PIPE_CALL_TEST=1) ;;
     ""|--pipe-creation-feedback|--high-binding|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg) ;;
     *) echo "未知参数：${mode}（可用 --tsan / --asan）" >&2; exit 64 ;;
@@ -591,6 +592,11 @@ case "$mode" in
     ""|--pipe-creation-feedback*) cflags+=(-DS2A_PIPE_CREATION_FEEDBACK_TEST=1); pc_wrap+=(-Wl,--wrap=vkEnumerateDeviceExtensionProperties) ;;
 esac
 if [ "$mode" = "--shown-only" ]; then pc_wrap+=(-Wl,--wrap=vkGetDeviceProcAddr); fi
+case "$mode" in
+    ""|--compute-bind-retain)
+        cflags+=(-DS2A_CS_RETAIN_TEST=1); pc_wrap+=(-Wl,--wrap=vkGetDeviceProcAddr)
+        "$glslc" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/bar_double.comp" -o "$out/shaders/bar_double.comp.spv" ;;
+esac
 case "$mode" in --gs-core|--separate-core|--separate-neg-sampler|--tbuf-*) ;;
     *) cflags+=(-DS2A_CMDPOOL_TEST=1); pc_wrap+=(-Wl,--wrap=vkBeginCommandBuffer -Wl,--wrap=vkAllocateCommandBuffers -Wl,--wrap=vkFreeCommandBuffers -Wl,--wrap=vkDestroyCommandPool -Wl,--wrap=vkResetCommandPool) ;;
 esac
@@ -626,6 +632,17 @@ if [[ "$mode" == --pipe-creation-feedback* ]]; then
         exit $?
     fi
     exit "$rc"
+fi
+
+if [ "$mode" = "--compute-bind-retain" ]; then
+    for dq in 0 1; do
+        log="$out/compute-bind-retain-dq$dq.log"
+        S2A_TEST_NVK_DQ="$dq" timeout 120 "$out/t_backend_vk" "$out/shaders" "$mode" 2>&1 | tee "$log"
+        grep -Fxq 'CS_RETAIN dispatches=6 graphics=2 compute_pipe_binds=2 compute_descriptor_binds=4' "$log"
+        grep -Fxq 'CS_RETAIN failures=0' "$log"
+        if grep -Eq 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then exit 1; fi
+    done
+    exit 0
 fi
 
 if [ "$mode" = "--compute-warm-core" ]; then
