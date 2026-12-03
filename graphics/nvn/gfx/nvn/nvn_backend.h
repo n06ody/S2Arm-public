@@ -523,6 +523,9 @@ typedef struct {
 } nvn_gpu_clear;
 // 线程：[提交]，通道内。出错：粘滞 ORDER（通道外）/ ARG（下标越界、通道没有该附件、矩形越界或为空、什么都不清、掩码为 0）。
 void nvn_gpu_clear_rect(nvn_gpu_cmd c, const nvn_gpu_clear *d);
+// 可选通道内快路。只有当前附件可原样清除时返回 1，保留图形绑定和动态状态。
+// 返回 0 时不录命令、不改状态，由调用者沿用常规清除。
+int nvn_gpu_try_clear_attachments(nvn_gpu_cmd c, const nvn_gpu_clear *d);
 // v20：DrawTexture（NVN nvnCommandBufferDrawTexture，#1452）。要 NVN_GPU_CAP_DRAW_TEX。对照 iOS nvn_mtl.m draw_tex 与 Ryujinx HelperShader.DrawTexture：
 //   在当前通道里画一个四边形到颜色附件 0（pass_desc.color[0]），只写这一个附件；深度 / 模板测试关、不剔除、单样本着色，
 //   视口 = 目的矩形（与 nvn_gpu_dyn.vp 同约定，窗口原点按 origin_ll 换，同普通绘制），裁剪照 sc / has_sc（同 nvn_gpu_dyn.sc）。

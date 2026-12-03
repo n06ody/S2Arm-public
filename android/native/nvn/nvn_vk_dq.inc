@@ -682,6 +682,7 @@ int nvn_vk_dbg_dq_thread_cpu_ns(uint64_t *ns) {   // 用例读：录制线程至
 #define vkCmdPushConstants w_vkCmdPushConstants
 #define vkCmdBlitImage w_vkCmdBlitImage
 #define vkCmdClearColorImage w_vkCmdClearColorImage
+#define vkCmdClearAttachments w_vkCmdClearAttachments
 #define vkCmdBindPipeline w_vkCmdBindPipeline
 #define vkCmdResetQueryPool w_vkCmdResetQueryPool
 #define vkCmdEndQuery w_vkCmdEndQuery

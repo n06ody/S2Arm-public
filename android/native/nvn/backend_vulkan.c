@@ -9887,6 +9887,52 @@ void nvn_gpu_tex_upload(nvn_gpu_cmd ch, nvn_gpu_tex th, uint32_t level, uint32_t
 #include "backend_vulkan_clear.inc"
 #include "backend_vulkan_draw_tex.inc"
 
+// 只清实际挂在当前单层通道内的整掩码附件，保留录制状态。
+int nvn_gpu_try_clear_attachments(nvn_gpu_cmd ch, const nvn_gpu_clear *d) {
+    struct nvn_gpu_cmd_s *c = ch;
+    if (!c || !d || !c->in_pass || !rc_is(c->sticky, NVN_GPU_OK) ||
+        c->pass_layers != 1 || c->pass_occl || c->feedback_read_mask) return 0;
+    const nvn_gpu_pass_desc *pd = &c->pass_desc;
+    if (pd->fb_fetch || pd->occlusion) return 0;
+    const uint32_t width = pd->area_w ? pd->area_w : c->pass_w;
+    const uint32_t height = pd->area_h ? pd->area_h : c->pass_h;
+    if (!d->w || !d->h || d->x < pd->area_x || d->y < pd->area_y ||
+        (int64_t)d->x + d->w > (int64_t)pd->area_x + width ||
+        (int64_t)d->y + d->h > (int64_t)pd->area_y + height) return 0;
+
+    VkClearAttachment att = {0};
+    if (d->color >= 0) {
+        if ((unsigned)d->color >= c->pass_ncolor || d->color_mask != 0xf || d->depth || d->stencil) return 0;
+        const nvn_gpu_att *a = &pd->color[d->color];
+        nvn_fmt_info fi;
+        if (!a->view || a->store != NVN_GPU_STORE_STORE ||
+            !nvn_fmt_info_of(a->view->nvn_format, &fi) ||
+            fi.kind == NVN_FMT_UINT || fi.kind == NVN_FMT_SINT) return 0;
+        att.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        att.colorAttachment = (uint32_t)d->color;
+        memcpy(&att.clearValue.color, &d->value, sizeof att.clearValue.color);
+        fb_img_written(a->view->tex->image);
+    } else {
+        if (d->depth) {
+            if (!pd->depth.view || pd->depth.store != NVN_GPU_STORE_STORE) return 0;
+            att.aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+        }
+        if (d->stencil) {
+            if (!pd->stencil.view || pd->stencil.store != NVN_GPU_STORE_STORE ||
+                d->stencil_mask != 0xff) return 0;
+            att.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        }
+        if (!att.aspectMask || (att.aspectMask & c->pass_ds_aspect) != att.aspectMask) return 0;
+        att.clearValue.depthStencil = (VkClearDepthStencilValue){d->depth_value, d->stencil_value};
+        if (d->depth) fb_img_written(pd->depth.view->tex->image);
+        if (d->stencil && (!d->depth || pd->stencil.view != pd->depth.view))
+            fb_img_written(pd->stencil.view->tex->image);
+    }
+    const VkClearRect rect = {.rect = {{d->x, d->y}, {d->w, d->h}}, .layerCount = 1};
+    vkCmdClearAttachments(c->cb, 1, &att, 1, &rect);
+    return 1;
+}
+
 void nvn_gpu_clear_rect(nvn_gpu_cmd ch, const nvn_gpu_clear *d) {
     struct nvn_gpu_cmd_s *c = ch;
     if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;

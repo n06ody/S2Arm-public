@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 S2Arm contributors
 // 通道内的清除（nvn_gpu_clear_rect）一律用一笔整屏三角形画：裁剪 = 清除矩形，颜色值与深度值走 push 常量，
-// 颜色写掩码 / 模板写掩码就是要清的那几位。不用 vkCmdClearAttachments，两条理由：它不看写掩码；
-// 而且在高通的私有驱动上它的执行次序会乱（安卓模拟器的 Vulkan 后端因此完全不用它，见 compat/tree/src/Ryujinx.Graphics.Vulkan/PipelineFull.cs
-// ClearRenderTargetColor 的注释）。这里不按厂商分支，所有设备走同一条路。
+// 颜色写掩码 / 模板写掩码就是要清的那几位。具备整掩码的通道内快路单列在 nvn_gpu_try_clear_attachments。
+// Ryujinx PipelineFull.cs 记录过高通私有驱动的附件清除次序问题，设备上需核验清除前后绘制顺序。
 // 由 backend_vulkan.c include（要用它的 g、make_pipeline_pass、set_sticky）。管线按「通道的附件格式 + 槽 + 数值类别 + 掩码」缓存，会话关闭时销毁。
 // 缓存满只影响复用：新键建段自有管线，随段完成 / 放弃回收，不能把合法清除变成整段失败。
 // 下面四个数组是 android/native/nvn/clear_shaders/ 里四个 GLSL 用 glslangValidator -V --target-env vulkan1.1 编出来的 SPIR-V；

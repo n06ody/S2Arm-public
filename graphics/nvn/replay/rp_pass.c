@@ -23,6 +23,8 @@
 // 弱链接登记（tools/weak_link_decl.py，场合 replay = 回放核心宿主单测）：后端 / 首用模块的可选件，缺实现时地址为空、走不到调用
 // 弱链接[replay]：s2a_fu_rt_mark_fresh
 // 弱链接[replay]：nvn_gpu_pass_area_saved
+// 弱链接[replay]：nvn_gpu_try_clear_attachments
+#pragma weak nvn_gpu_try_clear_attachments
 #pragma weak nvn_gpu_pass_area_saved
 
 // 首用跳过开关（安卓 demand 层，弱引用）：iOS / 鸿蒙 / 宿主单测没有实现 → 不标记，行为同现状。
@@ -1331,12 +1333,30 @@ static void pass_clear_rect(nvn_gpu_cmd c, const nvn_gpu_clear *cl) {
     rp_dirty_all();
 }
 
+static int pass_try_clear_attachments(nvn_gpu_cmd c, const tex_t *t, const view_t *v, int has_v,
+                                      nvn_gpu_clear *cl, int fresh) {
+    if (!P.open || !c || !nvn_gpu_try_clear_attachments || P.layered ||
+        P.sw_pend || P.sw_split || P.tex_bar_pend || P.barrier_bits) return 0;
+    if (!scissor_rect(t, v, has_v, cl)) return 1;
+    if (!nvn_gpu_try_clear_attachments(c, cl)) return 0;
+    rp_tex_mark_gpu_written(t);
+    if (cl->depth || cl->stencil) P.ds_used = 1;
+    if (fresh && rp_pass_fu_enabled()) s2a_fu_rt_mark_fresh(t->serial, rp_frame());
+    return 1;
+}
+
 void rp_pass_clear_color(nvn_gpu_cmd c, const p_clear_color *cc, const void *rec) {
     if (!P.has_rt || cc->index < 0 || cc->index >= P.rt.n || cc->index >= 8 || !P.rt.color[cc->index]) { nvn_unimpl("pass", "clear_color_no_target", rec); return; }
     if (!(cc->mask & 0xf)) return;
     int i = cc->index;
     if (rp_tex_clear_active) tex_clear_land_target(c, P.rt.color[i], RP_TF_FALL_CLEAR);
-    if ((cc->mask & 0xf) != 0xf || !scissor_full(P.rt.color[i], &P.rt.cview[i], P.rt.has_cview[i])) {
+    const int full = scissor_full(P.rt.color[i], &P.rt.cview[i], P.rt.has_cview[i]);
+    if (P.open && (cc->mask & 0xf) == 0xf && rp_pass_slot_attached(i) && !g_shu[i].base) {
+        nvn_gpu_clear cl = {.color = i, .color_mask = 0xf};
+        color_value(i, cc->rgba, &cl.value);
+        if (pass_try_clear_attachments(c, P.rt.color[i], &P.rt.cview[i], P.rt.has_cview[i], &cl, full)) return;
+    }
+    if ((cc->mask & 0xf) != 0xf || !full) {
         nvn_gpu_clear cl; memset(&cl, 0, sizeof cl); cl.color = i; cl.color_mask = (uint8_t)(cc->mask & 0xf); cl.stencil_mask = 0xff;
         if (!scissor_rect(P.rt.color[i], &P.rt.cview[i], P.rt.has_cview[i], &cl)) return;
         // 与 iOS clear_color_tri 一样：目标没挂进当前通道时，为显式清除恢复附件；下一笔绘制再按自己的掩码筛。
@@ -1359,7 +1379,14 @@ void rp_pass_clear_ds(nvn_gpu_cmd c, const p_clear_ds *cd, const void *rec) {
     int do_d = cd->depth_mask && (!ok || fi.depth), do_s = sm && ok && fi.stencil;
     if (!do_d && !do_s) return;
     if (rp_tex_clear_active) tex_clear_land_target(c, P.rt.depth, RP_TF_FALL_CLEAR);
-    if (!scissor_full(P.rt.depth, &P.rt.dview, P.rt.has_dview) || (do_s && sm != 0xff)) {
+    const int full = scissor_full(P.rt.depth, &P.rt.dview, P.rt.has_dview);
+    if (P.open && P.has_ds && (!do_s || sm == 0xff)) {
+        nvn_gpu_clear cl = {.color = -1, .depth = (uint8_t)do_d, .stencil = (uint8_t)do_s, .stencil_mask = 0xff,
+                           .depth_value = depth_value(cd->depth), .stencil_value = (uint32_t)cd->stencil & 0xff};
+        const int fresh = full && ok && (!fi.depth || do_d) && (!fi.stencil || do_s);
+        if (pass_try_clear_attachments(c, P.rt.depth, &P.rt.dview, P.rt.has_dview, &cl, fresh)) return;
+    }
+    if (!full || (do_s && sm != 0xff)) {
         nvn_gpu_clear cl; memset(&cl, 0, sizeof cl); cl.color = -1; cl.color_mask = 0xf; cl.stencil_mask = (uint8_t)(do_s ? sm : 0xff);
         if (!scissor_rect(P.rt.depth, &P.rt.dview, P.rt.has_dview, &cl)) return;
         if (!c || (!P.open && !pass_begin_colors(c, 0xff, 0, 0))) { if (c) nvn_unimpl("pass", "clear_rect_pass_begin_failed", rec); return; }

@@ -52,10 +52,11 @@ nvn_gpu_cmd rp_xfer_cmd(uint64_t *last_sub) {
 
 static pthread_mutex_t vk_capture_mu = PTHREAD_MUTEX_INITIALIZER;
 static VkRect2D areas[5];
-static unsigned num_areas, num_draws, gran_calls, reduced;
+static unsigned num_areas, num_draws, num_clears, gran_calls, reduced;
 static VkExtent2D granularity;
 static PFN_vkCmdBeginRenderPass original_begin;
 static PFN_vkCmdDraw original_draw;
+static PFN_vkCmdClearAttachments original_clear;
 extern __typeof__(vkGetDeviceProcAddr) __real_vkGetDeviceProcAddr;
 extern __typeof__(vkGetRenderAreaGranularity) __real_vkGetRenderAreaGranularity;
 
@@ -75,6 +76,13 @@ static VKAPI_ATTR void VKAPI_CALL observed_draw(VkCommandBuffer cmd, uint32_t ve
     pthread_mutex_unlock(&vk_capture_mu);
     original_draw(cmd, vertices, instances, first_vertex, first_instance);
 }
+static VKAPI_ATTR void VKAPI_CALL observed_clear(VkCommandBuffer cmd, uint32_t count,
+        const VkClearAttachment *attachments, uint32_t rect_count, const VkClearRect *rects) {
+    pthread_mutex_lock(&vk_capture_mu);
+    num_clears += count;
+    pthread_mutex_unlock(&vk_capture_mu);
+    original_clear(cmd, count, attachments, rect_count, rects);
+}
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice dev, const char *name) {
     PFN_vkVoidFunction fn = __real_vkGetDeviceProcAddr(dev, name);
     if (fn && !strcmp(name, "vkCmdBeginRenderPass")) {
@@ -84,6 +92,10 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice dev
     if (fn && !strcmp(name, "vkCmdDraw")) {
         original_draw = (PFN_vkCmdDraw)fn;
         return (PFN_vkVoidFunction)observed_draw;
+    }
+    if (fn && !strcmp(name, "vkCmdClearAttachments")) {
+        original_clear = (PFN_vkCmdClearAttachments)fn;
+        return (PFN_vkVoidFunction)observed_clear;
     }
     return fn;
 }
@@ -218,7 +230,7 @@ static void run_case(enum scenario kind, uint64_t signal) {
     if (kind != ZERO) raw_fill(&a, blue);
     if (kind == ALIAS) { CHECK(b.mem < a.mem + a.L.size, "guest ranges overlap"); raw_fill(&b, blue); }
     active = begin_cmd();
-    num_areas = num_draws = 0;
+    num_areas = num_draws = num_clears = 0;
     nvn_gpu_tex out = NULL, ms = NULL;
     nvn_gpu_view out_view = NULL, ms_view = NULL;
     if (kind == MSAA) {
@@ -294,14 +306,16 @@ static void run_case(enum scenario kind, uint64_t signal) {
     const unsigned initial = kind == DS_CROSSES || kind == MSAA;
     const int local = enabled && kind != ZERO && kind != ALIAS && kind != MSAA;
     const unsigned split = local && kind != WITHIN;
+    const unsigned expected_clears = kind == DS_CROSSES && !local;
     const unsigned expected_draws = kind == WITHIN || kind == GROW || kind == DEFAULT_SC ||
-        kind == CLEAR_CROSSES || kind == BACKEND_GROW ? 2u : kind == DS_CROSSES ? 3u : 1u;
+        kind == CLEAR_CROSSES || kind == BACKEND_GROW ? 2u : kind == DS_CROSSES ? 3u - expected_clears : 1u;
     CHECK(num_areas == initial + 1 + split, "case=%d pass count=%u", kind, num_areas);
     CHECK(num_draws == expected_draws, "case=%d draw count=%u", kind, num_draws);
+    CHECK(num_clears == expected_clears, "case=%d native clear count=%u", kind, num_clears);
     if (initial) check_area(kind, 0, 0);
     check_area(kind, initial, local);
     if (split) check_area(kind, initial + 1, 0);
-    printf("pass-area case=%d passes=%u draws=%u\n", kind, num_areas, num_draws);
+    printf("pass-area case=%d passes=%u draws=%u clears=%u\n", kind, num_areas, num_draws, num_clears);
     nvn_gpu_buf_release(readback, NULL, NULL);
     if (out_view) nvn_gpu_view_release(out_view);
     if (ms_view) nvn_gpu_view_release(ms_view);

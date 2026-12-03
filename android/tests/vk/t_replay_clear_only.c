@@ -15,7 +15,26 @@ static nvn_gpu_cmd active;
 static int enabled, watching;
 static nvn_gpu_pass_desc observed[3];
 static unsigned passes, transfer_clears, transfers_at_first_pass;
-static int fold_mode, hide_fold_cap, clear_delay_off;
+static int fold_mode, hide_fold_cap, clear_delay_off, keep_mode;
+static unsigned native_clears;
+static PFN_vkCmdClearAttachments driver_clear_attachments;
+
+static VKAPI_ATTR void VKAPI_CALL trace_clear_attachments(VkCommandBuffer cmd, uint32_t count,
+        const VkClearAttachment *attachments, uint32_t rect_count, const VkClearRect *rects) {
+    __atomic_fetch_add(&native_clears, count, __ATOMIC_RELAXED);
+    driver_clear_attachments(cmd, count, attachments, rect_count, rects);
+}
+
+extern __typeof__(vkGetDeviceProcAddr) __real_vkGetDeviceProcAddr;
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice device, const char *name) {
+    PFN_vkVoidFunction fn = __real_vkGetDeviceProcAddr(device, name);
+    if (keep_mode && fn && !strcmp(name, "vkCmdClearAttachments")) {
+        driver_clear_attachments = (PFN_vkCmdClearAttachments)fn;
+        return (PFN_vkVoidFunction)trace_clear_attachments;
+    }
+    return fn;
+}
+
 
 extern uint32_t __real_nvn_gpu_format_caps(uint32_t fmt);
 uint32_t __wrap_nvn_gpu_format_caps(uint32_t fmt) {
@@ -600,10 +619,72 @@ static void run_clear_chain(const char *dir, int expect_fold) {
     free(backing);
 }
 
+static void run_clear_keep(const char *dir) {
+    const uint8_t green[4] = {0, 255, 0, 255}, blue[4] = {0, 0, 255, 255}, magenta[4] = {255, 0, 255, 255};
+    memset(storage, 0, sizeof storage);
+    pool = (pool_t){.mem = storage, .size = sizeof storage, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED};
+    tex_t color = guest_texture(1, 0, W, NVN_FORMAT_RGBA8);
+    tex_t ds = guest_texture(2, 65536, W, DS);
+    active = begin_cmd();
+    p_set_rt target = {.n = 1, .color = {&color}, .depth = &ds};
+    rp_pass_set_rt(active, &target);
+    rp_pass_clear_color(active, &(p_clear_color){.index=0, .mask=15, .rgba={1,0,0,1}}, NULL);
+    rp_pass_clear_ds(active, &(p_clear_ds){.depth_mask=1, .depth=0.75f, .stencil_mask=255, .stencil=17}, NULL);
+    watching = 1;
+    passes = 0;
+    __atomic_store_n(&native_clears, 0, __ATOMIC_RELAXED);
+    CHECK(rp_pass_begin(active), "initial color + DS pass");
+    rp_pass_clear_color(active, &(p_clear_color){.index=0, .mask=15, .rgba={0,1,0,1}}, NULL);
+    CHECK(rp_pass_begin(active), "full color clear");
+    rp_R.has_sc = 1;
+    rp_R.sc = (p_scissor){.x=0, .y=0, .w=W/2, .h=H};
+    rp_pass_clear_color(active, &(p_clear_color){.index=0, .mask=15, .rgba={0,0,1,1}}, NULL);
+    rp_R.sc.w = W/4;
+    rp_pass_clear_color(active, &(p_clear_color){.index=0, .mask=1, .rgba={1,1,0,0}}, NULL);
+    rp_R.has_sc = 0;
+    rp_pass_clear_ds(active, &(p_clear_ds){.depth_mask=1, .depth=0.25f}, NULL);
+    rp_pass_flush(active);
+    watching = 0;
+
+    nvn_gpu_tex ct = rp_tex_resolve(&color, active);
+    nvn_gpu_buf rb = make_buf(W * H * 4, NVN_GPU_MEM_SHARED, NULL);
+    nvn_gpu_copy_tex_buf(active, ct, 0, 0, NULL, rb, 0, W * 4, W * H * 4);
+    nvn_gpu_tex probe = make_tex(W, H, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER);
+    nvn_gpu_view view = make_view(probe), ds_view = rp_view_for(&ds, NULL, active);
+    nvn_gpu_buf rd = check_ds_pixels(ds_view, dir, DEPTH, probe, view);
+    nvn_gpu_err err = {0};
+    nvn_gpu_rc status = nvn_gpu_cmd_commit(active, 1, on_done, NULL, &err);
+    if (OK(status)) status = nvn_gpu_fence_wait(1, 5000000000ull, &err);
+    CHECK(OK(status), "clear keep submit/retire: %s", err.why);
+    active = NULL;
+    unsigned good = 0;
+    if (OK(status)) {
+        const uint8_t *data = buf_cpu(rb);
+        for (unsigned i = 0; data && i < W * H; i++) {
+            const unsigned x = i % W;
+            const uint8_t *want = x < W/4 ? magenta : x < W/2 ? blue : green;
+            good += !memcmp(data + i * 4, want, 4);
+        }
+        CHECK(good == W * H, "color scissor/mask %u/%u", good, W * H);
+        if (rd) check_rgba(rd, W * H, green, "depth clear and preserved stencil");
+    }
+    const unsigned native = __atomic_load_n(&native_clears, __ATOMIC_RELAXED);
+    CHECK(passes == 1 && native == 3, "clear keep: passes=%u expected=1 native=%u expected=3", passes, native);
+    printf("clear-keep passes=%u native=%u color=%u/%u depth-stencil=%u failures=%d\n",
+           passes, native, good, W * H, rd && OK(status) ? W * H : 0, g_fail);
+    if (rd) nvn_gpu_buf_release(rd, NULL, NULL);
+    nvn_gpu_buf_release(rb, NULL, NULL);
+    nvn_gpu_view_release(view);
+    nvn_gpu_tex_release(probe);
+    rp_pass_reset();
+    rp_res_reset();
+}
+
 int main(int argc, char **argv) {
+    keep_mode = argc == 5 && !strcmp(argv[4], "keep");
     const int chain = argc == 5 && !strcmp(argv[4], "chain");
     fold_mode = chain || (argc == 5 && !strcmp(argv[4], "fold"));
-    if (argc != 4 && !fold_mode) return 2;
+    if (argc != 4 && !fold_mode && !keep_mode) return 2;
     enabled = fold_mode ? 1 : !strcmp(argv[2], "default") ? -1 : atoi(argv[2]);
     hide_fold_cap = fold_mode && !strcmp(argv[2], "no-cap");
     clear_delay_off = chain && !strcmp(argv[2], "no-delay");
@@ -612,7 +693,8 @@ int main(int argc, char **argv) {
     if (s2a_vk_device_create(&g_dev, why, sizeof why)) { fprintf(stderr, "device: %s\n", why); return 2; }
     g_desc = (nvn_gpu_open_desc){.host_device = &g_dev, .app_label = "replay-clear-only"};
     if (!open_backend()) return 2;
-    if (chain) run_clear_chain(argv[1], expect_trim);
+    if (keep_mode) run_clear_keep(argv[1]);
+    else if (chain) run_clear_chain(argv[1], expect_trim);
     else if (fold_mode) {
         for (enum fold_case s = MRT; s < FOLD_CASES; s++) run_fold(argv[1], s, expect_trim);
     } else {
