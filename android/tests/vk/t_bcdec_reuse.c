@@ -6,6 +6,7 @@
 #undef __wrap_vkCreateComputePipelines
 #undef main
 #include "nvn_bcdec.h"
+#include "nvn_deswizzle.h"
 #include "s2a_t_result.h"
 
 static pthread_t test_main;
@@ -91,14 +92,15 @@ static void family_blocks(uint32_t format, unsigned layer, unsigned mip, unsigne
     }
 }
 
+static const uint32_t physical[] = {
+    NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8,
+    NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8,
+    NVN_FORMAT_R8, NVN_FORMAT_R8SN, NVN_FORMAT_RG8, NVN_FORMAT_RG8SN,
+    NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA16F, NVN_FORMAT_RGBA16F,
+};
+
 static void test_family(uint32_t format, int poison, uint64_t ticket, nvn_gpu_tex reuse, int overwrite) {
     enum { W = 9, H = 7, MIPS = 2, LAYERS = 2, N = MIPS * LAYERS, SLOT = 512 };
-    static const uint32_t physical[] = {
-        NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8,
-        NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8,
-        NVN_FORMAT_R8, NVN_FORMAT_R8SN, NVN_FORMAT_RG8, NVN_FORMAT_RG8SN,
-        NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA16F, NVN_FORMAT_RGBA16F,
-    };
     nvn_gpu_tex_desc desc = {.d = {.format = format, .target = NVN_TEXTURE_TARGET_2D_ARRAY,
         .width = W, .height = H, .depth = LAYERS, .levels = MIPS}, .usage = NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_CPU_UPLOAD};
     int block_width, block_height;
@@ -178,6 +180,130 @@ done:
     if (blocks) nvn_gpu_buf_release(blocks, NULL, NULL);
     if (tex && !reuse) nvn_gpu_tex_release(tex);
     if (bytes_tex) nvn_gpu_tex_release(bytes_tex);
+}
+
+// 每级、每层及每个 z 片分别造原块，采样存储与压缩影子都和 CPU 原值逐项对拍。
+static void test_blocklinear(uint32_t fmt, unsigned target, uint64_t ticket, int invalid) {
+    const int volume = target == NVN_TEXTURE_TARGET_3D, cube = target == NVN_TEXTURE_TARGET_CUBEMAP;
+    const unsigned levels = cube ? 1 : 3;
+    const unsigned w0 = volume ? 255 : 511, h0 = volume ? 127 : cube ? 511 : 255;
+    const unsigned depth = volume ? 4 : cube ? 6 : target == NVN_TEXTURE_TARGET_2D_ARRAY ? 2 : 1;
+    const nvn_gpu_tex_desc desc = {.d = {.target = target, .format = fmt, .width = w0, .height = h0,
+                                        .depth = depth, .levels = levels},
+                                  .usage = NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_CPU_UPLOAD};
+    nvn_texlayout layout;
+    nvn_tex_layout(&desc.d, &layout);
+    const unsigned bb = layout.bpb, layers = layout.layers;
+    const unsigned slices0 = volume ? depth : 1;
+    uint32_t pixel_fmt;
+    int bpp = 0;
+    nvn_gpu_tex tex = NULL, decoded = NULL;
+    nvn_gpu_buf pix = NULL, shadow = NULL;
+    nvn_gpu_cmd c = NULL;
+    nvn_gpu_err e = {0};
+    uint8_t *raw = NULL, *pixels = NULL, *blocks = NULL;
+    CHECK(nvn_bc_unpacked(fmt, &pixel_fmt, &bpp) && (bb == 8 || bb == 16), "BC blocklinear format %#x", fmt);
+    if (!bpp || (bb != 8 && bb != 16)) goto done;
+    const size_t block_slot = ((w0 + 3) / 4) * ((h0 + 3) / 4) * (size_t)bb * slices0;
+    const size_t pixel_slot = ((w0 * h0 * (size_t)bpp * slices0) + 3) & ~(size_t)3;
+    const unsigned slots = levels * layers;
+    raw = calloc(1, layout.size);
+    blocks = malloc(slots * block_slot);
+    pixels = malloc(slots * pixel_slot);
+    CHECK(raw && blocks && pixels, "BC blocklinear fixture allocation");
+    if (!raw || !blocks || !pixels) goto done;
+    CHECK(OK(nvn_gpu_tex_create(&desc, &tex, &e)), "BC blocklinear texture %#x: %s", fmt, e.why);
+    nvn_gpu_tex_desc plain = desc;
+    plain.d.format = physical[fmt - 0x41];
+    CHECK(OK(nvn_gpu_tex_create(&plain, &decoded, &e)), "BC blocklinear physical texture %#x: %s", fmt, e.why);
+    pix = make_buf(slots * pixel_slot, NVN_GPU_MEM_SHARED, NULL);
+    shadow = make_buf(slots * block_slot, NVN_GPU_MEM_SHARED, NULL);
+    if (!tex || !decoded || !pix || !shadow) goto done;
+
+    c = begin_cmd();
+    const uint64_t before = nvn_gpu_vk_test_deswizzle_count();
+    if (invalid) {
+        nvn_texlayout wrong = layout;
+        wrong.bpb = bb == 8 ? 16 : 8;
+        for (unsigned arm = 0; arm < 3; arm++) {
+            nvn_gpu_rc rc = nvn_gpu_tex_upload_blocklinear(c, tex, arm == 2 ? levels : 0, 0,
+                  arm == 0 ? &wrong : &layout, raw, layout.size - (arm == 1));
+            CHECK(rc.code == NVN_GPU_E_ARG && nvn_gpu_cmd_record_ok(c),
+                  "BC blocklinear wrong layout/length/level arm %u returns ARG without recording", arm);
+        }
+        CHECK(nvn_gpu_vk_test_deswizzle_count() == before, "BC blocklinear rejected arguments never dispatch");
+    }
+    unsigned total_pixels = 0, total_blocks = 0;
+    for (unsigned l = 0; l < levels; l++) {
+        const uint64_t mip_before = nvn_gpu_vk_test_deswizzle_count();
+        const unsigned w = w0 >> l, h = h0 >> l, d = slices0 >> l ? slices0 >> l : 1;
+        const unsigned cols = (w + 3) / 4, rows = (h + 3) / 4, pitch = cols * bb;
+        const NVNcopyRegion full = {0, 0, 0, (int)w, (int)h, (int)d};
+        for (unsigned y = 0; y < layers; y++) {
+            const unsigned slot = l * layers + y;
+            uint8_t *src = blocks + slot * block_slot, *want = pixels + slot * pixel_slot;
+            for (unsigned z = 0; z < d; z++) {
+                uint8_t *packed = src + z * rows * pitch;
+                uint8_t *expected = want + z * w * h * bpp;
+                family_blocks(fmt, y + 31 * z, l, cols * rows, bb, packed);
+                if (fmt == NVN_FORMAT_RGBA_DXT1 || fmt == NVN_FORMAT_RGBA_DXT1_SRGB) {
+                    // c0 <= c1，索引 3，确保现解的 BC1 透明块实际经过同一条 GPU 快路。
+                    memcpy(packed, (uint8_t[]){0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, 8);
+                }
+                CHECK(!nvn_bc_decode(fmt, packed, pitch, w, h, expected, w * bpp), "BC blocklinear reference");
+                if (fmt == NVN_FORMAT_RGB_DXT1 || fmt == NVN_FORMAT_RGB_DXT1_SRGB)
+                    for (unsigned i = 3; i < w * h * 4; i += 4) expected[i] = 255;
+            }
+            CHECK(!nvn_swizzle(&desc.d, l, y, src, pitch, raw), "BC blocklinear source swizzle");
+            CHECK(OK(nvn_gpu_tex_upload_blocklinear(c, tex, l, y, &layout, raw, layout.size)),
+                  "BC blocklinear upload fmt=%#x target=%u mip=%u layer=%u", fmt, target, l, y);
+            nvn_gpu_copy_tex(c, tex, l, y, &full, decoded, l, y, &full);
+            nvn_gpu_copy_tex_buf(c, decoded, l, y, &full, pix, slot * pixel_slot, w * bpp, w * h * d * bpp);
+            for (unsigned z = 0; z < d; z++)
+                nvn_gpu_copy_tex_buf(c, tex, l, volume ? z : y, NULL, shadow,
+                                     slot * block_slot + z * pitch * rows, pitch, pitch * rows);
+            total_pixels += w * h * d;
+            total_blocks += cols * rows * d;
+        }
+        const uint64_t mip_dispatches = nvn_gpu_vk_test_deswizzle_count() - mip_before;
+        const unsigned expected = l == 0 ? layers : 0;
+        CHECK(mip_dispatches == expected, "BC blocklinear route fmt=%#x target=%u mip=%u GPU subresources=%llu expected=%u",
+              fmt, target, l, (unsigned long long)mip_dispatches, expected);
+    }
+    const uint64_t dispatched = nvn_gpu_vk_test_deswizzle_count() - before;
+    // 接口返回后不再访问客体源。清除源可识别延迟读入错误。
+    memset(raw, 0, layout.size);
+    const int committed = OK(nvn_gpu_cmd_commit(c, ticket, on_done, NULL, &e));
+    c = NULL;
+    const int waited = committed && OK(nvn_gpu_fence_wait(ticket, 5000000000ull, &e));
+    CHECK(waited, "BC blocklinear commit/fence: %s", e.why);
+    if (!waited) goto done;
+
+    unsigned bad_pixels = 0, bad_blocks = 0;
+    for (unsigned l = 0; l < levels; l++) {
+        const unsigned w = w0 >> l, h = h0 >> l, d = slices0 >> l ? slices0 >> l : 1;
+        const unsigned n = w * h * d, b = ((w + 3) / 4) * ((h + 3) / 4) * d;
+        for (unsigned y = 0; y < layers; y++) {
+            const unsigned slot = l * layers + y;
+            for (unsigned i = 0; i < n; i++)
+                bad_pixels += memcmp(buf_cpu(pix) + slot * pixel_slot + i * bpp, pixels + slot * pixel_slot + i * bpp, bpp) != 0;
+            for (unsigned i = 0; i < b; i++)
+                bad_blocks += memcmp(buf_cpu(shadow) + slot * block_slot + i * bb, blocks + slot * block_slot + i * bb, bb) != 0;
+        }
+    }
+    printf("BC blocklinear fmt=%#x target=%u gpu=%llu pixels=%u blocks=%u mismatches=%u/%u\n",
+           fmt, target, (unsigned long long)dispatched, total_pixels, total_blocks, bad_pixels, bad_blocks);
+    CHECK(!bad_pixels && !bad_blocks, "BC blocklinear pixels/blocks fmt=%#x target=%u mismatch %u/%u", fmt, target, bad_pixels, bad_blocks);
+
+done:
+    if (c) nvn_gpu_cmd_abort(c);
+    if (pix) nvn_gpu_buf_release(pix, NULL, NULL);
+    if (shadow) nvn_gpu_buf_release(shadow, NULL, NULL);
+    if (tex) nvn_gpu_tex_release(tex);
+    if (decoded) nvn_gpu_tex_release(decoded);
+    free(pixels);
+    free(blocks);
+    free(raw);
 }
 
 struct warm_test_submit {
@@ -269,7 +395,8 @@ int main(int argc, char **argv) {
     const int wrong_block = argc == 2 && !strcmp(argv[1], "--wrong-block");
     const int no_cache = argc == 2 && !strcmp(argv[1], "--warm-no-cache");
     const int warm = no_cache || (argc == 2 && !strcmp(argv[1], "--warm"));
-    if (argc != 1 && !wrong_block && !warm) return 2;
+    const int blocklinear = argc == 2 && !strcmp(argv[1], "--blocklinear");
+    if (argc != 1 && !wrong_block && !warm && !blocklinear) return 2;
     test_main = pthread_self();
     if (warm) atomic_store(&hold_warm, 1);
     g_plc_flag_off = no_cache;
@@ -284,6 +411,15 @@ int main(int argc, char **argv) {
     if (!open_backend()) return 2;
     nvn_gpu_err e = {0};
     if (warm) test_decoder_warm(no_cache);
+    else if (blocklinear) {
+        uint64_t serial = 0;
+        for (uint32_t fmt = 0x41; fmt <= 0x50; fmt++) {
+            test_blocklinear(fmt, NVN_TEXTURE_TARGET_2D, ++serial, fmt == 0x41);
+            test_blocklinear(fmt, NVN_TEXTURE_TARGET_2D_ARRAY, ++serial, 0);
+            test_blocklinear(fmt, NVN_TEXTURE_TARGET_3D, ++serial, 0);
+        }
+        test_blocklinear(NVN_FORMAT_RGBA_DXT5, NVN_TEXTURE_TARGET_CUBEMAP, ++serial, 0);
+    }
     else if (wrong_block) test_family(0x44, 1, 1, NULL, 0);
     else {
         for (uint32_t f = 0x41; f <= 0x50; f++) test_family(f, 0, f - 0x41 + 1, NULL, 0);

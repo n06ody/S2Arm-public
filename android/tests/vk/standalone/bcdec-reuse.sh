@@ -53,6 +53,12 @@ for dq in 0 1; do
     cat "$log"
     [ "$rc" -eq 0 ] &&
         [ "$(grep -cE '^BC family .*input=2 output=2 private-pools=0 binds=4 views=4 pixels=150 blocks=14 mismatches=0/0$' "$log")" -eq 18 ] || exit 1
+    blocklinear_log="$out/blocklinear-dq$dq.log"
+    rc=0
+    "${command[@]}" timeout 180 "$out/test" --blocklinear > "$blocklinear_log" 2>&1 || rc=$?
+    cat "$blocklinear_log"
+    [ "$rc" -eq 0 ] &&
+        [ "$(grep -cE '^BC blocklinear .*mismatches=0/0$' "$blocklinear_log")" -eq 49 ] || exit 1
 done
 
 rc=0
@@ -60,5 +66,5 @@ timeout 120 "$out/test" --wrong-block > "$out/wrong-block.log" 2>&1 || rc=$?
 [ "$rc" -eq 1 ] && grep -qE '^FAIL .*BC family pixel/block mismatch format=0x44 pixels=16 blocks=1' "$out/wrong-block.log" &&
     grep -qx 'BC scratch reuse: failures=1' "$out/wrong-block.log" || { cat "$out/wrong-block.log"; exit 1; }
 grep '^FAIL ' "$out/wrong-block.log" | sed 's/^FAIL /预期错块负控 /'
-if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out"/{warm,warm-no-cache,dq0,dq1,wrong-block}.log; then exit 1; fi
+if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out"/{warm,warm-no-cache,dq0,dq1,blocklinear-dq0,blocklinear-dq1,wrong-block}.log; then exit 1; fi
 echo '【绿】BC 16 格式各 150 像素/14 原块 × DQ 两档，段内覆盖和跨段重传另验，VVL/SyncVal 0'

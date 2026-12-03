@@ -89,7 +89,11 @@ nvn_gpu_rc nvn_gpu_tex_upload_blocklinear(nvn_gpu_cmd ch, nvn_gpu_tex th, uint32
     if (gobs < ((uint64_t)row + 63u) / 64u) gobs = (row + 63u) / 64u;
     const char *why = NULL; unsigned fallback = 0;
     if (!g_deswizzle.pipe) { fallback = 0; why = "pipeline_unavailable"; }
-    else if (t->bc_decoded) { fallback = 1; why = "bc_decode"; }
+    // 小级别的 CPU 解排便宜。GOB 尾部过大时，整段 CPU 快照也会吃掉解排节省的流量。
+    else if (t->bc_decoded && (bc1_astc_image(t) || linear < (64u << 10) ||
+                              (raw > linear && raw - linear > linear / 4))) {
+        fallback = 1; why = "bc_decode_small_padded_or_astc";
+    }
     else if (nvn_fmt_expand_target(t->nvn_format, NULL, NULL)) { fallback = 2; why = "format_expand"; }
     else if (nvn_vk_format_substituted(t->nvn_format) || t->aspect != VK_IMAGE_ASPECT_COLOR_BIT) { fallback = 3; why = "depth_stencil"; }
     else if (!raw || h > 15 || d > 15 || h + d > 22 || !gobs || !linear || linear > UINT32_MAX - 3u ||
@@ -129,7 +133,7 @@ nvn_gpu_rc nvn_gpu_tex_upload_blocklinear(nvn_gpu_cmd ch, nvn_gpu_tex th, uint32
     vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &barrier, 0, NULL);
     es_reset(c);
     NVNcopyRegion region = {0, 0, 0, (int)(t->w >> level ? t->w >> level : 1), (int)(t->h >> level ? t->h >> level : 1), (int)slices};
-    copy_buf_tex_impl(c, output.buf, output.off, row, linear, t, level, layer, &region, COPY_FACE_DEFAULT, 1);
+    copy_buf_tex_impl(c, output.buf, output.off, row, linear, t, level, layer, &region, COPY_FACE_DEFAULT, COPY_SRC_DESWIZZLE);
     if (rc_is(c->sticky, NVN_GPU_OK)) { __atomic_add_fetch(&g_deswizzle_count, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_deswizzle_bytes, raw, __ATOMIC_RELAXED); }
     return c->sticky;
 }
