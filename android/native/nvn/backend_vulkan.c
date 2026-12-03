@@ -581,7 +581,10 @@ struct nvn_gpu_vk {
     struct s2a_vk_device *dev;
     PFN_vkGetImageMemoryRequirements2 image_requirements2;
     int dedicated_rt_alloc;
-    struct nvn_vk_bcdec *bc;
+    _Atomic(struct nvn_vk_bcdec *) bc;
+    pthread_t bc_warm;
+    int bc_building, bc_warm_started;   // g_mu；驱动建管线期间不持锁
+    char bc_failure[192];
     int bc_time_on;
     uint32_t bc_time_bits;
     VkDevice d;
@@ -2809,6 +2812,8 @@ static void plc_close(uint64_t deadline) {
 
 // ---------------------------------------------------------------- 打开 / 关闭 / 能力
 
+static void bc_start_warm(void);
+
 nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     if (g_open) return fail(err, NVN_GPU_E_ORDER, "已有打开的后端");
     if (!d || !d->host_device) return fail(err, NVN_GPU_E_ARG, "host_device 为空");
@@ -2817,6 +2822,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
         return fail(err, NVN_GPU_E_ARG, "host_device 不是已建好的 Vulkan 设备上下文");
 
     memset(&g, 0, sizeof g);
+    atomic_init(&g.bc, NULL);
     memset(g_sh_ht, 0, sizeof g_sh_ht);
     g_sh_shared = g_sh_made = 0;
     g.dev = dev;
@@ -2905,6 +2911,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     for (int i = 0; i < 6; i++) __atomic_store_n(&g_stg_wr[i], 0, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&g_seg_mu);
     plc_open(d->cache_dir);   // 缓存是加速不是前提：里面任何一步失败都落到「不带缓存」，不让 open 失败
+    if (dev->bc_decode_mask) bc_start_warm();
     g_open = 1;
     return rc(NVN_GPU_OK);
 }
@@ -3018,7 +3025,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     // ②③④ 等在途段 / 退休队列 / 并发 commit / 管线调用全部结束。
     pthread_mutex_lock(&g_mu);
     for (;;) {
-        if (!g.qhead && !g.busy && !g.rhead && g.commit_active == 0 && g.pipe_calls_active == 0) {
+        if (!g.qhead && !g.busy && !g.rhead && g.commit_active == 0 && g.pipe_calls_active == 0 && !g.bc_building) {
             wsi_close_locked();   // 在途段都完成了：还接着的面连同交换链一起收掉
             // 先销毁视图、放下其持有的底层缓冲引用，再由 worker 完成退休回调。
             while (g.pools) pool_destroy_locked(g.pools);
@@ -3042,6 +3049,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     pthread_mutex_unlock(&g_mu);
     pthread_join(g.worker, NULL);
     g.worker_started = 0;
+    if (g.bc_warm_started) pthread_join(g.bc_warm, NULL);
     if (g.bc_time_on) {
         pthread_mutex_lock(&g_bc_time_mu);
         bc_time_log_window(now_ns(), 1);
@@ -9642,13 +9650,50 @@ static int bc_record_slice(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, VkB
     return 1;
 }
 
-// 解码器（计算管线）首次用到时建，之后只读。g_submit_mu 只护这次建立，不护任何提交或等待。
+// 预热与首用共用一次创建。只有状态发布走 g_mu；VkPipelineCache 自带驱动同步，编译不挡队列提交。
+static void bc_build(void) {
+    struct nvn_vk_bcdec *decoder = NULL;
+    char why[sizeof g.bc_failure] = {0};
+    int result = nvn_vk_bcdec_create_cached(g.dev, g_plc, &decoder, why, sizeof why);
+    pthread_mutex_lock(&g_mu);
+    if (!result) atomic_store_explicit(&g.bc, decoder, memory_order_release);
+    else snprintf(g.bc_failure, sizeof g.bc_failure, "%s", why[0] ? why : "解码器创建失败");
+    g.bc_building = 0;
+    pthread_cond_broadcast(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+}
+
+static void *bc_warm_main(void *unused) {
+    (void)unused;
+    bc_build();
+    return NULL;
+}
+
+static void bc_start_warm(void) {
+    pthread_mutex_lock(&g_mu);
+    g.bc_building = 1;
+    if (pthread_create(&g.bc_warm, NULL, bc_warm_main, NULL) == 0)
+        g.bc_warm_started = 1;
+    else
+        g.bc_building = 0;   // 首用仍可构建
+    pthread_mutex_unlock(&g_mu);
+}
+
 static int bc_decoder_ready(struct nvn_gpu_cmd_s *c) {
-    char why[192] = {0};
-    pthread_mutex_lock(&g_submit_mu);
-    int ready = g.bc || nvn_vk_bcdec_create(g.dev, &g.bc, why, sizeof why) == 0;
-    pthread_mutex_unlock(&g_submit_mu);
-    if (!ready) set_sticky(c, NVN_GPU_E_DEVICE, "BC 解码初始化失败：%s", why);
+    if (atomic_load_explicit(&g.bc, memory_order_acquire)) return 1;
+    pthread_mutex_lock(&g_mu);
+    while (g.bc_building) pthread_cond_wait(&g_cv, &g_mu);
+    if (!g.bc && !g.bc_failure[0] && !g.closing) {
+        // 后台线程创建失败，或宿主从另一路开始现解。先占位，其他首用等待同一份结果。
+        g.bc_building = 1;
+        pthread_mutex_unlock(&g_mu);
+        bc_build();
+        pthread_mutex_lock(&g_mu);
+    }
+    const int ready = g.bc != NULL;
+    if (!ready) set_sticky(c, g.closing ? NVN_GPU_E_STOPPED : NVN_GPU_E_DEVICE,
+                          "BC 解码初始化失败：%s", g.bc_failure[0] ? g.bc_failure : "会话正在关闭");
+    pthread_mutex_unlock(&g_mu);
     return ready;
 }
 

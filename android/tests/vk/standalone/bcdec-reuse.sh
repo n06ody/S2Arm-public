@@ -24,7 +24,7 @@ for f in android/tests/vk/t_bcdec_reuse.c graphics/nvn/replay/nvn_unimpl.c \
 done
 "${CC:-cc}" -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_BCDEC_HOST_TEST \
-    "${inc[@]}" "${src[@]}" -Wl,--gc-sections -Wl,--wrap=vkCreateImage -Wl,--wrap=vkCreateDescriptorPool -Wl,--wrap=vkCreateImageView -Wl,--wrap=vkBindImageMemory \
+    "${inc[@]}" "${src[@]}" -Wl,--gc-sections -Wl,--wrap=vkCreateComputePipelines -Wl,--wrap=vkCreatePipelineCache -Wl,--wrap=vkCreateImage -Wl,--wrap=vkCreateDescriptorPool -Wl,--wrap=vkCreateImageView -Wl,--wrap=vkBindImageMemory \
     -lvulkan -lpthread -lm -o "$out/test"
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 cat > "$out/vk_layer_settings.txt" <<'SETTINGS'
@@ -33,6 +33,17 @@ khronos_validation.syncval_shader_accesses_heuristic = true
 SETTINGS
 export VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt"
 export S2A_VK_BC_DECODE=force
+# 夹具阻塞后台编译，核空提交能返回、首用只创建一份、停局可超时再收。
+for mode in warm warm-no-cache; do
+    rc=0
+    timeout 120 "$out/test" "--$mode" > "$out/$mode.log" 2>&1 || rc=$?
+    cat "$out/$mode.log"
+    [ "$rc" -eq 0 ] || exit 1
+done
+grep -qx 'BC warm pipelines=11 background=11 cached=11 submit_while_held=1' "$out/warm.log"
+grep -qx 'BC warm close first=-1005 retry=0' "$out/warm.log"
+grep -qx 'BC warm pipelines=11 background=11 cached=0 submit_while_held=1' "$out/warm-no-cache.log"
+
 for dq in 0 1; do
     log="$out/dq$dq.log"
     command=(env -u S2A_TEST_NVK_DQ)
@@ -49,5 +60,5 @@ timeout 120 "$out/test" --wrong-block > "$out/wrong-block.log" 2>&1 || rc=$?
 [ "$rc" -eq 1 ] && grep -qE '^FAIL .*BC family pixel/block mismatch format=0x44 pixels=16 blocks=1' "$out/wrong-block.log" &&
     grep -qx 'BC scratch reuse: failures=1' "$out/wrong-block.log" || { cat "$out/wrong-block.log"; exit 1; }
 grep '^FAIL ' "$out/wrong-block.log" | sed 's/^FAIL /预期错块负控 /'
-if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out"/{dq0,dq1,wrong-block}.log; then exit 1; fi
+if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out"/{warm,warm-no-cache,dq0,dq1,wrong-block}.log; then exit 1; fi
 echo '【绿】BC 16 格式各 150 像素/14 原块 × DQ 两档，段内覆盖和跨段重传另验，VVL/SyncVal 0'
