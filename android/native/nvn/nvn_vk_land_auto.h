@@ -55,7 +55,7 @@ struct la_counts {
   uint64_t bytes, spans, subs, staged, staged_bytes, direct, allocs;
 };
 struct la_window {
-  double m[LA_METRICS], draws;
+  double m[LA_METRICS], draws, tail_second_ms;
   struct la_counts work;
   unsigned frames;
 };
@@ -70,7 +70,7 @@ struct la_trial {
   uint64_t start, prev, draws, life, compile, decision_boottime_ns;
   int thermal, target, index, environment_set, mode, recovering, rejected, qualified, epoch;
   double period_s;  // Effective presentation period; zero means no known cap.
-  unsigned n, empty_windows, capped_windows, restarts;
+  unsigned n, empty_windows, capped_windows, restarts, tail_resampled;
   const char* reason;
 };
 static inline void la_lock(struct la_trial* t, int on, const char* reason) {
@@ -182,8 +182,9 @@ static inline int la_r0_retry_pair(const struct la_trial* t, int off_index, int 
   // 仍回到 R0，下一轮照常检查 A/A、完整漂移量和尾部保护。
   return on->m[LA_FPS] > fmax(band.hi, off->m[LA_FPS] * 1.05);
 }
-static inline const char* la_compare(const struct la_window* off, const struct la_window* on,
-                                     const double* noise, unsigned *prior_wsi_tails) {
+static inline const char* la_compare_pair(const struct la_window* off, const struct la_window* on,
+                                          const double* noise, unsigned* prior_wsi_tails,
+                                          int skip_tail_p99) {
   if (!on->work.staged || !on->work.staged_bytes)
     return LA_REASON_OFF_NO_COMPLETED_STAGING;
   if (!la_comparable(off, on))
@@ -193,7 +194,7 @@ static inline const char* la_compare(const struct la_window* off, const struct l
   if (off->m[LA_TAIL_FPS] - on->m[LA_TAIL_FPS] > noise[LA_TAIL_FPS])
     return LA_REASON_OFF_TAIL_FPS;
   for (unsigned k = LA_P99; k <= LA_TAIL100; k++)
-    if (on->m[k] - off->m[k] > noise[k])
+    if ((!skip_tail_p99 || k != LA_TAIL_P99) && on->m[k] - off->m[k] > noise[k])
       return LA_REASON_OFF_FRAME_TAIL;
 
   // Wall time in the WSI calls is part of a frame. Treat less than 1% of
@@ -215,6 +216,25 @@ static inline const char* la_compare(const struct la_window* off, const struct l
     *prior_wsi_tails |= tail;
   }
   return NULL;
+}
+static inline const char* la_compare(const struct la_window* off, const struct la_window* on,
+                                     const double* noise, unsigned* prior_wsi_tails) {
+  return la_compare_pair(off, on, noise, prior_wsi_tails, 0);
+}
+static inline int la_isolated_tail(const struct la_window* off, const struct la_window* on, double noise) {
+  return on->m[LA_TAIL_P99] - off->m[LA_TAIL_P99] > noise && !on->m[LA_TAIL100] &&
+         on->tail_second_ms > 0 && on->tail_second_ms <= off->m[LA_TAIL_P99] + noise;
+}
+static inline int la_can_resample_tail(const struct la_trial* t) {
+  const struct la_window *base = &t->windows[LA_BASE], *off2 = &t->windows[LA_OFF2];
+  const struct la_window *on1 = &t->windows[LA_ON1], *on2 = &t->windows[LA_ON2];
+  const int first = la_isolated_tail(base, on1, t->noise[LA_TAIL_P99]);
+  const int second = la_isolated_tail(off2, on2, t->noise[LA_TAIL_P99]);
+  if (first == second)
+    return 0;
+  unsigned wsi_tails = 0;
+  return !la_compare_pair(base, on1, t->noise, &wsi_tails, first) &&
+         !la_compare_pair(off2, on2, t->noise, &wsi_tails, second);
 }
 static inline void la_complete_window(struct la_trial* t) {
   const struct la_window* w = &t->windows[t->index];
@@ -241,6 +261,13 @@ static inline void la_complete_window(struct la_trial* t) {
       reason = la_compare(&t->windows[LA_BASE], &t->windows[LA_ON1], t->noise, &wsi_tails);
     if (!reason)
       reason = la_compare(w, &t->windows[LA_ON2], t->noise, &wsi_tails);
+    // 短尾窗的 p99 可能只代表一帧。若两对的其余判据均通过，回到 R0 确认一次。
+    if (reason && !strcmp(reason, LA_REASON_OFF_FRAME_TAIL) &&
+        !t->tail_resampled && t->restarts < LA_MAX_RESTARTS && la_can_resample_tail(t)) {
+      t->tail_resampled = 1;
+      la_restart(t, reason);
+      return;
+    }
     if (!reason) {
       // 最后一窗属于 R0。通过试测后锁定本会话的回写模式。
       la_lock(t, 1, LA_REASON_ON_PAIRED_GAIN);
@@ -290,6 +317,8 @@ static inline void la_finish_window(struct la_trial* t, uint64_t now, uint64_t d
   }
   qsort(v + tail, n - tail, sizeof *v, la_cmp);
   w->m[LA_TAIL_P99] = la_quantile(v + tail, n - tail, 99);
+  if (n - tail > 1)
+    w->tail_second_ms = v[n - 2] / 1e6;
   qsort(v, n, sizeof *v, la_cmp);
   w->m[LA_P99] = la_quantile(v, n, 99);
   for (unsigned i = 0; i < n; i++)

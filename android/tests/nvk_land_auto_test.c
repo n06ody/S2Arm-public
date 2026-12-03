@@ -131,6 +131,120 @@ static void probe_window(unsigned fps, unsigned draws_per_frame, int cap_hz) {
     nvn_gpu_land_auto_present(probe_time, 1000, 1000, probe_draws, 1, 1.0 / cap_hz);
   }
 }
+// Drive the present hook so the short-tail quantile comes from real intervals.
+static void tail_present(uint64_t dt) {
+  probe_time += dt;
+  probe_draws += 100;
+  struct la_counts* counts = &g.land_trial.counts;
+  counts->bytes += 512;
+  if (g.land_trial.mode) {
+    counts->staged++;
+    counts->staged_bytes += 512;
+  }
+  nvn_gpu_land_auto_present(probe_time, 1000, 1000, probe_draws, 1, 0.0);
+}
+static void tail_window(uint64_t spike, uint64_t second) {
+  tail_present(1000000);
+  if (spike) {
+    // 41 complete tail intervals in 999 ms, including one or two long intervals.
+    const unsigned regular = second ? 39 : 40;
+    const uint64_t dt = (999000000 - spike - second) / regular;
+    const uint64_t tail = regular * dt + spike + second;
+    for (unsigned i = 0; i < 199; i++)
+      tail_present(20000000);
+    tail_present(5 * LA_SECOND - tail - 199 * 20000000ull);
+    tail_present(spike);
+    if (second)
+      tail_present(second);
+    for (unsigned i = 0; i < regular; i++)
+      tail_present(dt);
+  } else if (g.land_trial.mode) {
+    for (unsigned i = 0; i < 250; i++)
+      tail_present(20000000);
+  } else {
+    // Equal R0 windows. Two 40 ms intervals replace two 25 ms intervals,
+    // with two 10 ms intervals keeping the one-second tail at 40 samples.
+    for (unsigned i = 0; i < 200; i++)
+      tail_present(i == 161 || i == 163 ? 40000000 : i == 160 || i == 162 ? 10000000 : 25000000);
+  }
+}
+static int sampled_single_tail(int spike_window, int finish) {
+  probe_start();
+  struct la_trial* t = &g.land_trial;
+  t->restarts = LA_MAX_RESTARTS - 1;
+  for (int i = 0; i < LA_OFF2; i++) {
+    CHECK(t->index == i);
+    tail_window(i == spike_window ? 94697000 : 0, 0);
+  }
+  const struct la_window* on = &t->windows[spike_window];
+  CHECK(on->frames == 241 && on->m[LA_TAIL_P99] == 94.697);
+  CHECK(fabs(on->m[LA_TAIL33] - 1.0 / 41) < 1e-12);
+  const int epoch = t->epoch;
+  g.land_live_count = 1;
+  tail_window(0, 0);
+  if (t->reason)
+    fprintf(stderr, "single tail: expected R0 resample, got mode=%d reason=%s\n", t->mode, t->reason);
+  CHECK(!t->reason && !t->mode && !lines);
+  CHECK(t->restarts == LA_MAX_RESTARTS && t->epoch == epoch + 1 && t->index == 0 && !t->qualified);
+  CHECK(!t->windows[LA_ON1].frames && !t->noise[LA_TAIL_P99] && g.land_prior_live == 1);
+  tail_window(0, 0);
+  CHECK(t->index == 0 && !t->qualified && !t->start);  // Old epoch still in flight.
+  g.land_live_count = g.land_prior_live = 0;
+  if (!finish) {
+    nvn_vk_land_auto_report_exit();
+    CHECK(!t->mode && lines == 1 && strstr(decision, "phase=exit mode=0 reason=insufficient_samples "));
+    return 0;
+  }
+  for (int i = 0; i < LA_WINDOWS; i++) {
+    CHECK(t->index == i && !lines);
+    tail_window(0, 0);
+  }
+  CHECK(t->mode && lines == 1 && strstr(decision, "phase=lock mode=1 reason=paired_gain "));
+  CHECK(t->restarts == LA_MAX_RESTARTS && t->qualified == LA_WINDOWS);
+  return 0;
+}
+static int repeated_single_tail(void) {
+  probe_start();
+  // A new session has two available restarts. The second single-tail episode
+  // must close the trial even though the common budget still has one slot.
+  for (int trial = 0; trial < 2; trial++) {
+    for (int i = 0; i < LA_WINDOWS; i++) {
+      CHECK(g.land_trial.index == i && !lines);
+      tail_window(i == LA_ON1 ? 94697000 : 0, 0);
+    }
+    CHECK(g.land_trial.restarts == 1 && !g.land_trial.mode);
+    CHECK(lines == (unsigned)trial);
+  }
+  CHECK(strstr(decision, "phase=lock mode=0 reason=frame_tail "));
+  return 0;
+}
+static int sampled_tail_rejected(void) {
+  static const struct {
+    const char* name;
+    uint64_t first, next, second;
+    unsigned restarts;
+  } cases[] = {
+      {"both-pairs", 94697000, 94697000, 0, 0},
+      {"two-spikes", 94697000, 0, 55000000, 0},
+      {"long-frame", 104000000, 0, 0, 0},
+      {"no-budget", 94697000, 0, 0, LA_MAX_RESTARTS},
+  };
+  for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+    probe_start();
+    struct la_trial* t = &g.land_trial;
+    t->restarts = cases[i].restarts;
+    for (int window = 0; window < LA_WINDOWS; window++) {
+      CHECK(t->index == window && !lines);
+      tail_window(window == LA_ON1 ? cases[i].first : window == LA_ON2 ? cases[i].next : 0,
+                  window == LA_ON1 ? cases[i].second : 0);
+    }
+    if (!t->reason)
+      fprintf(stderr, "%s: expected lock, got resample\n", cases[i].name);
+    CHECK(!t->mode && lines == 1 && strstr(decision, "phase=lock mode=0 reason=frame_tail "));
+    CHECK(t->qualified == LA_WINDOWS && t->restarts == cases[i].restarts && !t->tail_resampled);
+  }
+  return 0;
+}
 static int menu_then_play(int cap_hz) {
   probe_start();
   for (int i = 0; i < 36; i++) {
@@ -396,14 +510,123 @@ static int recorded_drift_retry(void) {
     la_complete_window(&t);
     CHECK(!t.mode && t.reason && !strcmp(t.reason, LA_REASON_OFF_R0_DRIFT));
     CHECK(t.restarts == (exhausted ? LA_MAX_RESTARTS : 0) && t.qualified == LA_WINDOWS);
-    printf("9400 drift control %s: mode=%d reason=%s retries=%u\n",
+    printf("drift control %s: mode=%d reason=%s retries=%u\n",
            exhausted ? "retry-exhausted" : i ? "negative-gain" : "zero-gain",
            t.mode, t.reason, t.restarts);
   }
   return 0;
 }
 
+// 实测窗口中，首对尾段 p99 取到了 41 帧中的唯一尖刺。
+static const struct la_window recorded_tail[LA_WINDOWS] = {
+      {.frames = 176, .draws = 917.4,
+       .m = {35.18, 35.02, 47.46, 46.23, 0.415, 0.000, 0.471, 0.000, 0.15, 0.33, 0.38, 0.51, 0.88, 2.21},
+       .work = {7077477440ULL, 4400, 176, 0, 0, 0, 0}},
+      {.frames = 177, .draws = 920.5,
+       .m = {35.26, 35.22, 45.20, 45.20, 0.362, 0.000, 0.400, 0.000, 0.16, 0.35, 0.43, 0.55, 0.88, 4.36},
+       .work = {7117690380ULL, 4425, 177, 0, 0, 0, 0}},
+      {.frames = 173, .draws = 919.9,
+       .m = {34.60, 34.03, 51.12, 45.35, 0.416, 0.000, 0.441, 0.000, 0.17, 0.35, 0.40, 0.51, 0.92, 1.42},
+       .work = {6956838620ULL, 4325, 173, 0, 0, 0, 0}},
+      {.frames = 175, .draws = 921.1,
+       .m = {34.86, 36.30, 46.10, 39.61, 0.343, 0.006, 0.333, 0.000, 0.16, 0.32, 0.38, 0.50, 0.85, 1.19},
+       .work = {7037264500ULL, 4375, 175, 0, 0, 0, 0}},
+      {.frames = 175, .draws = 920.2,
+       .m = {34.86, 35.08, 44.03, 40.72, 0.377, 0.000, 0.382, 0.000, 0.16, 0.35, 0.41, 0.49, 0.87, 1.40},
+       .work = {7037264500ULL, 4375, 175, 0, 0, 0, 0}},
+      {.frames = 177, .draws = 920.4,
+       .m = {35.28, 36.15, 44.55, 41.14, 0.328, 0.000, 0.278, 0.000, 0.16, 0.35, 0.40, 0.51, 0.79, 1.38},
+       .work = {7077477440ULL, 4400, 176, 0, 0, 0, 0}},
+      {.frames = 174, .draws = 921.3,
+       .m = {34.63, 34.17, 50.52, 50.52, 0.374, 0.000, 0.412, 0.000, 0.16, 0.34, 0.39, 0.56, 0.90, 4.89},
+       .work = {6997051560ULL, 4350, 174, 0, 0, 0, 0}},
+      {.frames = 226, .draws = 922.3,
+       .m = {45.14, 45.33, 32.17, 30.69, 0.009, 0.000, 0.000, 0.000, 0.12, 0.17, 0.24, 0.58, 0.54, 13.20},
+       .work = {9088124440ULL, 5650, 226, 5650, 9088124440ULL, 0, 1}},
+      {.frames = 226, .draws = 921.2, .tail_second_ms = 29.860,
+       .m = {45.07, 42.04, 35.30, 94.70, 0.013, 0.000, 0.024, 0.000, 0.12, 0.16, 0.20, 0.50, 0.55, 0.81},
+       .work = {9047911500ULL, 5625, 225, 5625, 9047911500ULL, 0, 0}},
+      {.frames = 229, .draws = 922.6,
+       .m = {45.78, 47.89, 27.72, 26.14, 0.009, 0.004, 0.000, 0.000, 0.12, 0.15, 0.17, 0.45, 0.57, 0.61},
+       .work = {9208763260ULL, 5725, 229, 5725, 9208763260ULL, 0, 0}},
+      {.frames = 171, .draws = 921.5,
+       .m = {34.03, 34.10, 52.32, 47.02, 0.427, 0.000, 0.412, 0.000, 0.15, 0.32, 0.43, 0.45, 0.68, 0.94},
+       .work = {6836199800ULL, 4250, 170, 0, 0, 0, 0}},
+};
+static void load_recorded_tail(struct la_trial* t, unsigned restarts) {
+  *t = (struct la_trial){.index = LA_OFF2, .qualified = LA_OFF2, .restarts = restarts};
+  memcpy(t->windows, recorded_tail, sizeof recorded_tail);
+}
+static int recorded_tail_retry(void) {
+  struct la_trial t;
+  load_recorded_tail(&t, LA_MAX_RESTARTS - 1);
+  CHECK(!la_calibrate(&t));
+  const double limit = t.windows[LA_BASE].m[LA_TAIL_P99] + t.noise[LA_TAIL_P99];
+  CHECK(fabs(limit - 56.26) < 1e-10 && recorded_tail[LA_ON1].tail_second_ms < limit);
+  la_complete_window(&t);
+  if (t.reason)
+    fprintf(stderr, "recorded tail: expected R0 resample, got mode=%d reason=%s\n", t.mode, t.reason);
+  CHECK(!t.reason && !t.mode && t.restarts == LA_MAX_RESTARTS && t.epoch == 1);
+  CHECK(!t.index && !t.qualified && !t.windows[LA_ON1].frames && !t.noise[LA_TAIL_P99]);
+  return 0;
+}
+static int recorded_tail_controls(void) {
+  static const struct {
+    int window;
+    enum la_metric metric;
+    double value;
+    const char* reason;
+  } cases[] = {
+      {LA_ON1, LA_P99, 70, LA_REASON_OFF_FRAME_TAIL},
+      {LA_ON1, LA_LONG100, .02, LA_REASON_OFF_FRAME_TAIL},
+      {LA_ON1, LA_PRESENT95, 2, LA_REASON_OFF_FRAME_TAIL},
+      {LA_ON2, LA_P99, 70, LA_REASON_OFF_FRAME_TAIL},
+      {LA_OFF2, LA_FPS, 48, LA_REASON_OFF_R0_DRIFT},
+  };
+  struct la_trial t;
+  for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+    load_recorded_tail(&t, 0);
+    t.windows[cases[i].window].m[cases[i].metric] = cases[i].value;
+    CHECK(!la_calibrate(&t));
+    la_complete_window(&t);
+    CHECK(!t.mode && !t.restarts && t.reason && !strcmp(t.reason, cases[i].reason));
+  }
+
+  load_recorded_tail(&t, 0);
+  t.index = LA_WARM;
+  t.qualified = LA_WARM;
+  t.windows[LA_WARM].work.staged = 0;
+  la_complete_window(&t);
+  CHECK(!t.mode && !t.restarts && t.reason && !strcmp(t.reason, LA_REASON_OFF_NO_COMPLETED_STAGING));
+
+  // 即使 A/A 能容许长帧比例，超过 100 ms 的尾段帧也不能触发重采样。
+  load_recorded_tail(&t, 0);
+  t.windows[0].m[LA_TAIL100] = .05;
+  t.windows[LA_ON1].m[LA_TAIL_P99] = 104;
+  t.windows[LA_ON1].m[LA_TAIL100] = 1.0 / 41;
+  t.windows[LA_ON1].m[LA_LONG100] = 1.0 / 226;
+  CHECK(!la_calibrate(&t));
+  la_complete_window(&t);
+  CHECK(!t.mode && !t.restarts && t.reason && !strcmp(t.reason, LA_REASON_OFF_FRAME_TAIL));
+
+  // 两对的 present p99 各自可过，重复恶化仍应触发既有 WSI 保护。
+  load_recorded_tail(&t, 0);
+  t.windows[LA_ON1].m[LA_PRESENT99] = t.windows[LA_BASE].m[LA_PRESENT99] + 5;
+  t.windows[LA_ON2].m[LA_PRESENT99] = t.windows[LA_OFF2].m[LA_PRESENT99] + 3.5;
+  CHECK(!la_calibrate(&t));
+  la_complete_window(&t);
+  CHECK(!t.mode && !t.restarts && t.reason && !strcmp(t.reason, LA_REASON_OFF_FRAME_TAIL));
+  return 0;
+}
+
 int main(void) {
+  CHECK(!recorded_tail_retry());
+  CHECK(!sampled_single_tail(LA_ON1, 1));
+  CHECK(!sampled_single_tail(LA_ON2, 1));
+  CHECK(!sampled_single_tail(LA_ON1, 0));
+  CHECK(!repeated_single_tail());
+  CHECK(!sampled_tail_rejected());
+  CHECK(!recorded_tail_controls());
   CHECK(!recorded_drift_retry());
   CHECK(fc_value("nvk_land_readback", "auto") == 2 && fc_value("nvk_land_readback", "1") == 1);
   CHECK(fc_value("nvk_land_readback", "0") == 0 && fc_value("nvk_land_readback", "2") == 0);
@@ -442,6 +665,6 @@ int main(void) {
   CHECK(!run(STALE, "insufficient_samples"));
   puts(
       "PASS land auto: capped menu to gameplay at 30/60/120 Hz, bounded workload restarts, stale epoch drain, cold start, both pairs, AA noise, frame coverage, actual staging, tail, WSI, "
-      "loading, 11 consecutive direct-only windows, retained exit and insufficient samples");
+      "single-tail resample and lock controls, loading, 11 consecutive direct-only windows, retained exit and insufficient samples");
   return 0;
 }
