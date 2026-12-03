@@ -825,6 +825,28 @@ void nvn_be_exec_rest(const uint64_t *h, int n) { (void)h; (void)n; }
 static int rec_bad(op_hdr h) { return h.size < 8 || (h.size & 7) || h.op >= OP_NVN2_END_ || h.op == OP_BEGIN; }
 
 // 逐命令类型的耗时（开关 nvk_exec_tm 打开时才记）：窗口末尾由 rp_exec_dump_ops 取前几名，看「其余」那部分到底是哪些命令占的。
+// 弱链接[replay]：nvn_gpu_dispatch_profile_scope
+// 弱链接[replay]：rp_test_dispatch_profile_now
+void nvn_gpu_dispatch_profile_scope(struct rp_dispatch_profile *profile) __attribute__((weak));
+#if defined(S2A_TEST_TS_ALLOC)
+uint64_t rp_test_dispatch_profile_now(void) __attribute__((weak));
+#endif
+static void dispatch_profile(nvn_gpu_cmd c, const p_dispatch *dp, const void *rec) {
+    struct rp_dispatch_profile p = {.now = now_ns};
+#if defined(S2A_TEST_TS_ALLOC)
+    if (rp_test_dispatch_profile_now) p.now = rp_test_dispatch_profile_now;
+#endif
+    p.count[RP_DP_OTHER] = 1;
+    p.last = p.now();
+    if (nvn_gpu_dispatch_profile_scope) nvn_gpu_dispatch_profile_scope(&p);
+    rp_dispatch_profiled(c, dp, rec, &p);
+    if (nvn_gpu_dispatch_profile_scope) nvn_gpu_dispatch_profile_scope(NULL);
+    rp_dp_switch(&p, RP_DP_OTHER);
+    for (unsigned i = 0; i < RP_DP_PARTS; i++) {
+        pf_add(RP_PERF_DISP_PART_NS + i, p.ns[i]);
+        pf_add(RP_PERF_DISP_PART_COUNT + i, p.count[i]);
+    }
+}
 static uint64_t g_op_ns[64];
 void rp_exec_dump_ops(char *b, size_t n) {
     if (!n || !b) return;
@@ -1045,7 +1067,8 @@ static uint64_t exec_list(const uint8_t *p) {
                     for (int i = 0; i < 32; i++) if (rp_S.img[5][i]) o += snprintf(b + o, sizeof b - (size_t)o, " 图像%d(#%llu)", i, (unsigned long long)(rp_S.img[5][i] & 0xFFFFF));
                     for (int i = 0; i < 32; i++) if (rp_S.tex[5][i]) o += snprintf(b + o, sizeof b - (size_t)o, " 贴图%d(#%llu)", i, (unsigned long long)(rp_S.tex[5][i] & 0xFFFFF));
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "dispatch", b); }
-                rp_dispatch(g_cmd, dp, p);
+                if (tm) dispatch_profile(g_cmd, dp, p);
+                else rp_dispatch(g_cmd, dp, p);
                 break; }
             default:
                 if (!rp_state_op(h.op, a, h.size)) nvn_unimpl("op", rp_op_name(h.op), p);

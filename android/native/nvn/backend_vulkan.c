@@ -93,7 +93,16 @@ static uint32_t pd_get(VkCommandBuffer cb) { const int i = pd_slot(cb); return i
 //   D24 回读、解排、冷路径守卫）不经回放核心，照记、由 pd 兜底。nvn_gpu_dispatch 调 vkCmdDispatch* 期间置位，包装（dq_pd_kind）见到就不记。
 static _Thread_local int g_pd_replay_dispatch;
 static void pd_clear(VkCommandBuffer cb) { const int i = pd_slot(cb); if (i >= 0) atomic_store_explicit(&g_pd[i].pending, 0u, memory_order_release); }
-#include "nvn_vk_dq.inc"   // 两级回放：从这里往下 vkCmd* 等名字走它的包装（调试开关 nvk_dq，缺省开）
+#include "rp_dispatch_profile.h"
+static _Thread_local struct rp_dispatch_profile *g_dispatch_profile;
+
+void nvn_gpu_dispatch_profile_scope(struct rp_dispatch_profile *profile) {
+    g_dispatch_profile = profile;
+}
+
+#define NVK_DISPATCH_PROFILE g_dispatch_profile
+#include "nvn_vk_dq.inc"   // 两级回放：以下 vkCmd* 走命令录制包装
+#undef NVK_DISPATCH_PROFILE
 // 宿主后端夹具可能不链回放布局；缺来源时能力关闭并明确报原因。
 // 弱链接[androiddraw]：nvn_deswizzle_geom
 // 弱链接[androiddraw]：nvn_deswizzle
@@ -7698,6 +7707,8 @@ static int bind_descriptor_groups(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_
     }
     if (!dirty && !ds->dyn_dirty && p->texel_binds < 0) return 1;
     const uint8_t dynd = ds->dyn_dirty;   // 只有动态 UBO 偏移变了：不重写组，下面只用新偏移重绑
+    struct rp_dispatch_profile *profile = compute ? g_dispatch_profile : NULL;
+    RP_DP_SCOPE(build, profile, RP_DP_DESC_BUILD);
     const int tm = g_draw_tm; const uint64_t t0 = tm ? now_ns() : 0;   // 诊断：这四步各用多久（nvk_gputime 开着才计）
     // 描述符组备忘（nvk_desc_memo，缺省开，0 = 关；照 d2r-mobile 安卓笔记 perf-round2 发现 4）：
     // 同一段里内容完全相同的组（同一布局、每条描述符的绑定号 / 类型 / 资源都相同）直接用上次写好的那一组，不再分配、不再写。
@@ -7869,6 +7880,8 @@ static int bind_descriptor_groups(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_
             nw = keep;
         }
     }
+    rp_dp_end(&build);
+    RP_DP_SCOPE(update, nw || (pool_dirty & ~hit) ? profile : NULL, RP_DP_DESC_UPDATE);
     const uint64_t t2 = tm ? now_ns() : 0;
     if (nw) { OC(OC_DWRITE); vkUpdateDescriptorSets(g.d, nw, wr, 0, NULL); }
     if (pool_dirty & ~hit) {   // 命中的整池组已经写好，只写这一笔新建的；回收的组里整池内容已就绪的（valid_mask）也不用写
@@ -7879,8 +7892,10 @@ static int bind_descriptor_groups(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_
         if (rec_mask && plan.n && !prs_apply(c, &plan, rec_mask, uidx)) return 0;   // 反馈快照的补丁
     }
     const uint64_t t3 = tm ? now_ns() : 0;
+    rp_dp_end(&update);
     ds->dirty = 0; ds->dyn_dirty = 0;
     if (dirty || dynd) {
+        RP_DP_SCOPE(bind, profile, RP_DP_DESC_BIND);
         // Pool and feedback paths can patch descriptor contents. Keep their binding
         // and invalidation behavior, along with that of compute and texel views.
         const int track = !compute && p->nset > 1 && !pool_mask &&

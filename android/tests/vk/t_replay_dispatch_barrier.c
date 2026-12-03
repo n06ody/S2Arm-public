@@ -131,6 +131,19 @@ static int bar_before(int nth,int skip_t){
  return (int)(ev[d].bar-(j>=0?ev[j].bar:0));
 }
 void nvn_gpu_vk_test_xfer_barrier(int on) __attribute__((weak));   // 修前的树里没有这个钩子：none-nobar 臂只在修后跑
+void nvn_gpu_dispatch_profile_scope(struct rp_dispatch_profile *profile);
+
+static uint64_t profile_tick;
+static uint64_t profile_now(void) { return ++profile_tick; }
+
+static void dispatch_timed(nvn_gpu_cmd cmd, const p_dispatch *dp, struct rp_dispatch_profile *p) {
+    p->last = p->now();
+    nvn_gpu_dispatch_profile_scope(p);
+    rp_dispatch_profiled(cmd, dp, NULL, p);
+    nvn_gpu_dispatch_profile_scope(NULL);
+    rp_dp_switch(p, RP_DP_OTHER);
+}
+
 int main(int argc,char **argv){
  if(argc!=3){return 2;}
  const char *arm=argv[2];
@@ -153,13 +166,25 @@ int main(int argc,char **argv){
  nvn_gpu_buf mirror=NULL;uint64_t off=0;REQUIRE(rp_buf_resolve(active,(uint64_t)(uintptr_t)guest,512,&mirror,&off));   // 镜像句柄：派发绑的是同一份（本段第一次同步：直接写进镜像）
  if(untracked){rp_write_note((uint64_t)(uintptr_t)guest,sizeof init);}   // resync：回放自己按序改了这几页（内容同原值）→ 派发的解析要重同步一次
  p_dispatch dp={0};dp.x=dp.y=dp.z=1;
- if(!untracked){rp_dispatch(active,&dp,NULL);}     // 预派发：吃掉开段那道屏障，只量被测的那一段（它写的后半段读回前会被覆盖）；
+ struct rp_dispatch_profile profile={.now=profile_now};
+ if(!untracked){dispatch_timed(active,&dp,&profile);}     // 预派发：吃掉开段那道屏障，只量被测的那一段（它写的后半段读回前会被覆盖）；
                                                    // resync 不预派发：预派发会登记 GPU 写，被测那次重同步就绕开了被读的区间
  if(!untracked){nvn_gpu_buf_write(active,mirror,off,init,sizeof init);}   // 被测的传输写（resync 臂由派发自己的解析录）
  if(xseg){GPU(nvn_gpu_cmd_commit(active,1,done,NULL,&err));GPU(nvn_gpu_cmd_begin(NULL,&active,&err));}
  if(game){rp_pass_barrier(NVN_BARRIER_ORDER_PRIMITIVES_BIT|NVN_BARRIER_INVALIDATE_SHADER_BIT);}   // 游戏的 OP_BARRIER
- rp_dispatch(active,&dp,NULL);   // 被测的派发：读传输写的
- if(dd){rp_dispatch(active,&dp,NULL);}     // dd：紧跟着再派发一次，中间没有传输
+ dispatch_timed(active,&dp,&profile);   // 被测的派发：读传输写的
+ if(dd){dispatch_timed(active,&dp,&profile);}     // dd：紧跟着再派发一次，中间没有传输
+ const unsigned dispatches = untracked ? 1 : dd ? 3 : 2;
+ REQUIRE(profile.count[RP_DP_MIRROR]==dispatches && profile.count[RP_DP_WRITE]==dispatches);
+ REQUIRE(profile.count[RP_DP_DESC_BUILD]>0 && profile.count[RP_DP_DESC_UPDATE]>0 && profile.count[RP_DP_DESC_BIND]>0);
+ REQUIRE((profile.count[RP_DP_DQ_PUSH]>0)==(dq_mode==1));
+ uint64_t exclusive=0;
+ for(unsigned i=0;i<RP_DP_PARTS;i++)exclusive+=profile.ns[i];
+ REQUIRE(exclusive==profile_tick-dispatches);
+ printf("dispatch profile dq=%d dispatches=%u build/update/bind=%llu/%llu/%llu push=%llu drain=%llu\n",
+        dq_mode,dispatches,(unsigned long long)profile.count[RP_DP_DESC_BUILD],
+        (unsigned long long)profile.count[RP_DP_DESC_UPDATE],(unsigned long long)profile.count[RP_DP_DESC_BIND],
+        (unsigned long long)profile.count[RP_DP_DQ_PUSH],(unsigned long long)profile.count[RP_DP_DQ_DRAIN]);
  REQUIRE(nvn_unimpl_kinds()==0);
  const uint64_t sig=xseg?2:1;
  GPU(nvn_gpu_cmd_commit(active,sig,done,NULL,&err));GPU(nvn_gpu_fence_wait(sig,5000000000ull,&err));

@@ -87,7 +87,17 @@ static int g_ubo_split_flag = -1, g_count_scalar, g_scalar_lookup[2];
 static void (*g_prebind_observe_draw)(void);
 void rp_test_scalar_lookup(int sampler) { if (g_count_scalar) g_scalar_lookup[sampler]++; }
 #endif
+#if defined(S2A_TEST_TS_ALLOC)
+static int g_flag_dispatch_profile;
+static uint64_t g_dispatch_profile_clocks;
+static struct rp_dispatch_profile *g_test_dispatch_profile;
+uint64_t rp_test_dispatch_profile_now(void) { return 10 * ++g_dispatch_profile_clocks; }
+void nvn_gpu_dispatch_profile_scope(struct rp_dispatch_profile *profile) { g_test_dispatch_profile = profile; }
+#endif
 int nvn_plat_flag(const char *name, int dflt) {
+#if defined(S2A_TEST_TS_ALLOC)
+    if (!strcmp(name, "nvk_exec_tm")) return g_flag_dispatch_profile;
+#endif
     if (!strcmp(name, "nvk_longframe_detail")) return g_longframe_detail;
     if (!strcmp(name, "nvk_bindless_inc_sync")) return g_flag_bindless_inc < 0 ? dflt : g_flag_bindless_inc;
 #ifdef S2A_TEST_TREG_SCRUB
@@ -672,7 +682,15 @@ static void probe_driver_reservation(const nvn_gpu_buf_copy *region) {
 }
 void nvn_gpu_copy_bufs_uniform(nvn_gpu_cmd c, const nvn_gpu_buf_copy *v, uint32_t n, uint32_t stages) { (void)c; g_ncopyv++; g_copyv_stages |= stages;
     for (uint32_t i = 0; i < n; i++) { CHECK(v[i].bytes == 4); probe_driver_reservation(&v[i]); if (g_nc4 < 64) { g_c4[g_nc4].s = v[i].src; g_c4[g_nc4].soff = v[i].soff; g_c4[g_nc4].d = v[i].dst; g_c4[g_nc4].doff = v[i].doff; g_c4[g_nc4].at_draw = g_ndd; g_nc4++; } g_ncopy4++; } }
-void nvn_gpu_dispatch(nvn_gpu_cmd c, nvn_gpu_pipe cp, uint32_t x, uint32_t y, uint32_t z, nvn_gpu_buf ind, uint64_t ind_off) { (void)c; g_disp_ind = ind; g_disp_off = ind_off; g_ndisp++; g_disp[0] = x; g_disp[1] = y; g_disp[2] = z; g_disp_pipe = cp; }
+void nvn_gpu_dispatch(nvn_gpu_cmd c, nvn_gpu_pipe cp, uint32_t x, uint32_t y, uint32_t z, nvn_gpu_buf ind, uint64_t ind_off) { (void)c; g_disp_ind = ind; g_disp_off = ind_off; g_ndisp++; g_disp[0] = x; g_disp[1] = y; g_disp[2] = z; g_disp_pipe = cp;
+#if defined(S2A_TEST_TS_ALLOC)
+    if (g_test_dispatch_profile) {
+        // 替身模拟后端绑组时顺带发布一条录制命令，检测外层扣掉子段。
+        RP_DP_SCOPE(desc, g_test_dispatch_profile, RP_DP_DESC_BIND);
+        { RP_DP_SCOPE(push, g_test_dispatch_profile, RP_DP_DQ_PUSH); }
+    }
+#endif
+}
 void nvn_gpu_set_dyn(nvn_gpu_cmd c, const nvn_gpu_dyn *d) { (void)c; g_set_dyns++; g_last_dyn = *d; }
 void nvn_gpu_set_vbuf(nvn_gpu_cmd c, uint32_t stream, nvn_gpu_buf b, uint64_t off) { (void)c; if (g_order_active && stream == 0) { g_order_vbuf = b; g_order_voff = off; } if (g_nvb < 4) { g_vb[g_nvb].stream = stream; g_vb[g_nvb].off = off; } g_nvb++; }
 static int g_bind_calls[5];   // 图形各阶段各发了几次绑定
@@ -6801,6 +6819,48 @@ static void t_compute_sources(void) {
     g_buf_cpu_fake = NULL; nvn_be_pool_del(g_pmem);
 }
 
+#if defined(S2A_TEST_TS_ALLOC)
+static void t_dispatch_profile(int on) {
+    pass_fresh();
+    g_flag_dispatch_profile = on;
+    g_dispatch_profile_clocks = 0;
+    g_cresolve_rc = g_ndisp = 0;
+    const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+    memset(g_pmem, 0, sizeof g_pmem);
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    memset(&g_cprog, 0, sizeof g_cprog);
+    g_cprog.is_compute = 1;
+    g_cprog.sh[0] = &g_fsh[0];
+    g_cprog.nent[0] = 1;
+    g_cprog.ent[0][0] = (nvn_gpu_layout_ent){
+        .cls = NVN_GPU_RES_SSBO, .src_kind = NVN_RB_UBOP, .access = NVN_GPU_ACC_RW
+    };
+    stream s = {0};
+    p_bind_buf *ub = put(&s, OP_BIND_UBO, sizeof *ub);
+    ub->stage = 5; ub->addr = base; ub->size = 32;
+    put_dispatch1(&s);
+    end(&s); submit1(&s);
+    uint64_t pf[RP_PERF_N], sum = 0;
+    rp_perf_take(pf);
+    CHECK(g_ndisp == 1);
+    CHECK(g_test_dispatch_profile == NULL);
+    CHECK(pf[RP_PERF_DISP_PART_COUNT + RP_DP_OTHER] == (unsigned)on);
+    CHECK(pf[RP_PERF_DISP_PART_COUNT + RP_DP_MIRROR] == (unsigned)on);
+    CHECK(pf[RP_PERF_DISP_PART_COUNT + RP_DP_WRITE] == (unsigned)on);
+    CHECK(pf[RP_PERF_DISP_PART_COUNT + RP_DP_DESC_BIND] == (unsigned)on);
+    CHECK(pf[RP_PERF_DISP_PART_COUNT + RP_DP_DQ_PUSH] == (unsigned)on);
+    CHECK(pf[RP_PERF_DISP_PART_NS + RP_DP_DESC_BIND] == (on ? 20 : 0));
+    CHECK(pf[RP_PERF_DISP_PART_NS + RP_DP_DQ_PUSH] == (on ? 10 : 0));
+    for (unsigned i = 0; i < RP_DP_PARTS; i++) sum += pf[RP_PERF_DISP_PART_NS + i];
+    CHECK(sum == (on ? (g_dispatch_profile_clocks - 1) * 10 : 0));
+    CHECK((g_dispatch_profile_clocks != 0) == on);
+    printf("dispatch profile: on=%d clocks=%llu exclusive=%llu ns dispatches=%d\n", on,
+           (unsigned long long)g_dispatch_profile_clocks, (unsigned long long)sum, g_ndisp);
+    fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_pool_del(g_pmem);
+}
+#endif
+
 // 共享内存溢出缓冲（NVN_RB_SPILL，同 iOS SpillFix）：每次派发按真正的组数 × 每组字节从暂存区分一片绑上。
 //   直接派发 4×2×1 组 × 1024 = 8192 字节；间接派发读游戏内存里的组数 3×1×2 → 6144 字节；
 //   间接参数还有待落地的 GPU 写：读不到实值，报名跳过、不派发（不猜上限）；超过 512 MiB 报名跳过。
@@ -9408,6 +9468,13 @@ static void t_ubo_dirty_split(int split, int indirect) {
 
 #endif
 int main(int argc, char **argv) {
+#if defined(S2A_TEST_TS_ALLOC)
+    if (argc == 2 && (!strcmp(argv[1], "--dispatch-profile") || !strcmp(argv[1], "--dispatch-profile-off"))) {
+        t_dispatch_profile(!strcmp(argv[1], "--dispatch-profile"));
+        printf("dispatch profile: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
+#endif
 #ifdef S2A_TEST_DRAW_LAYOUT
     if (argc > 1 && !strcmp(argv[1], "--draw-layout")) {
         t_draw_layout(1);

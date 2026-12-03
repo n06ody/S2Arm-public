@@ -371,6 +371,19 @@ static uint64_t present_impl(const tex_t *t, double period_s, const int crop[4],
                            pf[RP_PERF_DISP_N] ? (double)pf[RP_PERF_DISP_ENTS] / (double)pf[RP_PERF_DISP_N] : 0.0, (double)pf[RP_PERF_SETRT_N] / f,
                            (double)pf[RP_PERF_SETRT_END_NS] / 1e6 / f, (double)pf[RP_PERF_PASSEND_N] / f);
                   nvn_plat_log(NVN_PLAT_LOG_INFO, "present", lb); }
+                if (pf[RP_PERF_DISP_PART_COUNT + RP_DP_OTHER]) {
+                    static const char *const names[RP_DP_PARTS] = {
+                        "other", "mirror", "write_note", "desc_build", "desc_update", "desc_bind", "dq_push", "dq_drain"
+                    };
+                    char disp[640];
+                    size_t n = (size_t)snprintf(disp, sizeof disp, "[dispatch-profile] frames=%llu ns/count",
+                                                (unsigned long long)f);
+                    for (unsigned i = 0; i < RP_DP_PARTS && n < sizeof disp; i++)
+                        n += (size_t)snprintf(disp + n, sizeof disp - n, " %s=%llu/%llu", names[i],
+                                              (unsigned long long)pf[RP_PERF_DISP_PART_NS + i],
+                                              (unsigned long long)pf[RP_PERF_DISP_PART_COUNT + i]);
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "present", disp);
+                }
                 nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b);
                 {   // 抽样说明（另起一行、不改原有各行的格式）：绘制各步 / 开通道细分 / 贴图解析的等锁与持锁三处按计时过的帧数求每帧值（#1103）
                     char tb[260]; snprintf(tb, sizeof tb, "分时（计时抽样）：每 %u 帧完整计 1 帧，本窗口计了 %llu 帧；绘制各步、开通道细分、贴图解析的等锁与持锁按计时的帧数求每帧毫秒（nvk_tm_full=1 每帧都计）",

@@ -1,5 +1,6 @@
 // 回放核心内部接口（核心各文件之间用；前端只认 nvn_mtl.h / nvn_obj.h 里的 nvn_be_*）。
 #pragma once
+#include "rp_dispatch_profile.h"
 #include <stdint.h>
 #include "nvn_obj.h"
 #include "nvn_backend.h"
@@ -164,7 +165,8 @@ enum { RP_PERF_SUBMIT_NS, RP_PERF_COMMIT_NS, RP_PERF_SUBS, RP_PERF_WAIT_NS, RP_P
        RP_PERF_DISP_TOT_NS, RP_PERF_DISP_FLUSH_NS,    // 派发一次的总耗时、其中 rp_pass_flush（收通道 + 落地挂起清除）占多少
        RP_PERF_DISP_BIND_NS,                          // 派发里取管线 + 发绑定 + 交后端那一段（总耗时减去它和 flush 就是入口取资源循环）
        RP_PERF_DISP_RESOLVE_NS, RP_PERF_DISP_ENTS,    // 派发入口取资源循环的耗时与它扫过的布局项数（判每次 130 微秒花在哪）
-       RP_PERF_DISP_IND_NS, RP_PERF_DISP_SHADER_NS,   // 派发里间接携程缓冲解析 / 取计算程序各占多少
+       RP_PERF_DISP_PART_NS, RP_PERF_DISP_PART_COUNT = RP_PERF_DISP_PART_NS + RP_DP_PARTS,
+       RP_PERF_DISP_IND_NS = RP_PERF_DISP_PART_COUNT + RP_DP_PARTS, RP_PERF_DISP_SHADER_NS,   // 派发里间接携程缓冲解析 / 取计算程序各占多少
        RP_PERF_SETRT_N, RP_PERF_SETRT_END_NS,         // 换目标次数、其中收通道（rp_pass_end）用了多久
        RP_PERF_PASSEND_N,                             // 收通道次数（含换目标、通道中途的清除、提交收尾）
        RP_PERF_BIND_NS, RP_PERF_BIND_REBUILD_N,       // 发绑定总耗时、整组重建的次数（分 B1 快路与重建两块看）
@@ -258,6 +260,8 @@ int rp_occl_want(void);                 // 开通道时：要不要声明遮挡�
 void rp_occl_pass_opened(int declared); void rp_occl_pass_closed(void);
 void rp_occl_pause(nvn_gpu_cmd c);      // 通道里按矩形清之前
 void rp_occl_draw(nvn_gpu_cmd c);       // 每笔绘制之前
+struct rp_dispatch_profile;
+void rp_dispatch_profiled(nvn_gpu_cmd c, const p_dispatch *dp, const void *rec, struct rp_dispatch_profile *profile);
 void rp_dispatch(nvn_gpu_cmd c, const p_dispatch *dp, const void *rec);   // 计算派发（rp_draw.c）
 int rp_post_gpu_write_typed(uint64_t addr, uint64_t len, unsigned writer);
 int rp_post_gpu_write(uint64_t addr, uint64_t len);                       // 登记单段；1 = 登记成功，段完成后回写
