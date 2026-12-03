@@ -22,6 +22,91 @@ static uint64_t fence_signal;
 static int g_skip_for_neg;
 static int g_wrong_packed_channels;
 
+// Record the attachment description of the actual render pass begun by a copy.
+static int check_copy_loads;
+static struct { VkRenderPass pass; VkAttachmentLoadOp load, stencil_load; } observed_pass[256];
+static unsigned observed_count, begin_count;
+static VkAttachmentLoadOp last_load, last_stencil_load;
+static pthread_mutex_t trace_mu = PTHREAD_MUTEX_INITIALIZER;
+
+extern void nvn_gpu_vk_test_copy_pass_drain(void);
+
+extern __typeof__(vkCreateRenderPass) __real_vkCreateRenderPass;
+VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateRenderPass(VkDevice device, const VkRenderPassCreateInfo *ci,
+        const VkAllocationCallbacks *allocator, VkRenderPass *out) {
+    VkResult result = __real_vkCreateRenderPass(device, ci, allocator, out);
+    if (check_copy_loads && result == VK_SUCCESS && ci->attachmentCount == 1) {
+        pthread_mutex_lock(&trace_mu);
+        unsigned i = 0;
+        while (i < observed_count && observed_pass[i].pass != *out) i++;
+        if (i == sizeof observed_pass / sizeof *observed_pass) abort();
+        observed_pass[i].pass = *out;
+        observed_pass[i].load = ci->pAttachments[0].loadOp;
+        observed_pass[i].stencil_load = ci->pAttachments[0].stencilLoadOp;
+        if (i == observed_count) observed_count++;
+        pthread_mutex_unlock(&trace_mu);
+    }
+    return result;
+}
+
+static PFN_vkCmdBeginRenderPass driver_begin_pass;
+static VKAPI_ATTR void VKAPI_CALL trace_begin_pass(VkCommandBuffer cmd, const VkRenderPassBeginInfo *bi,
+                                                       VkSubpassContents contents) {
+    if (check_copy_loads) {
+        pthread_mutex_lock(&trace_mu);
+        last_load = last_stencil_load = VK_ATTACHMENT_LOAD_OP_MAX_ENUM;
+        for (unsigned i = 0; i < observed_count; i++) {
+            if (observed_pass[i].pass != bi->renderPass) continue;
+            last_load = observed_pass[i].load;
+            last_stencil_load = observed_pass[i].stencil_load;
+            break;
+        }
+        begin_count++;
+        pthread_mutex_unlock(&trace_mu);
+    }
+    driver_begin_pass(cmd, bi, contents);
+}
+
+// DQ resolves command-buffer entry points through the device dispatch table even
+// with threaded recording off. Forward to the same validated device entry point.
+extern __typeof__(vkGetDeviceProcAddr) __real_vkGetDeviceProcAddr;
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice device, const char *name) {
+    PFN_vkVoidFunction fn = __real_vkGetDeviceProcAddr(device, name);
+    if (check_copy_loads && fn && !strcmp(name, "vkCmdBeginRenderPass")) {
+        driver_begin_pass = (PFN_vkCmdBeginRenderPass)fn;
+        return (PFN_vkVoidFunction)trace_begin_pass;
+    }
+    return fn;
+}
+
+static unsigned before_copy(void) {
+    if (check_copy_loads) nvn_gpu_vk_test_copy_pass_drain();
+    return check_copy_loads ? begin_count : 0;
+}
+
+static void check_copy_pass(const char *label, unsigned before, int has_pass, int full, int stencil) {
+    nvn_gpu_vk_test_copy_pass_drain();
+    const VkAttachmentLoadOp want = full ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
+    printf("COPY-LOAD %s whole=%d passes=%u load=%d stencil=%d expected=%d\n", label, full,
+           begin_count - before, has_pass ? (int)last_load : -1, stencil ? (int)last_stencil_load : -1,
+           has_pass ? (int)want : -1);
+    CHECK(begin_count - before == (unsigned)has_pass && (!has_pass || last_load == want) &&
+          (!stencil || last_stencil_load == want),
+          "%s attachment load: passes=%u actual=%d stencil=%d expected=%d", label, begin_count - before,
+          (int)last_load, (int)last_stencil_load, (int)want);
+}
+
+static void trace_depth_stencil_blit(nvn_gpu_cmd cmd, nvn_gpu_view src, const NVNcopyRegion *sr,
+                                     nvn_gpu_view dst, const NVNcopyRegion *dr, int full) {
+    const unsigned before = before_copy();
+    nvn_gpu_blit(cmd, src, sr, dst, dr, 0);
+    check_copy_pass("depth-stencil", before, 1, full, 1);
+}
+
+#define GPU(call) CHECK(OK(call), "depth/stencil fixture: %s", err.why)
+#include "depth_blit_test.h"
+#undef GPU
+
 extern __typeof__(vkCreateImageView) __real_vkCreateImageView;
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateImageView(VkDevice device, const VkImageViewCreateInfo *info,
                                                         const VkAllocationCallbacks *allocator, VkImageView *out) {
@@ -96,7 +181,10 @@ static void do_downsample(const tex_t *src, const tex_t *dst) {
     op.flags = (int32_t)DM_COPY_RESOLVE;
     op.sr = (NVNcopyRegion){0, 0, 0, src->d.width, src->d.height, 1};
     op.dr = (NVNcopyRegion){0, 0, 0, dst->d.width, dst->d.height, 1};
+    const unsigned before = before_copy();
     rp_op_copy_t2t(active, &op, &op);
+    if (check_copy_loads && src->d.format == NVN_FORMAT_DEPTH32F && src->d.samples == 4)
+        check_copy_pass("D32F sample0", before, 1, 1, 0);
 }
 
 static void readback_tex(const tex_t *t, nvn_gpu_buf out, uint64_t row_bytes, uint64_t image_bytes) {
@@ -207,7 +295,9 @@ static void test_packed16_blit(void) {
         const int native = i == SOURCE_COUNT + 2;
         const int linear = i == SOURCE_COUNT + 1;
         const int mirror = i == SOURCE_COUNT;
-        const unsigned side = (linear || mirror) ? 4 : 2;
+        const int whole = check_copy_loads && i == 0;
+        const unsigned side = whole ? EDGE : (linear || mirror) ? 4 : 2;
+        const unsigned origin = whole ? 0 : 1;
         const unsigned source = i < SOURCE_COUNT ? i : 0;
         const char *name = native ? "native-BGRA8" : linear ? "linear" : mirror ? "nearest-mirror" : packed_sources[source].name;
         tex_t src = make_guest_tex(26 + i * 2, native ? NVN_FORMAT_BGRA8 : packed_sources[source].format, 2, 2, 1);
@@ -239,10 +329,12 @@ static void test_packed16_blit(void) {
         clear_color_rt(&dst, sentinel[0] / 255.0f, sentinel[1] / 255.0f,
                        sentinel[2] / 255.0f, sentinel[3] / 255.0f);
         const p_copy_t2t op = {
-            .src = &src, .dst = &dst, .sr = {0, 0, 0, 2, 2, 1}, .dr = {1, 1, 0, side, side, 1},
+            .src = &src, .dst = &dst, .sr = {0, 0, 0, 2, 2, 1}, .dr = {origin, origin, 0, side, side, 1},
             .flags = linear ? NVN_COPY_FLAGS_LINEAR_FILTER_BIT : mirror ? NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT : 0,
         };
+        const unsigned before = before_copy();
         rp_op_copy_t2t(active, &op, &op);
+        if (check_copy_loads) check_copy_pass(name, before, !native, whole, 0);
         nvn_gpu_buf rb = make_buf(EDGE * EDGE * 4, NVN_GPU_MEM_SHARED, NULL);
         if (!rb) break;
         readback_tex(&dst, rb, EDGE * 4, EDGE * EDGE * 4);
@@ -257,11 +349,11 @@ static void test_packed16_blit(void) {
         unsigned inside_bad = 0, outside_bad = 0;
         for (unsigned y = 0; y < EDGE; y++) for (unsigned x = 0; x < EDGE; x++) {
             const uint8_t *p = pixels + (y * EDGE + x) * 4;
-            if (x < 1 || x > side || y < 1 || y > side) {
+            if (x < origin || x >= origin + side || y < origin || y >= origin + side) {
                 outside_bad += memcmp(p, sentinel, sizeof sentinel) != 0;
                 continue;
             }
-            const unsigned sx = (x - 1) * 2 / side, sy = (y - 1) * 2 / side;
+            const unsigned sx = (x - origin) * 2 / side, sy = (y - origin) * 2 / side;
             const unsigned quadrant = sx + 2 * sy;
             unsigned bad = 0;
             for (unsigned channel = 0; channel < 4; channel++) {
@@ -502,10 +594,11 @@ static void test_unsupported_rejects(void) {
 }
 
 int main(int argc, char **argv) {
+    check_copy_loads = argc == 3 && !strcmp(argv[2], "--copy-loads");
     g_wrong_packed_channels = argc == 3 && !strcmp(argv[2], "--negative-packed16");
     const int packed_only = g_wrong_packed_channels || (argc == 3 && !strcmp(argv[2], "--packed16-only"));
     if (argc == 3 && !strcmp(argv[2], "--negative")) g_skip_for_neg = 1;
-    else if (argc != 2 && !packed_only) return 64;
+    else if (argc != 2 && !packed_only && !check_copy_loads) return 64;
 
     char why[256] = {0};
     if (s2a_vk_device_create(&g_dev, why, sizeof why)) { fprintf(stderr, "device: %s\n", why); return 2; }
@@ -517,10 +610,11 @@ int main(int argc, char **argv) {
     if (!packed_only) {
         test_1x_color_format_convert();
         test_msaa_depth_resolve(argv[1]);
-        if (!g_skip_for_neg) test_unsupported_rejects();
+        if (!g_skip_for_neg && !check_copy_loads) test_unsupported_rejects();
         commit_and_wait();
     }
     if (!g_skip_for_neg) test_packed16_blit();
+    if (check_copy_loads) test_depth_blit(trace_depth_stencil_blit);
     if (active) nvn_gpu_cmd_abort(active);
     active = NULL;
 

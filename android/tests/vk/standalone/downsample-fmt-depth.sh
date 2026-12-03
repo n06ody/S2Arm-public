@@ -28,8 +28,8 @@ src=(
     android/native/capprobe/capprobe_host.c
 )
 cc -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
-    -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 \
-    "${inc[@]}" "${src[@]/#/$repo/}" -Wl,--wrap=vkCreateImageView -Wl,--gc-sections -lvulkan -lpthread -lm -o "$out/test"
+    -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_COPY_LOAD_TEST=1 \
+    "${inc[@]}" "${src[@]/#/$repo/}" -Wl,--wrap=vkCreateRenderPass -Wl,--wrap=vkGetDeviceProcAddr -Wl,--wrap=vkCreateImageView -Wl,--gc-sections -lvulkan -lpthread -lm -o "$out/test"
 
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR"
 export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
@@ -85,3 +85,12 @@ echo '【负对照开始】'
 grep -E '1x RGBA8->BGRA8 downsample mismatch=|D32F 4x->1x sample0 depth resolve mismatch=' "$neg"
 echo '【负对照结束】'
 echo '【绿】Downsample 1x 换格式 blit、D32F/D16/D24 MSAA->1x sample0 深度 resolve、角裁切 MSAA 与负控全通，Vulkan 校验 0 条'
+
+for dq in 0 1; do
+    copy_log="$out/copy-load-dq$dq.log"
+    if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; else unset S2A_TEST_NVK_DQ; fi
+    timeout 120 "$out/test" "$out" --copy-loads > "$copy_log" 2>&1 || { cat "$copy_log"; exit 1; }
+    no_validation_errors "$copy_log" || { cat "$copy_log"; exit 1; }
+    grep '^COPY-LOAD' "$copy_log"
+    grep '^PASS: depth-stencil nearest blit' "$copy_log"
+done

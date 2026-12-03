@@ -149,7 +149,11 @@ static void depth_blit(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *sv, const
     vkUpdateDescriptorSets(g.d, 2, writes, 0, NULL);
     full_barrier(c); image_barrier(c, s, VK_IMAGE_LAYOUT_GENERAL); cmd_ref(c, sv, REF_VIEW);
     nvn_gpu_pass_desc pass = {0}; pass.w = d->w >> dv->base_level; pass.h = d->h >> dv->base_level; if (!pass.w) pass.w = 1; if (!pass.h) pass.h = 1; pass.layers = 1;
-    pass.depth.view = pass.stencil.view = dv; pass.depth.load = pass.stencil.load = NVN_GPU_LOAD_LOAD; pass.depth.store = pass.stencil.store = NVN_GPU_STORE_STORE;
+    // 第一笔覆写深度并清零模板八位，随后的八笔分别重建源值的各位。
+    pass.depth.view = pass.stencil.view = dv;
+    pass.depth.load = pass.stencil.load = s->image != d->image
+        ? copy_attachment_load(&pass, dof.x, dof.y, de.width, de.height) : NVN_GPU_LOAD_LOAD;
+    pass.depth.store = pass.stencil.store = NVN_GPU_STORE_STORE;
     nvn_gpu_pass_begin(c, &pass); if (!rc_is(c->sticky, NVN_GPU_OK)) return;
     VkViewport vp = {(float)dr->xoffset, (float)dr->yoffset, (float)dr->width, (float)dr->height, 0, 1};
     VkRect2D sc = {{dr->xoffset, dr->yoffset}, {(uint32_t)dr->width, (uint32_t)dr->height}};
@@ -266,7 +270,9 @@ static void depth_resolve_msaa(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *s
     full_barrier(c); image_barrier(c, s, VK_IMAGE_LAYOUT_GENERAL); cmd_ref(c, sv, REF_VIEW);
     nvn_gpu_pass_desc pass = {0};
     pass.w = d->w >> dv->base_level; pass.h = d->h >> dv->base_level; if (!pass.w) pass.w = 1; if (!pass.h) pass.h = 1; pass.layers = 1;
-    pass.depth.view = dv; pass.depth.load = NVN_GPU_LOAD_LOAD; pass.depth.store = NVN_GPU_STORE_STORE;
+    pass.depth.view = dv;
+    pass.depth.load = copy_attachment_load(&pass, dof.x, dof.y, de.width, de.height);
+    pass.depth.store = NVN_GPU_STORE_STORE;
     nvn_gpu_pass_begin(c, &pass); if (!rc_is(c->sticky, NVN_GPU_OK)) return;
     VkViewport vp = {(float)dr->xoffset, (float)dr->yoffset, (float)dr->width, (float)dr->height, 0, 1};
     VkRect2D sc = {{dr->xoffset, dr->yoffset}, {(uint32_t)dr->width, (uint32_t)dr->height}};

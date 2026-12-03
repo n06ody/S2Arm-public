@@ -182,7 +182,7 @@ static void run_null_storage(struct s2a_vk_device *d,const char *dir) {
  rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);nvn_gpu_buf_release(rb,NULL,NULL);GPU(nvn_gpu_close(5000000000ull,&err));
  puts("null-storage: valid unbound slot draws 4096 green pixels; 64 KiB endpoints zero; 32 sentinel bytes preserved");
 }
-#define CHECK REQUIRE
+#define CHECK(cond, ...) REQUIRE(cond)
 #include "depth_blit_test.h"
 // Warm replay state is restored after the depth/stencil helper overwrites physical GPU state.
 static void run_depth_state_restore(struct s2a_vk_device *d,const char *dir) {
@@ -219,7 +219,7 @@ static void run_depth_state_restore(struct s2a_vk_device *d,const char *dir) {
 }
 static void run_depth_copy(struct s2a_vk_device *d) {
  nvn_gpu_open_desc od={0};od.host_device=d;od.app_label="real-depth-copy";GPU(nvn_gpu_open(&od,&err));
- test_depth_blit();GPU(nvn_gpu_close(5000000000ull,&err));
+ test_depth_blit(NULL);GPU(nvn_gpu_close(5000000000ull,&err));
 }
 // Independent oracle: StateUpdater flips API winding when queue flip is off,
 // EnumConversion inverts GAL for Vulkan, and C80 defines the viewport sign.

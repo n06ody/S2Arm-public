@@ -252,10 +252,11 @@ static void packed16_blit_draw(struct nvn_gpu_cmd_s *c, nvn_gpu_view sv, nvn_gpu
     nvn_gpu_pass_desc pass = {.w = d->w >> dv->base_level, .h = d->h >> dv->base_level, .layers = 1, .ncolor = 1};
     if (!pass.w) pass.w = 1;
     if (!pass.h) pass.h = 1;
-    pass.color[0] = (nvn_gpu_att){.view = target, .load = NVN_GPU_LOAD_LOAD, .store = NVN_GPU_STORE_STORE};
     const float sw = fmaxf(s->w >> sv->base_level, 1.0f);
     const float sh = fmaxf(s->h >> sv->base_level, 1.0f);
     const VkOffset3D *src = region->srcOffsets, *dst = region->dstOffsets;
+    const uint8_t load = copy_attachment_load(&pass, dst[0].x, dst[0].y, dst[1].x - dst[0].x, dst[1].y - dst[0].y);
+    pass.color[0] = (nvn_gpu_att){.view = target, .load = load, .store = NVN_GPU_STORE_STORE};
     const nvn_gpu_draw_tex_desc draw = {
         .src = source, .samp = sampler, .color_mask = 0xf,
         .dst = {dst[0].x, dst[0].y, dst[1].x - dst[0].x, dst[1].y - dst[0].y},

@@ -9885,6 +9885,12 @@ void nvn_gpu_tex_upload(nvn_gpu_cmd ch, nvn_gpu_tex th, uint32_t level, uint32_t
 }
 
 #include "backend_vulkan_clear.inc"
+// 仅供三个固定辅助管线使用。调用者已证明覆写目标级层的全部分量。
+static uint8_t copy_attachment_load(const nvn_gpu_pass_desc *pass, int32_t x, int32_t y,
+                                    uint32_t width, uint32_t height) {
+    return !x && !y && width == pass->w && height == pass->h
+        ? NVN_GPU_LOAD_DONTCARE : NVN_GPU_LOAD_LOAD;
+}
 #include "backend_vulkan_draw_tex.inc"
 
 // 只清实际挂在当前单层通道内的整掩码附件，保留录制状态。
@@ -10925,3 +10931,7 @@ void nvn_gpu_vk_test_close_pipe_only(void) {
 }
 #endif
 #include "backend_vulkan_pool.inc"
+
+#if defined(S2A_COPY_LOAD_TEST)
+void nvn_gpu_vk_test_copy_pass_drain(void) { vk_dq_drain(); }
+#endif

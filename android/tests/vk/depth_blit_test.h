@@ -97,9 +97,11 @@ static const uint32_t depth_state_frag_spv[] = {
     0x0003003eu, 0x00000009u, 0x00000011u, 0x000100fdu, 0x00010038u,
 };
 
-static void test_depth_blit(void) {
-    for (unsigned round=0;round<4;round++) {
-        int subresource = round >= 2; const unsigned st[4] = {0, 255, 85, 170};
+static void test_depth_blit(void (*copy)(nvn_gpu_cmd, nvn_gpu_view, const NVNcopyRegion *,
+                                         nvn_gpu_view, const NVNcopyRegion *, int)) {
+    nvn_gpu_err err = {0};
+    for (unsigned round=0;round<8;round++) {
+        int whole = round >= 4, subresource = (round & 2) != 0; const unsigned st[4] = {0, 255, 85, 170};
         nvn_gpu_tex_desc td={0};td.d.target=subresource ? NVN_TEXTURE_TARGET_2D_ARRAY : NVN_TEXTURE_TARGET_2D;
         td.d.format=(round & 1) ? NVN_FORMAT_DEPTH32F_STENCIL8 : NVN_FORMAT_DEPTH24_STENCIL8;
         td.d.width=td.d.height=subresource ? 8 : 4;td.d.depth=subresource ? 3 : 1;td.d.samples=1;td.d.levels=subresource ? 2 : 1;
@@ -122,7 +124,9 @@ static void test_depth_blit(void) {
         nvn_gpu_pass_end(cmd);
         pass.depth.view=pass.stencil.view=dv;pass.clear_depth=.9375f;pass.clear_stencil=0xa5;
         nvn_gpu_pass_begin(cmd,&pass);nvn_gpu_pass_end(cmd);
-        NVNcopyRegion a={0,0,0,4,4,1},b={1,1,0,2,2,1};nvn_gpu_blit(cmd,sv,&a,dv,&b,0);
+        NVNcopyRegion a={0,0,0,4,4,1},b=whole ? a : (NVNcopyRegion){1,1,0,2,2,1};
+        if (copy) copy(cmd, sv, &a, dv, &b, whole);
+        else nvn_gpu_blit(cmd, sv, &a, dv, &b, 0);
         nvn_gpu_layout_ent entries[3]={
             {.set=0,.binding=0,.count=1,.stages=1u<<NVN_GPU_SH_CS,.cls=NVN_GPU_RES_TEX_SAMP},
             {.set=0,.binding=1,.count=1,.stages=1u<<NVN_GPU_SH_CS,.cls=NVN_GPU_RES_TEX_SAMP},
@@ -133,22 +137,26 @@ static void test_depth_blit(void) {
         nvn_gpu_stage_desc stage={.sh=shader};nvn_gpu_pipe pipe=NULL;GPU(nvn_gpu_cpipe_get(&stage,NVN_GPU_PIPE_SYNC,&pipe,&err));
         samp_par sd={0};sd.minf=NVN_MIN_FILTER_NEAREST;sd.magf=NVN_MAG_FILTER_NEAREST;sd.ws=sd.wt=sd.wr=NVN_WRAP_MODE_CLAMP_TO_EDGE;sd.aniso=1;
         nvn_gpu_samp sampler=NULL;GPU(nvn_gpu_samp_create(&sd,&sampler,&err));
-        uint32_t initial[36];memset(initial,0xcc,sizeof initial);nvn_gpu_buf output=buffer(sizeof initial,initial);
+        uint32_t initial[36];memset(initial,0xcc,sizeof initial);
+        nvn_gpu_buf output=NULL;GPU(nvn_gpu_buf_create(sizeof initial,NVN_GPU_MEM_SHARED,initial,&output,&err));
         nvn_gpu_binding bindings[3]={
             {.ent=0,.cls=NVN_GPU_RES_TEX_SAMP,.u.ts={dv,sampler}},
             {.ent=1,.cls=NVN_GPU_RES_TEX_SAMP,.u.ts={stencil,sampler}},
             {.ent=2,.cls=NVN_GPU_RES_SSBO,.u.b={output,0,sizeof initial}}};
         nvn_gpu_set_pipe(cmd,pipe);nvn_gpu_bind(cmd,NVN_GPU_SH_CS,bindings,3);nvn_gpu_dispatch(cmd,pipe,1,1,1,NULL,0);
-        GPU(nvn_gpu_cmd_commit(cmd,200+round,done,NULL,&err));GPU(nvn_gpu_fence_wait(200+round,5000000000ull,&err));
-        const uint32_t *actual=(const uint32_t *)nvn_gpu_buf_cpu(output);CHECK(actual);
+        GPU(nvn_gpu_cmd_commit(cmd,200+round,NULL,NULL,&err));GPU(nvn_gpu_fence_wait(200+round,5000000000ull,&err));
+        const uint32_t *actual=(const uint32_t *)nvn_gpu_buf_cpu(output);CHECK(actual, "depth/stencil readback missing");
+        if (!actual) return;
         for (unsigned y=0;y<4;y++)for(unsigned x=0;x<4;x++) {
-            int inside=x>=1&&x<3&&y>=1&&y<3;unsigned q=inside ? (y-1)*2+x-1 : 0;
+            int inside=whole || (x>=1&&x<3&&y>=1&&y<3);
+            unsigned q=whole ? 2*(y/2)+x/2 : inside ? (y-1)*2+x-1 : 0;
             float expected=inside ? .125f+.25f*q : .9375f,got;memcpy(&got,actual+2*(y*4+x),4);
-            CHECK(fabsf(got-expected)<.000001f);CHECK(actual[2*(y*4+x)+1]==(inside ? st[q] : 0xa5));
+            CHECK(fabsf(got-expected)<.000001f, "depth/stencil copy: depth at %u,%u", x, y);
+            CHECK(actual[2*(y*4+x)+1]==(inside ? st[q] : 0xa5), "depth/stencil copy: stencil at %u,%u", x, y);
         }
-        for (unsigned i=32;i<36;i++)CHECK(actual[i]==0xccccccccu);
+        for (unsigned i=32;i<36;i++)CHECK(actual[i]==0xccccccccu, "depth/stencil readback guard %u", i);
         nvn_gpu_buf_release(output,NULL,NULL);nvn_gpu_samp_release(sampler);nvn_gpu_shader_release(shader);
         nvn_gpu_view_release(stencil);nvn_gpu_view_release(dv);nvn_gpu_view_release(sv);nvn_gpu_tex_release(dst);nvn_gpu_tex_release(src);
     }
-    puts("PASS: depth-stencil nearest blit, 2 formats x 2 subresources, 64 depth + 64 stencil samples (all 8 bits), 64 sentinel bytes");
+    puts("PASS: depth-stencil nearest blit, full and partial, 2 formats x 2 subresources, 128 depth + 128 stencil samples (all 8 bits), 128 sentinel bytes");
 }
