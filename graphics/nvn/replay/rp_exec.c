@@ -50,7 +50,7 @@ struct occ_ev { uint32_t pos; uint32_t report; uint64_t addr; };   // 遮挡计�
 struct gw_ev { uint64_t pool_key, id, readback_plus_one; };   // 本段里 GPU 写进池的一段（rp_buf_gpu_write_note 的登记）
 struct sub { struct ts_segment *ts_head, *ts_current; uint32_t refs; /* 录制者/末段回调持一引用，每个 mid 回调另持一引用。 */
              struct post *p; int n, cap, nfx; /* nfx：p 里时间戳报告以外的条数 */ uint64_t t_commit; struct occ_ev *oe; int noe, oecap; uint64_t fence; struct gw_ev *gw; int ngw, gwcap; uint64_t readback_bytes;
-    uint64_t *oc; uint32_t noc, occ_base; };   // oc：中途交过段的提交，各段的遮挡槽结果按整次提交的槽号攒在这里（没拆过为 NULL）；occ_base：最后一段的第一个槽号
+    uint64_t *oc; uint32_t noc, occ_base; int gw_incomplete; };   // oc：中途交过段的提交，各段的遮挡槽结果按整次提交的槽号攒在这里（没拆过为 NULL）；occ_base：最后一段的第一个槽号
 // 分时读数（上屏那边每 5 秒取走一次清零）：一次队列提交里回放花的、交给后端花的、游戏等围栏花的、段从提交到完成隔了多久
 // 回放层只从这里取时刻。宿主单测（android/tests/replay_exec_time_test.c）把本文件整个编进测试 TU 时先定义
 // S2A_RP_EXEC_TEST_CLOCK，换成测试可控的虚拟钟（否则「一帧回放花了多久」没有手算得出的期望值）；
@@ -202,6 +202,14 @@ int nvn_gpu_readback_enabled(void) __attribute__((weak));
 int nvn_gpu_readback_cmd_enabled(nvn_gpu_cmd c) __attribute__((weak));
 // 弱链接[replay]：nvn_gpu_readback_record
 uint64_t nvn_gpu_readback_record(nvn_gpu_cmd c, nvn_gpu_readback_span *spans, uint32_t count) __attribute__((weak));
+// 弱链接[replay]：nvn_gpu_readback_dirty_take
+// 弱链接[replay]：nvn_gpu_readback_dirty_put
+// 弱链接[replay]：rp_buf_gpu_write_land_masked
+// 弱链接[replay]：rp_buf_gpu_write_note_ssbo
+#pragma weak nvn_gpu_readback_dirty_take
+#pragma weak nvn_gpu_readback_dirty_put
+#pragma weak rp_buf_gpu_write_land_masked
+#pragma weak rp_buf_gpu_write_note_ssbo
 
 static int compare_write_ref(const void *a, const void *b) {
     const struct rp_gpu_write_ref *x = a, *y = b;
@@ -223,6 +231,10 @@ static void sub_record_readback(struct sub *s, nvn_gpu_cmd c) {
             refs[i] = (struct rp_gpu_write_ref){s->gw[i].pool_key, s->gw[i].id, i};
         qsort(refs, count, sizeof *refs, compare_write_ref);
         rp_buf_gpu_write_snapshot(refs, count, spans);
+        // Copy / IMAGE_TBUF 等可能先录写再登记。漏掉任一 writer 后，已有登记
+        // 与该 writer 相交的干净页也要按原范围落地。该标记随客体提交跨中切。
+        if (s->gw_incomplete)
+            for (uint32_t i = 0; i < count; i++) spans[i].compute_writes_only = 0;
         s->readback_bytes = nvn_gpu_readback_record(c, spans, count);
         if (s->readback_bytes)
             for (uint32_t i = 0; i < count; i++)
@@ -258,7 +270,10 @@ static void sub_done(void *user, const nvn_gpu_done *d) {
     for (int i = 0; i < s->ngw; i++) {
         const struct gw_ev *w = &s->gw[i];
         const uint8_t *staged = executed && w->readback_plus_one ? d->readback + (w->readback_plus_one - 1) : NULL;
-        rp_buf_gpu_write_land_from(w->pool_key, w->id, executed, staged);
+        if (executed && d->readback_masks && (uint32_t)i < d->nreadback_masks &&
+            d->readback_masks[i].bits && rp_buf_gpu_write_land_masked)
+            rp_buf_gpu_write_land_masked(w->pool_key, w->id, 1, staged, &d->readback_masks[i]);
+        else rp_buf_gpu_write_land_from(w->pool_key, w->id, executed, staged);
     }
     if (d->status != NVN_GPU_DONE_FAILED)   // 没执行的段不做任何成功回写
         for (int i = 0; i < s->n; i++) {
@@ -500,6 +515,8 @@ static void seg_cut(int next_occ) {
     if (rp_tex_clear_active) rp_pass_land_tex_clear(g_cmd, RP_TF_FALL_BOUNDARY);
     submit_pre(&err);
     nvn_gpu_cmd c = g_cmd; g_cmd = NULL;
+    struct nvn_gpu_dirty_submit *dirty = nvn_gpu_readback_dirty_take && nvn_gpu_readback_dirty_put
+                                       ? nvn_gpu_readback_dirty_take(c) : NULL;
     if (m) { m->s = g_sub; m->ts = g_sub->ts_current; m->base = g_occ_base; m->t_commit = now_ns(); }
     if (g_occ_seg && !g_sub->oc) g_sub->oc = calloc(2048, sizeof *g_sub->oc);
     __atomic_add_fetch(&g_sub->refs, 1, __ATOMIC_ACQ_REL); m->counted = 1;
@@ -510,6 +527,7 @@ static void seg_cut(int next_occ) {
     g_occ_seg = next_occ;
     nvn_gpu_cmd_desc d = {g_occ_seg ? OCC_SLOTS : 0, "nvn submit"};
     if (!nvn_gpu_ok(nvn_gpu_cmd_begin(&d, &g_cmd, &err))) { g_cmd = NULL; red("中途交段后开新段失败：%s", err.why); }
+    if (dirty) nvn_gpu_readback_dirty_put(g_cmd, dirty);
     rp_dirty_all();
 }
 
@@ -692,38 +710,58 @@ static void post_event(volatile uint32_t *val, uint32_t mode, uint32_t v) {
 // 仅登记真正写到的行，不把行间 / 片间填充覆盖回游戏内存。
 // 数据相关重叠（nvk_sync_lag=4）：这一栅栏之后是否有「显卡会写游戏缓冲」的活。有 → 真等（游戏接下来要读它）；
 // 没有（只画不写）→ 放行，让 CPU 回放与显卡执行重叠。计算派发写存储缓冲 / 存储图像时走 rp_post_gpu_write* 登记，这里就是信号源。
-static int post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t copy_bytes, uint64_t row, uint64_t image, uint32_t rows, uint32_t images) {
+#ifdef S2A_GPU_LAND_TEST
+int s2a_test_fail_gw_alloc;
+#endif
+static int post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t copy_bytes, uint64_t row, uint64_t image,
+                               uint32_t rows, uint32_t images, nvn_gpu_buf mirror, uint64_t mirror_off) {
     __atomic_store_n(&g_wrote_since_wait, 1, __ATOMIC_RELEASE);
     struct sub *s = g_sub; uint64_t count = (uint64_t)rows * images;
-    if (!s || !bytes || !count || count > (uint64_t)(INT_MAX - s->ngw)) return 0;
+    if (!s) return 0;
+    if (!bytes || !count || count > (uint64_t)(INT_MAX - s->ngw)) goto incomplete;
     int start = s->ngw, need = start + (int)count;
     if (need > s->gwcap) {
         int cap = s->gwcap ? s->gwcap : 4;
         while (cap < need && cap <= INT_MAX / 2) cap *= 2;
         if (cap < need) cap = need;
-        if ((size_t)cap > SIZE_MAX / sizeof *s->gw) return 0;
+        if ((size_t)cap > SIZE_MAX / sizeof *s->gw) goto incomplete;
+#ifdef S2A_GPU_LAND_TEST
+        struct gw_ev *n = s2a_test_fail_gw_alloc ? NULL : realloc(s->gw, (size_t)cap * sizeof *n);
+        s2a_test_fail_gw_alloc = 0;
+#else
         struct gw_ev *n = realloc(s->gw, (size_t)cap * sizeof *n);
-        if (!n) return 0;
+#endif
+        if (!n) goto incomplete;
         s->gw = n; s->gwcap = cap;
     }
     // 只有单笔（存储缓冲写）才允许并进本次提交里已有的登记：多行的失败回滚只能撤掉「这一次新记的」，已有那条被扩大后缩不回去
     // （扩出去的字节从没被显卡写过，落地会拿镜像里可能偏旧的内容盖掉游戏内存）。
     for (uint32_t z = 0; z < images; z++) for (uint32_t y = 0; y < rows; y++) {
-        int merged = 0; uint64_t key = 0, id = rp_buf_gpu_write_note_prefix(addr + (uint64_t)z * image + (uint64_t)y * row, bytes, copy_bytes, &key, count == 1 ? &merged : NULL);
+        int merged = 0;
+        uint64_t key = 0, at = addr + (uint64_t)z * image + (uint64_t)y * row;
+        uint64_t id = mirror && rp_buf_gpu_write_note_ssbo
+                    ? rp_buf_gpu_write_note_ssbo(at, bytes, copy_bytes, &key, &merged, mirror, mirror_off)
+                    : rp_buf_gpu_write_note_prefix(at, bytes, copy_bytes, &key, count == 1 ? &merged : NULL);
         if (!id) {
             while (s->ngw > start) { struct gw_ev v = s->gw[--s->ngw]; rp_buf_gpu_write_land(v.pool_key, v.id, 0); }
-            return 0;
+            goto incomplete;
         }
         if (merged) continue;   // 并进了本次提交已记的一条，它的落地项已在本次提交的表里
         s->gw[s->ngw++] = (struct gw_ev){.pool_key = key, .id = id};
     }
     return 1;
+incomplete:
+    s->gw_incomplete = 1;
+    return 0;
 }
 int rp_post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t row, uint64_t image, uint32_t rows, uint32_t images) {
-    return post_gpu_write_rows(addr, bytes, bytes, row, image, rows, images);
+    return post_gpu_write_rows(addr, bytes, bytes, row, image, rows, images, NULL, 0);
 }
 int rp_post_gpu_write_prefix(uint64_t addr, uint64_t len, uint64_t copy_len) {
-    return post_gpu_write_rows(addr, len, copy_len, len, len, 1, 1);
+    return post_gpu_write_rows(addr, len, copy_len, len, len, 1, 1, NULL, 0);
+}
+int rp_post_gpu_write_ssbo(uint64_t addr, uint64_t len, uint64_t copy_len, nvn_gpu_buf mirror, uint64_t mirror_off) {
+    return post_gpu_write_rows(addr, len, copy_len, len, len, 1, 1, mirror, mirror_off);
 }
 int rp_post_gpu_write(uint64_t addr, uint64_t len) { return rp_post_gpu_write_rows(addr, len, len, len, 1, 1); }
 

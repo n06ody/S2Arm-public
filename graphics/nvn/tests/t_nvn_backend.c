@@ -14,7 +14,7 @@
 #define SIG(fn, T) _Static_assert(__builtin_types_compatible_p(__typeof__(&fn), T), #fn " 签名与契约表不符")
 #define DISTINCT(A, B) _Static_assert(!__builtin_types_compatible_p(A, B), #A " 与 " #B " 必须是不同的句柄类型")
 
-_Static_assert(NVN_GPU_CONTRACT_VERSION == 29, "契约版本变了：同批更新本签名表");
+_Static_assert(NVN_GPU_CONTRACT_VERSION == 30, "契约版本变了：同批更新本签名表");
 
 // v24 冷环绑定描述：缓冲身份、访问区间和嵌套前缀按共用契约传递。
 #define FIELD_TYPE(record, member, T) \
@@ -142,6 +142,8 @@ SIG(nvn_gpu_copy_bufs_uniform, void (*)(nvn_gpu_cmd, const nvn_gpu_buf_copy *, u
 SIG(nvn_gpu_readback_enabled, int (*)(void));
 SIG(nvn_gpu_readback_cmd_enabled, int (*)(nvn_gpu_cmd));
 SIG(nvn_gpu_readback_record, uint64_t (*)(nvn_gpu_cmd, nvn_gpu_readback_span *, uint32_t));
+SIG(nvn_gpu_readback_dirty_take, struct nvn_gpu_dirty_submit *(*)(nvn_gpu_cmd));
+SIG(nvn_gpu_readback_dirty_put, void (*)(nvn_gpu_cmd, struct nvn_gpu_dirty_submit *));
 SIG(nvn_gpu_fill_buf, void (*)(nvn_gpu_cmd, nvn_gpu_buf, uint64_t, uint64_t, uint32_t));
 SIG(nvn_gpu_copy_buf_tex, void (*)(nvn_gpu_cmd, nvn_gpu_buf, uint64_t, uint64_t, uint64_t, nvn_gpu_tex, uint32_t, uint32_t, const NVNcopyRegion *));
 SIG(nvn_gpu_copy_tex_buf, void (*)(nvn_gpu_cmd, nvn_gpu_tex, uint32_t, uint32_t, const NVNcopyRegion *, nvn_gpu_buf, uint64_t, uint64_t, uint64_t));

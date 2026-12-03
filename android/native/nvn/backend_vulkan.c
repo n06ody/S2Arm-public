@@ -31,6 +31,8 @@
 #include <sys/stat.h>
 #include <time.h>
 
+#include "nvn_vk_dirty_spv.h"
+#include "backend_vulkan_dirty_copy_spv.h"
 #include "nvn_vk_fp16_store.h"
 #include "nvn_backend.h"
 #include "nvn_vk_cold_guard.h"
@@ -63,7 +65,7 @@
 #include "spirv_compliance.h"   // #1865 统一装载闸：能力 / 扩展 / 存储类字节声明扫描
 #include "../capprobe/capprobe.h"
 #include "direct/sha256.h"
-_Static_assert(NVN_GPU_CONTRACT_VERSION == 29, "核对 Vulkan 后端与新版 NVN GPU 契约");
+_Static_assert(NVN_GPU_CONTRACT_VERSION == 30, "核对 Vulkan 后端与新版 NVN GPU 契约");
 #include "nvn_vk_pass_dep.h"
 // 通道外部依赖只挡片元阶段（pass_deps）：下一个通道的顶点 / 分块可以和上一个通道的片元重叠，不再每开一个通道排空一次
 //   （0100F2C0115B6000 洞穴每帧 130 个通道，小通道每个 0.05–0.07 ms 固定开销；放松上限 GPU 忙 31.4 → 27.8 ms）。
@@ -127,10 +129,12 @@ static int bc1_astc_storage(uint32_t nvn_format, const nvn_gpu_tex_desc *d, VkIm
 
 enum { STAT_BUFS = 0, STAT_SUBMITS, STAT_DONE_OK, STAT_DONE_FAILED, STAT_RETIRED, STAT_WRITES, STAT_FILLS, STAT_COPIES,
        STAT_LAND_BYTES, STAT_LAND_DIRECT, STAT_LAND_INCOMPATIBLE,
-       STAT_LAND_LIMIT, STAT_LAND_BUSY, STAT_LAND_ALLOC, STAT_LAND_INVALIDATE, STAT_N };
+       STAT_LAND_LIMIT, STAT_LAND_BUSY, STAT_LAND_ALLOC, STAT_LAND_INVALIDATE,
+       STAT_LAND_BITMAP_BINDINGS, STAT_LAND_BITMAP_CAPPED, STAT_LAND_BITMAP_UNCOVERED, STAT_N };
 static const char *const stat_names[STAT_N] = {
     "bufs_created", "submits", "segments_done", "segments_failed", "bufs_retired", "buf_writes", "buf_fills", "buf_copies",
     "land_staged_bytes", "land_direct_spans", "land_incompatible", "land_limit", "land_busy", "land_alloc_failure", "land_invalidate_failure",
+    "land_bitmap_bindings", "land_bitmap_capped", "land_bitmap_uncovered",
 };
 
 struct nvn_gpu_buf_s {
@@ -153,6 +157,26 @@ struct nvn_gpu_buf_s {
 };
 
 struct vk_land_slot { nvn_gpu_buf buf; int busy; };
+struct dirty_pool {
+    struct dirty_pool *next;
+    VkDescriptorPool handle;
+    uint32_t used;
+};
+struct dirty_writer {
+    nvn_gpu_buf src;
+    uint64_t lo, hi;
+    uint32_t bit_word;   // 0 表示未完整插桩。位图从 lo 所在物理页起算。
+};
+struct nvn_gpu_dirty_submit {
+    struct vk_land_slot *slot;
+    struct dirty_writer *writers;
+    uint32_t count, capacity, arena_used;
+    int incomplete;
+};
+struct dirty_landing {
+    uint64_t staged_offset, bytes;
+    uint32_t list_word, list_count;
+};
 
 struct nvn_gpu_tex_s {
     uint64_t access_id;
@@ -236,7 +260,7 @@ struct half_store_shader {
 
 struct half_store_variant {
     uint64_t mask[2];
-    VkPipeline pipeline;
+    VkPipeline pipeline, dirty_pipeline;
     struct half_store_variant *next;
 };
 
@@ -249,6 +273,8 @@ struct nvn_gpu_shader_s {
     nvn_gpu_stage stage;
     uint8_t precompiled;
     struct s2a_write_bound *write_bounds;  // immutable, indexed by the shader layout entry
+    VkShaderModule dirty_module;
+    uint8_t *dirty_covered;
     uint8_t stage_key[8], spirv_digest[32];  // 库阶段键与实际交给 Vulkan 的模块摘要
     uint8_t src_key[8];          // 装载时调用方给的阶段键（现编 / 出库都有，只作日志；stage_key 只在出库件上填）
     nvn_gpu_layout_ent *ents;
@@ -264,6 +290,10 @@ struct nvn_gpu_shader_s {
 struct nvn_gpu_pipe_s {
     VkPipeline pipe;
     VkPipelineLayout layout;
+    VkPipeline dirty_pipeline;
+    VkPipelineLayout dirty_layout;
+    VkDescriptorSetLayout dirty_dsl;
+    int dirty_attempted;
     VkRenderPass pass;
     VkDescriptorSetLayout dsl[4];
     struct dset_lay *dlay[4];   // 各组布局在布局表里的表项（#1096：结构相同的布局全后端只建一个，管线只借用、不销毁；表项归布局表所有，会话收尾才销毁）；dsl[set] == dlay[set]->dsl
@@ -393,6 +423,15 @@ struct nvn_gpu_cmd_s {
     uint64_t land_eligible_bytes;
     struct vk_land_slot *land_slot;
     VkDeviceSize land_bytes, land_invalidate_bytes;
+    struct nvn_gpu_dirty_submit *dirty;
+    nvn_gpu_buf dirty_held;
+    struct dirty_pool *dirty_pools;
+    struct dirty_landing *dirty_lands;
+    nvn_gpu_readback_mask *dirty_masks;
+    uint32_t *dirty_mask_words;
+    uint32_t dirty_land_count;
+    uint32_t dirty_eligible, dirty_instrumented, dirty_capped;
+    uint64_t land_copied_bytes;
     const struct nvn_gpu_pipe_s *loss_programs[LOSS_PROGRAMS_PER_SEGMENT], *loss_last_pipe;
     uint8_t loss_nprograms, loss_programs_truncated;
     VkCommandBuffer cb;
@@ -619,6 +658,11 @@ struct nvn_gpu_vk {
     struct nvn_gpu_pipe_s *pipes;
     uint64_t stats[STAT_N];
     struct vk_land_slot land_slots[3];
+    struct vk_land_slot dirty_slots[8];
+    VkDescriptorSetLayout dirty_copy_dsl;
+    VkPipelineLayout dirty_copy_layout;
+    VkPipeline dirty_copy_pipe;
+    int dirty_on, dirty_subgroup, dirty_copy_attempted;
     int land_readback, land_auto;
     _Atomic int land_reported;
     unsigned land_prior_live, land_live_count;
@@ -1525,21 +1569,46 @@ static inline void rel_epoch_bump(void) { __atomic_fetch_add(&g_rel_epoch, 1, __
 // 录制点（函数名 + 行号）随报错带出：「release 之后仍在使用」只在真机长局里出现（#937），
 // 光凭一句话分不清是哪类句柄、哪条录制路径，普查报告里这一行就要能定位。
 #define cmd_ref(c, obj, type) cmd_ref_at((c), (obj), (type), __func__, __LINE__)
+#ifdef S2A_GPU_LAND_TEST
+static int g_test_dirty_ref_failure, g_test_dirty_ref_failures;
+void nvn_gpu_vk_test_dirty_ref_fault(int on) {
+    g_test_dirty_ref_failure = on;
+    g_test_dirty_ref_failures = 0;
+}
+int nvn_gpu_vk_test_dirty_ref_faults(void) { return g_test_dirty_ref_failures; }
+#endif
+static int test_dirty_ref_failure(struct nvn_gpu_cmd_s *c, void *obj) {
+#ifdef S2A_GPU_LAND_TEST
+    if (g_test_dirty_ref_failure && c->dirty && c->dirty->slot && obj == c->dirty->slot->buf) {
+        g_test_dirty_ref_failure = 0;
+        g_test_dirty_ref_failures++;
+        return 1;
+    }
+#else
+    (void)c; (void)obj;
+#endif
+    return 0;
+}
+static int cmd_ref_reserve(struct nvn_gpu_cmd_s *c, int inject) {
+    if (c->nrefs == c->refcap || inject) {
+        if (c->refcap > UINT32_MAX / 2) return 0;
+        const uint32_t cap = c->refcap ? c->refcap * 2 : 16;
+        struct vk_ref *p = inject ? NULL : realloc(c->refs, (size_t)cap * sizeof *p);
+        if (!p) return 0;
+        c->refs = p;
+        c->refcap = cap;
+    }
+    return 1;
+}
 // 已持一份引用后登记到本段；分配失败时就地归还这份引用并记 OOM。线程：[提交]。
 // 池表用自己的一步式取引用（见 backend_vulkan_pool.inc 的 pool_cmd_ref），也走这里登记。
 static int cmd_ref_append(struct nvn_gpu_cmd_s *c, void *obj, int type) {
-    if (c->nrefs == c->refcap) {
-        uint32_t cap = c->refcap ? c->refcap * 2 : 16;
-        struct vk_ref *p = realloc(c->refs, (size_t)cap * sizeof *p);
-        if (!p) {   // 记录失败视为 OOM：整段不提交；刚加的引用要当场归还
-            pthread_mutex_lock(&g_mu);
-            ref_drop(obj, type);
-            pthread_mutex_unlock(&g_mu);
-            set_sticky(c, NVN_GPU_E_OOM, "引用表分配失败");
-            return 0;
-        }
-        c->refs = p;
-        c->refcap = cap;
+    if (!cmd_ref_reserve(c, 0)) {
+        pthread_mutex_lock(&g_mu);
+        ref_drop(obj, type);
+        pthread_mutex_unlock(&g_mu);
+        set_sticky(c, NVN_GPU_E_OOM, "引用表分配失败");
+        return 0;
     }
     c->refs[c->nrefs].obj = obj;
     c->refs[c->nrefs].type = type;
@@ -1998,6 +2067,10 @@ static void segment_done(struct vk_segment *s, int status, int code, const char 
         d.readback = s->cmd->land_slot->buf->mapped;
         d.readback_bytes = s->cmd->land_bytes;
     }
+    if (status != NVN_GPU_DONE_FAILED && s->cmd) {
+        d.readback_masks = s->cmd->dirty_masks;
+        d.nreadback_masks = s->cmd->dirty_land_count;
+    }
     // 遮挡结果：段已完成，用过的槽都有结果；没用过的槽读作 0（不等待，取不到的项保持预置的 0）
     uint64_t *occ = NULL;
     if (status == NVN_GPU_DONE_OK && s->cmd && s->cmd->qpool && s->cmd->qmax_used && (occ = calloc(s->cmd->qcount, sizeof *occ))) {
@@ -2081,6 +2154,7 @@ static void dtx_cmd_free(struct nvn_gpu_cmd_s *c);   // backend_vulkan_draw_tex.
 
 #include "backend_vulkan_bc_time.inc"
 #include "backend_vulkan_land_auto.inc"
+#include "backend_vulkan_dirty_resources.inc"
 
 static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
     if (!c) return;
@@ -2121,6 +2195,7 @@ static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
         __atomic_fetch_add(&g_xb_stat[4], 1, __ATOMIC_RELAXED);
     }
     pthread_mutex_unlock(&g_mu);
+    dirty_cmd_free(c);
     for (uint32_t i = 0; i < c->nstaging; i++) {
         struct nvn_gpu_buf_s *b = c->staging[i].buf;
         if (!b) continue;
@@ -2200,27 +2275,86 @@ uint64_t nvn_gpu_vk_test_land_eligible_bytes(nvn_gpu_cmd c) {
     return c ? c->land_eligible_bytes : 0;
 }
 static VkResult (*g_land_test_gate)(uint64_t);
+static int g_land_test_invalidate;
 void nvn_gpu_vk_test_land_gate(VkResult (*gate)(uint64_t)) { g_land_test_gate = gate; }
+void nvn_gpu_vk_test_land_invalidate(int on) { g_land_test_invalidate = on; }
+int nvn_gpu_vk_test_land_sparse(nvn_gpu_cmd c) {
+    return c && c->dirty_masks && c->dirty_land_count && c->dirty_masks[0].bits != NULL;
+}
+uint32_t nvn_gpu_vk_test_land_busy(int bitmap) {
+    uint32_t busy = 0;
+    pthread_mutex_lock(&g_mu);
+    if (bitmap) {
+        for (size_t i = 0; i < sizeof g.dirty_slots / sizeof g.dirty_slots[0]; i++) busy += g.dirty_slots[i].busy != 0;
+    } else {
+        for (size_t i = 0; i < sizeof g.land_slots / sizeof g.land_slots[0]; i++) busy += g.land_slots[i].busy != 0;
+    }
+    pthread_mutex_unlock(&g_mu);
+    return busy;
+}
+int nvn_gpu_vk_test_land_fill(nvn_gpu_cmd c, int value) {
+    if (!c || !c->land_slot || !(c->land_slot->buf->memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) return 0;
+    memset(c->land_slot->buf->mapped, value, (size_t)c->land_bytes);
+    return 1;
+}
 #endif
 
-static VkResult land_readback_invalidate(struct nvn_gpu_vk *vk, const struct nvn_gpu_cmd_s *c, uint64_t signal) {
+static VkResult land_readback_invalidate(struct nvn_gpu_vk *vk, struct nvn_gpu_cmd_s *c, uint64_t signal) {
     if (!c || !c->land_slot) return VK_SUCCESS;
 #ifdef S2A_LAND_READBACK_TEST
     if (g_land_test_gate) {
-        VkResult test = g_land_test_gate(signal);
+        const VkResult test = g_land_test_gate(signal);
         if (test != VK_SUCCESS) return test;
     }
 #else
     (void)signal;
 #endif
     const struct nvn_gpu_buf_s *b = c->land_slot->buf;
-    if (b->memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) return VK_SUCCESS;
+    bool coherent = (b->memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+#ifdef S2A_LAND_READBACK_TEST
+    if (g_land_test_invalidate) coherent = false;
+#endif
+    if (c->dirty_lands) {
+        // 保持按暂存偏移排序，把相邻及落在同一 nonCoherentAtom 的区间一起失效。
+        VkMappedMemoryRange ranges[32];
+        uint32_t n = 0;
+        const uint64_t atom_mask = vk->dev->properties.limits.nonCoherentAtomSize - 1;
+        for (uint32_t i = 0; i < c->dirty_land_count; i++) {
+            const struct dirty_landing *land = &c->dirty_lands[i];
+            if (land->staged_offset == UINT64_MAX) continue;
+            uint64_t cursor = 0, lo, hi;
+            while (nvn_gpu_readback_next(c->dirty_masks + i, land->bytes, &cursor, &lo, &hi)) {
+                c->land_copied_bytes += hi - lo;
+                if (coherent) continue;
+                const uint64_t start = (land->staged_offset + lo) & ~atom_mask;
+                const uint64_t end = (land->staged_offset + hi + atom_mask) & ~atom_mask;
+                if (n && start <= ranges[n - 1].offset + ranges[n - 1].size) {
+                    if (end > ranges[n - 1].offset + ranges[n - 1].size)
+                        ranges[n - 1].size = end - ranges[n - 1].offset;
+                    continue;
+                }
+                if (n == sizeof ranges / sizeof ranges[0]) {
+                    const VkResult result = vkInvalidateMappedMemoryRanges(vk->d, n, ranges);
+                    if (result != VK_SUCCESS) return result;
+                    n = 0;
+                }
+                ranges[n++] = (VkMappedMemoryRange){
+                    .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = b->memory, .offset = start, .size = end - start,
+                };
+            }
+        }
+        return n ? vkInvalidateMappedMemoryRanges(vk->d, n, ranges) : VK_SUCCESS;
+    }
+    c->land_copied_bytes = c->land_bytes;
+    if (coherent) return VK_SUCCESS;
     const VkMappedMemoryRange range = {
         .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = b->memory, .size = c->land_invalidate_bytes,
     };
     // 暂存由 GPU 独占写，录制的 HOST_READ 可见性屏障和上方实际 fence wait 均已完成。
     return vkInvalidateMappedMemoryRanges(vk->d, 1, &range);
 }
+
+static void dirty_land_resolve(struct nvn_gpu_cmd_s *c);
 
 // 逐帧 GPU 时间：段的栅栏已等到时读首尾两个时间戳，算这一段在 GPU 上的独占时长，由 segment_done 报给回放层（gpu_time_open）。
 //   独占：本段开始早于本队列上一段结束（排队、相邻两段在 GPU 上交叠）时，重叠的那部分已经算在上一段里，这里只算之后的
@@ -2377,6 +2511,7 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
 
     char land_failure[112];
     if (!s->internal && !failed) {
+        dirty_land_resolve(s->cmd);
         const VkResult r = land_readback_invalidate(vk, s->cmd, s->signal);
         if (r != VK_SUCCESS) {
             snprintf(land_failure, sizeof land_failure, "回写暂存失效操作失败（VkResult %d）", (int)r);
@@ -2414,6 +2549,13 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
         // 发布顺序：先 done（核心回写），done 返回后才推进已完成值。
         segment_done(s, NVN_GPU_DONE_OK, NVN_GPU_OK, NULL);
         pthread_mutex_lock(&g_mu);
+        if (s->cmd) {
+            const struct nvn_gpu_cmd_s *c = s->cmd;
+            vk->stats[STAT_LAND_BYTES] += c->land_copied_bytes;
+            vk->stats[STAT_LAND_BITMAP_BINDINGS] += c->dirty_instrumented;
+            vk->stats[STAT_LAND_BITMAP_CAPPED] += c->dirty_capped;
+            vk->stats[STAT_LAND_BITMAP_UNCOVERED] += c->dirty_eligible - c->dirty_capped - c->dirty_instrumented;
+        }
         // Count work only after invalidate and the successful landing callback.
         if (s->cmd && s->cmd->land_observe && !vk->land_trial.reason &&
             s->cmd->land_epoch == vk->land_trial.epoch) {
@@ -2425,7 +2567,7 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
             l->direct += c->land_direct;
             if (c->land_slot) {
                 l->staged += c->land_eligible;
-                l->staged_bytes += c->land_bytes;
+                l->staged_bytes += c->land_copied_bytes;
             }
         }
         if (s->signal > 0 && s->signal > vk->completed) vk->completed = s->signal;
@@ -2841,6 +2983,14 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     g.d = dev->device;
     vk_dq_init(g.d);
     g.phys = dev->physical;
+    g.dirty_on = nvn_plat_flag("nvk_land_bitmap", 1) != 0;
+    if (g.dirty_on && dev->properties.apiVersion >= VK_API_VERSION_1_1) {
+        VkPhysicalDeviceSubgroupProperties sg = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+        VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sg};
+        vkGetPhysicalDeviceProperties2(g.phys, &props);
+        const VkSubgroupFeatureFlags ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT;
+        g.dirty_subgroup = (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (sg.supportedOperations & ops) == ops;
+    }
     g.queue = dev->queue;
     if (!g_cv_ready) {
         pthread_condattr_t ca;
@@ -3111,6 +3261,9 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     deswizzle_close();
     d24_readback_close();
     bc1_astc_close();
+    if (g.dirty_copy_pipe) vkDestroyPipeline(g.d, g.dirty_copy_pipe, NULL);
+    if (g.dirty_copy_layout) vkDestroyPipelineLayout(g.d, g.dirty_copy_layout, NULL);
+    if (g.dirty_copy_dsl) vkDestroyDescriptorSetLayout(g.d, g.dirty_copy_dsl, NULL);
     free(g.submitted);
     g.submitted = NULL;
     g.nsub = g.capsub = 0;
@@ -3226,7 +3379,7 @@ static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int
                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
                VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
     const int readback = memory_policy == BUF_READBACK_CACHED;
-    if (readback) bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (readback) bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | (g.dirty_on ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0);
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (vkCreateBuffer(g.d, &bi, NULL, &b->buffer) != VK_SUCCESS) {
         free(b);
@@ -3548,13 +3701,20 @@ static int compare_land_src(const void *a, const void *b) {
 }
 
 int nvn_gpu_readback_enabled(void) { return g_open && g.land_readback && !g.land_auto; }
-int nvn_gpu_readback_cmd_enabled(nvn_gpu_cmd c) { return c && (c->land_mode || c->land_observe); }
+#include "backend_vulkan_dirty_record.inc"
+#include "backend_vulkan_dirty_landing.inc"
+int nvn_gpu_readback_cmd_enabled(nvn_gpu_cmd c) {
+    return c && (c->land_mode || c->land_observe || (c->dirty && c->dirty->slot && !c->dirty->incomplete));
+}
 
 uint64_t nvn_gpu_readback_record(nvn_gpu_cmd c, nvn_gpu_readback_span *spans, uint32_t count) {
-    if (!nvn_gpu_readback_cmd_enabled(c) || c->in_pass || c->land_slot || !rc_is(c->sticky, NVN_GPU_OK)) return 0;
+    if (!nvn_gpu_readback_cmd_enabled(c) || c->in_pass || c->land_slot || c->dirty_lands ||
+        !rc_is(c->sticky, NVN_GPU_OK)) return 0;
+    dirty_land_plan(c, spans, count);
 
     const VkMemoryPropertyFlags direct = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     const VkDeviceSize atom = g.dev->properties.limits.nonCoherentAtomSize;
+    const VkDeviceSize sparse_align = g.caps.min_ssbo_align > 4 ? g.caps.min_ssbo_align : 4;
     VkDeviceSize used = 0;
     uint32_t staged = 0, cached = 0;
     const uint32_t span_limit = LAND_SLOT_LIMIT / sizeof(struct vk_land_region);
@@ -3574,12 +3734,16 @@ uint64_t nvn_gpu_readback_record(nvn_gpu_cmd c, nvn_gpu_readback_span *spans, ui
             cached++;
             continue;
         }
-        if (s->bytes == 0 || s->bytes > LAND_SLOT_LIMIT - used || !buf_range(s->src, s->offset, s->bytes)) {
+        // 稀疏派发的目标描述符从本条开始，不能向前对齐到上一条的范围。
+        const VkDeviceSize offset = c->dirty_masks && c->dirty_masks[i].bits
+                                  ? (used + sparse_align - 1) & ~(sparse_align - 1) : used;
+        if (offset > LAND_SLOT_LIMIT || s->bytes == 0 || s->bytes > LAND_SLOT_LIMIT - offset ||
+            !buf_range(s->src, s->offset, s->bytes)) {
             land_stat(STAT_LAND_LIMIT, 1);
             return 0;
         }
-        s->readback_offset = used;
-        used += s->bytes;
+        s->readback_offset = offset;
+        used = offset + s->bytes;
         staged++;
     }
     if (c->land_observe) {
@@ -3612,18 +3776,29 @@ uint64_t nvn_gpu_readback_record(nvn_gpu_cmd c, nvn_gpu_readback_span *spans, ui
     c->land_invalidate_bytes = invalidate_bytes;
 
     uint32_t n = 0;
+    int sparse_started = 0;
     for (uint32_t i = 0; i < count; i++) {
         const nvn_gpu_readback_span *s = &spans[i];
         if (s->readback_offset == UINT64_MAX) continue;
+        cmd_ref(c, s->src, REF_BUF);
+    }
+    if (!rc_is(c->sticky, NVN_GPU_OK)) goto out;
+    for (uint32_t i = 0; i < count; i++) {
+        const nvn_gpu_readback_span *s = &spans[i];
+        if (s->readback_offset == UINT64_MAX) continue;
+        if (c->dirty_lands) {
+            c->dirty_lands[i].staged_offset = s->readback_offset;
+            if (c->dirty_masks[i].bits) {
+                if (dirty_stage_copy(c, s, i, &sparse_started)) continue;
+                // 暂存管线或描述符受限时，恢复该区间原先的完整拷贝。
+                c->dirty_masks[i].bits = NULL;
+            }
+        }
         regions[n++] = (struct vk_land_region){s->src, {s->offset, s->readback_offset, s->bytes}};
     }
     qsort(regions, n, sizeof *regions, compare_land_src);
-    for (uint32_t i = 0; i < n; i++)
-        if (!i || regions[i].src != regions[i-1].src) cmd_ref(c, regions[i].src, REF_BUF);
-    // 录制失败走本段粘滞错误和 FAILED 回调，已经拿到的槽随命令回收。
-    if (!rc_is(c->sticky, NVN_GPU_OK)) goto out;
     mem_barrier(c, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
     for (uint32_t first = 0; first < n;) {
         const nvn_gpu_buf src = regions[first].src;
         uint32_t end = first;
@@ -3635,9 +3810,9 @@ uint64_t nvn_gpu_readback_record(nvn_gpu_cmd c, nvn_gpu_readback_span *spans, ui
         first = end;
     }
     // 映射读的可见性，以及本次传输读完成后，后续提交才能复写源镜像的执行依赖。
-    mem_barrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+    mem_barrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_HOST_READ_BIT);
-    land_stat(STAT_LAND_BYTES, used);
 out:
     if (regions != region_stack) free(regions);
     if (copies != copy_stack) free(copies);
@@ -4254,6 +4429,8 @@ static int half_store_prepare(struct nvn_gpu_shader_s *sh, const uint32_t *sourc
 
 static void destroy_shader_objects(VkDevice dev, struct nvn_gpu_shader_s *sh) {
     if (sh->mod) vkDestroyShaderModule(dev, sh->mod, NULL);
+    if (sh->dirty_module) vkDestroyShaderModule(dev, sh->dirty_module, NULL);
+    free(sh->dirty_covered);
     if (sh->blend_guard) {
         struct nvn_vk_blend_shader *guard = sh->blend_guard;
         if (guard->module) vkDestroyShaderModule(dev, guard->module, NULL);
@@ -4543,6 +4720,7 @@ static nvn_gpu_rc spv_compliance_check(const nvn_gpu_shader_src *s, nvn_gpu_err 
 static int array_query_default(void) {
     return g.dev->properties.vendorID == 0x19E5u && !strncmp(g.dev->driver_name, "Maleoon", 7);
 }
+#include "backend_vulkan_dirty_dispatch.inc"
 nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out, nvn_gpu_err *err) {
     if (!session_accepting()) return fail(err, NVN_GPU_E_STOPPED, "会话正在关闭 / 未打开");
     if (!out) return fail(err, NVN_GPU_E_ARG, "out 为空");
@@ -4666,6 +4844,8 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
         }
         if (module_result == VK_SUCCESS && sh->stage == NVN_GPU_SH_CS && nvn_plat_flag("nvk_land_bound", 1))
             sh->write_bounds = s2a_spirv_write_bounds(ci.pCode, ci.codeSize, sh->entry, sh->ents, sh->nent);
+        if (module_result == VK_SUCCESS && sh->stage == NVN_GPU_SH_CS && g.dirty_on)
+            dirty_shader_prepare(sh, &ci);
         if (module_result == VK_SUCCESS && s->stage == NVN_GPU_SH_FS && g.float_blend_nan_guard) {
             struct nvn_vk_blend_shader *guard = calloc(1, sizeof *guard);
             uint32_t *source = guard ? malloc(ci.codeSize) : NULL;
@@ -5062,14 +5242,18 @@ static int pi_eq(const void *a, const void *b) { return same_pipe_desc((const nv
 static void destroy_pipe_objects(struct nvn_gpu_pipe_s *p) {
     if (!p) return;
     if (p->pipe) vkDestroyPipeline(g.d, p->pipe, NULL);
+    if (p->dirty_pipeline) vkDestroyPipeline(g.d, p->dirty_pipeline, NULL);
     if (p->pass) vkDestroyRenderPass(g.d, p->pass, NULL);
     while (p->half_store_variants) {
         struct half_store_variant *variant = p->half_store_variants;
         p->half_store_variants = variant->next;
         vkDestroyPipeline(g.d, variant->pipeline, NULL);
+        if (variant->dirty_pipeline) vkDestroyPipeline(g.d, variant->dirty_pipeline, NULL);
         free(variant);
     }
     if (p->layout) vkDestroyPipelineLayout(g.d, p->layout, NULL);
+    if (p->dirty_layout) vkDestroyPipelineLayout(g.d, p->dirty_layout, NULL);
+    if (p->dirty_dsl) vkDestroyDescriptorSetLayout(g.d, p->dirty_dsl, NULL);
     // 描述符组布局（p->dsl / p->dlay）归布局表所有，会话收尾由 dlay_close 销毁，这里只借用过、不销毁
     for (int i = 0; i < 6; i++) { free(p->stage_ents[i]); free(p->stage_tfmt[i]); free(p->stage_dyn[i]); }
     free(p);
@@ -7843,7 +8027,8 @@ static int half_store_view(const struct nvn_gpu_view_s *view) {
 // Choose the finite endpoint for binary16 volume writes, matching the normal output
 // seen on hosts that saturate natively. A formatless module can bind other formats.
 // Only the submission thread selects variants. They live as long as the base pipeline.
-static VkPipeline half_store_compute_pipeline(struct nvn_gpu_cmd_s *c, struct nvn_gpu_pipe_s *p) {
+static VkPipeline half_store_compute_pipeline(struct nvn_gpu_cmd_s *c, struct nvn_gpu_pipe_s *p,
+                                             const struct half_store_variant **variant_out) {
     const struct half_store_shader *info = p->cshader->half_store;
     if (!info) return p->pipe;
     uint64_t mask[2] = {0};
@@ -7860,7 +8045,10 @@ static VkPipeline half_store_compute_pipeline(struct nvn_gpu_cmd_s *c, struct nv
     }
     if (!(mask[0] | mask[1])) return p->pipe;
     for (struct half_store_variant *hit = p->half_store_variants; hit; hit = hit->next)
-        if (hit->mask[0] == mask[0] && hit->mask[1] == mask[1]) return hit->pipeline;
+        if (hit->mask[0] == mask[0] && hit->mask[1] == mask[1]) {
+            *variant_out = hit;
+            return hit->pipeline;
+        }
 
     struct half_store_binding selected[HALF_STORE_MAX_BINDINGS];
     for (size_t i = 0; i < info->count; i++) {
@@ -7906,10 +8094,12 @@ static VkPipeline half_store_compute_pipeline(struct nvn_gpu_cmd_s *c, struct nv
     s2a_sha256_final(&hash, digest);
     s2a_sha256_hex(digest, text);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "fp16-store", text);
+    if (g.dirty_on) variant->dirty_pipeline = dirty_half_variant(p, words, count);
     free(words);
     memcpy(variant->mask, mask, sizeof mask);
     variant->next = p->half_store_variants;
     p->half_store_variants = variant;
+    *variant_out = variant;
     return variant->pipeline;
 }
 
@@ -7933,8 +8123,10 @@ void nvn_gpu_dispatch(nvn_gpu_cmd ch, nvn_gpu_pipe ph, uint32_t x, uint32_t y, u
     c->pipe = p;
     if (!feedback_prepare(c, 1)) return;
     if (!bind_descriptor_groups(c, p, 1)) return;
-    VkPipeline pipeline = half_store_compute_pipeline(c, p);
+    const struct half_store_variant *half = NULL;
+    VkPipeline pipeline = half_store_compute_pipeline(c, p, &half);
     if (!pipeline) return;
+    if (g.dirty_on) dirty_select_writers(c, p, half, &pipeline);
     if (c->push_have[NVN_GPU_SH_CS] && p->stage_push_bytes[NVN_GPU_SH_CS])
         vkCmdPushConstants(c->cb, p->layout, VK_SHADER_STAGE_COMPUTE_BIT,
                            p->stage_push_off[NVN_GPU_SH_CS], p->stage_push_bytes[NVN_GPU_SH_CS],

@@ -1,12 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
 #version 450
 layout(local_size_x = 16) in;
+#ifdef DIRTY_UNCOVERED
+layout(set = 0, binding = 0, std430) buffer Output { uvec4 quads[]; } result;
+#else
 layout(set = 0, binding = 0, std430) buffer Output { uint words[]; } result;
+#endif
+#ifdef DIRTY_MULTI
+layout(set = 0, binding = 1, std430) buffer Extra { uint words[]; } other;
+#endif
 #ifdef DRIVER_BASE
 layout(set = 0, binding = 1, std140) uniform Driver { uvec4 table[50]; } driver;
 #endif
 void main() {
     uint lane = gl_GlobalInvocationID.x;
+#ifdef DIRTY_UNCOVERED
+    if (lane < result.quads[0].x)
+        result.quads[result.quads[1].x + lane] = uvec4(0xd1240000u + lane);
+#elif defined(DIRTY_STATIC)
+    result.words[lane * 2560u + 1u] = 0xd1240000u + lane;
+#elif defined(DIRTY_PAGES)
+    if (lane < result.words[0]) {
+        uint base = gl_NumWorkGroups.x == 3u ? 5u : 1u;
+        uint index = result.words[base + lane];
+#ifdef DIRTY_ATOMIC
+        uint compare = lane == 1u ? 0u : 0xa5a50000u + index;
+        atomicCompSwap(result.words[index], compare, 0xd1240000u + lane);
+#else
+        result.words[index] = 0xd1240000u + lane;
+#endif
+    }
+#ifdef DIRTY_MULTI
+    if (lane < 2u)
+        other.words[other.words[lane]] = 0xd1250000u + lane;
+#endif
+#else
 #ifdef DRIVER_BASE
     uint base = driver.table[49].x;
     uint index = (lane * 80u + 60u + base - (base & ~63u)) >> 2u;
@@ -24,5 +52,6 @@ void main() {
     atomicAdd(result.words[index], lane + 1u);
 #else
     result.words[index] = lane + 1u;
+#endif
 #endif
 }
