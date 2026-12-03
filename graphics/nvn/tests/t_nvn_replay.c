@@ -56,6 +56,7 @@ int nvk_pipe_warm_note_prog(const nvn_gpu_pipe_desc *d, const struct rp_prog *p,
 }
 static int g_flag_clear_only_attachments = -1;
 static int g_flag_bindless_inc = -1;
+static unsigned g_clear_park_flag_reads;
 static int g_flag_state_keep = 1, g_flag_rt_cont = 1, g_flag_clear_park = 1, g_flag_pass_area = 1;   // 用例设：开关 nvk_state_keep / nvk_rt_cont / nvk_clear_park / nvk_pass_area 的值（缺省同产品：都开）
 static int g_flag_pool_memo = 1;   // 用例设：开关 nvk_pool_memo 的值（缺省同产品：开）；备忘每 4096 次查找才重读一次，换值后要用 pm_flag() 推一下
 static int g_flag_land_merge = 1;  // 用例设：开关 nvk_land_merge 的值（缺省同产品：开）；每 256 次登记才重读一次，换值后要用 rp_test_gw_merge_reload() 推一下
@@ -91,7 +92,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_sync_lag")) return g_flag_sync_lag;
     if (!strcmp(name, "nvk_state_keep")) return g_flag_state_keep;
     if (!strcmp(name, "nvk_rt_cont")) return g_flag_rt_cont;
-    if (!strcmp(name, "nvk_clear_park")) return g_flag_clear_park;
+    if (!strcmp(name, "nvk_clear_park")) { g_clear_park_flag_reads++; return g_flag_clear_park; }
     if (!strcmp(name, "nvk_clear_only_attachments")) return g_flag_clear_only_attachments < 0 ? dflt : g_flag_clear_only_attachments;
     if (!strcmp(name, "nvk_pass_area")) return g_flag_pass_area;
     if (!strcmp(name, "nvk_ub_fill_steal")) return g_flag_ub_steal < 0 ? dflt : g_flag_ub_steal;
@@ -3758,6 +3759,107 @@ static void t_pass_state_keep(void) {   // 通道边界不再等于状态边界�
       //（Vulkan：描述符绑定不随管线对象、也不随开/收通道失效，只有布局不兼容才必须重发），所以不重发绑定。
       CHECK(g_npd == 2 && g_pipe_gets - pg0 == 2 && g_bind_calls[0] == 1); }
     g_flag_state_keep = 1; pass_fresh();
+}
+
+static void t_pass_park_occupancy(void) {
+    pass_fresh();
+    g_flag_clear_park = 1;
+    nvn_be_sub_begin();
+    nvn_gpu_cmd c = &g_fake_cmd;
+    unsigned flag_reads = g_clear_park_flag_reads;
+    int pending = 0;
+    for (int i = 0; i < 128; ++i) pending += rp_pass_parked();
+    CHECK(!pending && g_clear_park_flag_reads == flag_reads);
+    printf("park-empty queries=128 property_reads=%u pending=%d\n", g_clear_park_flag_reads - flag_reads, pending);
+
+    tex_t array = mk_tex(901, 0, NVN_FORMAT_RGBA8, 16, 16, 2, 0);
+    array.d.target = NVN_TEXTURE_TARGET_2D_ARRAY;
+    array.d.depth = 2;
+    nvn_tex_layout(&array.d, &array.L);
+    p_set_rt rt = {.n = 1, .color = {&array}, .has_cview = {1}};
+    rt.cview[0] = (view_t){.set_layers = 1, .nlayers = 1, .set_levels = 1, .nlevels = 1};
+    for (int i = 0; i < 128; ++i) rp_pass_set_rt(c, &rt);
+    p_clear_color cc = {.index = 0, .mask = 0xf};
+    // 同一底图的 (0,0)、(0,1)、(1,1) 各占一位；重写最后一项保留顺序。
+    for (int i = 0; i < 4; ++i) {
+        rt.cview[0].min_layer = i > 0;
+        rt.cview[0].base_level = i > 1;
+        rp_pass_set_rt(c, &rt);
+        cc.rgba[0] = (i + 1) * .125f;
+        rp_pass_clear_color(c, &cc, NULL);
+        CHECK(rp_pass_parked() == (i < 3 ? i + 1 : 3));
+    }
+    CHECK(g_npd == 0);
+    g_flag_clear_park = 0;
+    CHECK(rp_pass_parked() == 0);
+    g_flag_clear_park = 1;
+    CHECK(rp_pass_parked() == 3);
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+    CHECK(!rp_pass_parked() && g_npd == 3);
+    for (int i = 0; i < 3 && i < g_npd; ++i) {
+        CHECK(g_pd[i].color[0].load == NVN_GPU_LOAD_CLEAR);
+        CHECK(g_pd[i].color[0].clear.f[0] == (i == 2 ? .5f : (i + 1) * .125f));
+    }
+    nvn_be_sub_begin();
+    rp_pass_set_rt(c, &rt);
+    cc.rgba[0] = .875f;
+    rp_pass_clear_color(c, &cc, NULL);
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+    CHECK(!rp_pass_parked() && g_npd == 4 && g_pd[3].color[0].clear.f[0] == .875f);
+    pass_fresh();
+    nvn_be_sub_begin();
+    rp_pass_set_rt(c, &rt);
+    rp_pass_clear_color(c, &cc, NULL);
+    g_tex_create_fail = 1;
+    CHECK(!rp_pass_begin(c) && rp_pass_parked() == 1 && g_npd == 0);
+    nvn_be_sub_commit();   // 收尾再次失败，清理有主的挂起项。
+    fake_complete(NVN_GPU_DONE_OK);
+    CHECK(!rp_pass_parked() && g_npd == 0);
+    g_tex_create_fail = 0;
+    pass_fresh();
+}
+
+static void t_pass_park_capacity(int move_first) {
+    pass_fresh();
+    g_flag_clear_park = 1;
+    nvn_be_sub_begin();
+    tex_t tex[17];
+    for (int i = 0; i < 17; ++i) tex[i] = mk_tex(970 + i, i * 0x4000, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    if (move_first) {
+        // 第一项从单附件改挂到八附件组，原组此时已没有成员。
+        p_set_rt first = {.n = 1, .color = {&tex[0]}};
+        p_clear_color initial = {.index = 0, .mask = 0xf, .rgba = {.75f}};
+        rp_pass_set_rt(&g_fake_cmd, &first);
+        rp_pass_clear_color(&g_fake_cmd, &initial, NULL);
+        CHECK(rp_pass_parked() == 1);
+    }
+    for (int group = 0; group < 3; ++group) {
+        p_set_rt rt = {.n = group == 2 ? 1 : 8};
+        for (int i = 0; i < rt.n; ++i) rt.color[i] = &tex[group * 8 + i];
+        rp_pass_set_rt(&g_fake_cmd, &rt);
+        for (int i = 0; i < rt.n; ++i) {
+            p_clear_color cc = {.index = i, .mask = 0xf, .rgba = {(group * 8 + i + 1) / 32.f}};
+            rp_pass_clear_color(&g_fake_cmd, &cc, NULL);
+        }
+        CHECK(rp_pass_parked() == (group == 2 ? 9 : (group + 1) * 8));
+    }
+    CHECK(g_npd == 1);
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+    if (move_first) printf("reassigned oldest group: ");
+    printf("park-capacity clear passes=%d pending after commit=%d expected=3/0\n", g_npd, rp_pass_parked());
+    CHECK(g_npd == 3 && !rp_pass_parked());
+    for (int g = 0; g < 3 && g < g_npd; ++g) {
+        const int count = g == 2 ? 1 : 8;
+        CHECK(g_pd[g].ncolor == (unsigned)count);
+        for (int i = 0; i < count; ++i) {
+            CHECK(g_pd[g].color[i].load == NVN_GPU_LOAD_CLEAR);
+            CHECK(g_pd[g].color[i].clear.f[0] == (g * 8 + i + 1) / 32.f);
+        }
+    }
+    pass_fresh();
 }
 
 static void t_pass_clear_park(void) {   // 待折清除跨目标挂起（开关 nvk_clear_park）：清除不马上落地，等下一个把它当附件的通道吃掉
@@ -9472,6 +9574,9 @@ int main(int argc, char **argv) {
     t_pass_rt_continue();
     t_pass_zero_mask();
     t_pass_state_keep();
+    t_pass_park_occupancy();
+    t_pass_park_capacity(0);
+    t_pass_park_capacity(1);
     t_pass_clear_park();
     t_pass_clear_park_tail();
     t_pass_clear_only_attachments();

@@ -674,6 +674,7 @@ static void c_delay_clear_multiple(void) {
     }
     begin_clear_target(&other, NULL);
     CHECK(rp_tex_clear_active == 3 && g_cv.n == 0);
+    CHECK(rp_pass_parked() == 3);   // 普通附件清除表为空时仍须报告独立挂起的 ClearTexture。
     begin_clear_target(&targets[1], NULL);
     CHECK(rp_tex_clear_active == 2 && g_pd[1].color[0].clear.f[1] == 1.0f && g_cv.n == 0);
     nvn_gpu_view a = rp_view_for(&targets[0], NULL, &g_fake_cmd);
