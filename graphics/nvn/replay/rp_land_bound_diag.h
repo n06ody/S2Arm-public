@@ -26,7 +26,8 @@ static inline int rp_land_bound_diag_sample(uint64_t fence) {
 }
 
 int rp_land_bound_diag_active(void);
-int rp_post_gpu_write_diag(uint64_t addr, const struct rp_land_bound_event *event);
+int rp_post_gpu_write_diag(uint64_t addr, const struct rp_land_bound_event *event, unsigned writer);
 void rp_land_bound_diag_merge(uint64_t removed, uint64_t kept);
-uint64_t rp_buf_gpu_write_land_diag(uint64_t pool_key, uint64_t id, int ok, const uint8_t *staged);
+struct nvn_sync_land;
+uint64_t rp_buf_gpu_write_land_diag(uint64_t pool_key, uint64_t id, int ok, const uint8_t *staged, struct nvn_sync_land *profile);
 void nvn_gpu_shader_land_bound_info(nvn_gpu_shader sh, unsigned index, struct rp_land_bound_info *out);

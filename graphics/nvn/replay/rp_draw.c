@@ -10,6 +10,7 @@
 #endif
 #include "rp_exec.h"
 #include "rp_land_bound_diag.h"
+#include "nvn_sync_profile.h"
 #include "rp_state.h"
 #include "rp_res.h"
 // 弱链接[replay]：rp_tex_ensure_storage
@@ -1302,10 +1303,15 @@ static int compute_read_view(nvn_gpu_view v) {
 // 弱链接[replay]：rp_post_gpu_write_diag
 // 弱链接[replay]：nvn_gpu_shader_land_bound_info
 int rp_land_bound_diag_active(void) __attribute__((weak));
-int rp_post_gpu_write_diag(uint64_t, const struct rp_land_bound_event *) __attribute__((weak));
+int rp_post_gpu_write_diag(uint64_t, const struct rp_land_bound_event *, unsigned writer) __attribute__((weak));
 void nvn_gpu_shader_land_bound_info(nvn_gpu_shader, unsigned, struct rp_land_bound_info *) __attribute__((weak));
 uint64_t nvn_gpu_shader_write_end(nvn_gpu_shader, unsigned, unsigned, unsigned, uint32_t) __attribute__((weak));
 int rp_post_gpu_write_prefix(uint64_t, uint64_t, uint64_t) __attribute__((weak));
+// 弱链接[replay]：rp_post_gpu_write_typed
+int rp_post_gpu_write_typed(uint64_t, uint64_t, unsigned) __attribute__((weak));
+static int post_typed(uint64_t addr, uint64_t len, unsigned writer) {
+    return rp_post_gpu_write_typed ? rp_post_gpu_write_typed(addr, len, writer) : rp_post_gpu_write(addr, len);
+}
 // 首个会话直接派发；退出时只清缓存，以便下个会话使用自己的属性值。
 static int g_land_bound = -1;
 static int land_bound_on(void) {
@@ -1586,6 +1592,8 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
                         end = nvn_gpu_shader_write_end(pg->sh[pi], i, e->set, e->binding, g_disp_dim[0]);
                         if (end > padding && end - padding < bytes) copy_bytes = end - padding;
                     }
+                    const unsigned writer = st != 5 ? NVN_SYNC_WRITE_GFX_SSBO : !sbufp ? NVN_SYNC_WRITE_CS_UBOP :
+                                            g_disp_ind ? NVN_SYNC_WRITE_CS_INDIRECT : NVN_SYNC_WRITE_CS_SSBO;
                     if (direct && bytes >= RP_LAND_BOUND_DIAG_MIN && rp_land_bound_diag_active &&
                         rp_post_gpu_write_diag && nvn_gpu_shader_land_bound_info && rp_land_bound_diag_active()) {
                         struct rp_land_bound_event event = {.binding_bytes = bytes, .copy_bytes = copy_bytes,
@@ -1595,9 +1603,9 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
                         if (end) event.info.reason = end <= padding ? "bound-before-window" :
                                       copy_bytes == bytes ? "bound-covers-window" : "prefix";
                         if (!event.info.reason) event.info.reason = land_bound_on() ? "no-proof" : "disabled";
-                        rp_post_gpu_write_diag(sb->addr, &event);
+                        rp_post_gpu_write_diag(sb->addr, &event, writer);
                     } else if (copy_bytes < bytes) rp_post_gpu_write_prefix(sb->addr, bytes, copy_bytes);
-                    else rp_post_gpu_write(sb->addr, bytes); }
+                    else post_typed(sb->addr, bytes, writer); }
                 o->u.b.buf = gb; o->u.b.off = go; o->u.b.len = wl; break; }
             case NVN_RB_UBOA: {
                 const struct uboa_binding *p = &g_uboa[pool_row(st)][i];
@@ -3016,7 +3024,8 @@ static const char *image_tbuf_resolve(nvn_gpu_cmd c, const struct rp_prog *pg, i
     const int write = (e->access & NVN_GPU_ACC_W) != 0;
     const char *why = texel_bind(c, buf, off, bytes, base.bytes, vfmt, gfx ? 2 : 1, write, out);
     if (why) return why;
-    if (write) rp_post_gpu_write((uint64_t)(uintptr_t)t.mem, bytes);
+    if (write) post_typed((uint64_t)(uintptr_t)t.mem, bytes,
+                          gfx ? NVN_SYNC_WRITE_GFX_IMAGE_BUFFER : NVN_SYNC_WRITE_CS_IMAGE_BUFFER);
     return NULL;
 }
 void rp_dispatch(nvn_gpu_cmd c, const p_dispatch *dp, const void *rec) {

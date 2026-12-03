@@ -107,6 +107,7 @@ int rp_pass_is_open(void) { return 0; }
 int rp_pass_draws(void) { return 0; }
 int rp_pass_split_ok(void) { return 0; }
 void rp_pass_end(nvn_gpu_cmd c) { (void)c; }
+void rp_pass_end_reason(nvn_gpu_cmd c, unsigned reason) { (void)c; (void)reason; }
 void rp_pass_flush(nvn_gpu_cmd c) { (void)c; }
 void rp_pass_flush_copy(nvn_gpu_cmd c) { rp_pass_flush(c); }
 int rp_tex_clear_active;   // 本隔离夹具没有待清除的附件
@@ -143,6 +144,10 @@ uint64_t rp_buf_gpu_write_note_prefix(uint64_t addr, uint64_t len, uint64_t copy
     }
     return ++g_diag_notes;
 }
+uint64_t rp_buf_gpu_write_note_profile(uint64_t addr, uint64_t len, uint64_t copy_len, uint64_t *pool_key, int *merged, uint16_t writers) {
+    (void)writers;
+    return rp_buf_gpu_write_note_prefix(addr, len, copy_len, pool_key, merged);
+}
 void rp_buf_gpu_write_land(uint64_t pool_key, uint64_t id, int ok) { (void)pool_key; (void)id; (void)ok; }
 // 计时夹具不录贴图上传，若收到前置段撤销通知应报红。
 void rp_res_xfer_aborted(uint64_t sub) { (void)sub; CHECK(0); }
@@ -150,11 +155,11 @@ void rp_res_xfer_aborted(uint64_t sub) { (void)sub; CHECK(0); }
 void rp_buf_gpu_write_snapshot(const struct rp_gpu_write_ref *refs, uint32_t count, nvn_gpu_readback_span *spans) {
     (void)refs; (void)count; (void)spans; CHECK(0);
 }
-void rp_buf_gpu_write_land_from(uint64_t pool_key, uint64_t id, int ok, const uint8_t *staged) {
-    (void)pool_key; (void)id; (void)ok; (void)staged; CHECK(g_diag_run);
+void rp_buf_gpu_write_land_from(uint64_t pool_key, uint64_t id, int ok, const uint8_t *staged, struct nvn_sync_land *profile) {
+    (void)profile; (void)pool_key; (void)id; (void)ok; (void)staged; CHECK(g_diag_run);
 }
-uint64_t rp_buf_gpu_write_land_diag(uint64_t pool_key, uint64_t id, int ok, const uint8_t *staged) {
-    (void)pool_key; (void)staged;
+uint64_t rp_buf_gpu_write_land_diag(uint64_t pool_key, uint64_t id, int ok, const uint8_t *staged, struct nvn_sync_land *profile) {
+    (void)profile; (void)pool_key; (void)staged;
     g_diag_lands++;
     return ok && id == 1 ? 4194304 : 0;
 }

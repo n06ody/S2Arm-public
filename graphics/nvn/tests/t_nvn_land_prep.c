@@ -130,7 +130,7 @@ static void protected_landing(void) {
     const uint64_t id = note(dst, COPY + BLOCK, COPY, &key);
     const uint64_t before = mp_calls(), stamp = nvn_dirty_now();
     const sig_atomic_t before_signals = signals;
-    rp_buf_gpu_write_land_from(key, id, 1, src);
+    rp_buf_gpu_write_land_from(key, id, 1, src, NULL);
     const uint64_t mprotects = mp_calls() - before;
     const int faults = signals - before_signals;
     const int exact = !memcmp(dst, src, COPY);
@@ -148,7 +148,7 @@ static void protected_landing(void) {
     const uint64_t retry = note(dst, COPY, COPY, &key);
     const uint64_t writable = mp_calls();
     memset(src, 0x63, COPY);
-    rp_buf_gpu_write_land_from(key, retry, 1, src);
+    rp_buf_gpu_write_land_from(key, retry, 1, src, NULL);
     CHECK(mp_calls() == writable && signals == before_signals);
     CHECK(!memcmp(dst, src, COPY));
     printf("writable landing mprotect=0 exact=1\n");
@@ -161,9 +161,9 @@ static void skipped_landing(void) {
     uint64_t key = 0;
     CHECK(!rp_buf_gpu_write_note_prefix((uintptr_t)guest, BLOCK, 0, &key, NULL));
     uint8_t unused = 0;
-    rp_buf_gpu_write_land_from(key, 0, 1, &unused);   // 没有可落地的登记
+    rp_buf_gpu_write_land_from(key, 0, 1, &unused, NULL);   // 没有可落地的登记
     const uint64_t id = note(guest, BLOCK, 1, &key);
-    rp_buf_gpu_write_land_from(key, id, 0, &unused);  // 后端未执行
+    rp_buf_gpu_write_land_from(key, id, 0, &unused, NULL);  // 后端未执行
     CHECK(!rp_buf_gpu_write_pending((uintptr_t)guest, 1));
     CHECK(mp_calls() == before && prepare_calls == calls);
     CHECK(nvn_dirty_now() == stamp && nvn_dirty_page_armed(nvn_dirty_span(guest, POOL), guest));
@@ -188,7 +188,7 @@ static void boundary_landing(size_t page) {
     const sig_atomic_t before_signals = signals;
     uint64_t key = 0;
     const uint64_t id = note(dst, 2 * BLOCK, page, &key);
-    rp_buf_gpu_write_land_from(key, id, 1, src);
+    rp_buf_gpu_write_land_from(key, id, 1, src, NULL);
     CHECK(mp_calls() - before == 2 && signals == before_signals);
     CHECK(!memcmp(dst, src, page) && dst[-1] == 0x63 && dst[page] == 0x63);
     CHECK(!nvn_dirty_page_armed(left, boundary - BLOCK) && !nvn_dirty_page_armed(right, boundary + BLOCK - page));
@@ -206,7 +206,7 @@ static void boundary_landing(size_t page) {
 struct landing { uint64_t key, id; uint8_t source[32]; };
 static void *complete_landing(void *opaque) {
     const struct landing *landing = opaque;
-    rp_buf_gpu_write_land_from(landing->key, landing->id, 1, landing->source);
+    rp_buf_gpu_write_land_from(landing->key, landing->id, 1, landing->source, NULL);
     return NULL;
 }
 
