@@ -7074,6 +7074,49 @@ static void t_pipe_fail_table(void) {
     g_pipe_rc = 0; g_pipe_why = NULL; nvn_be_set_frame(0); pass_fresh();
 }
 
+// Disabled blend factors do not participate in the pipeline recipe. Re-enable
+// blending to prove the same factor and equation changes are still observable.
+static void t_disabled_blend_pipe_key(void) {
+    for (unsigned enabled = 0; enabled < 2; enabled++) {
+        nvn_gpu_pipe_desc original;
+        for (unsigned variant = 0; variant < 2; variant++) {
+            pass_fresh(); rp_draw_reset();
+            memset(&g_fprog, 0, sizeof g_fprog);
+            g_fprog.sh[0] = &g_fsh[0]; g_fprog.sh[1] = &g_fsh[1]; g_fprog.color_out_mask = 0xf;
+            g_resolve_rc = 0;
+            tex_t rt = mk_tex(865, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+            stream s = {0}; put_set_rt(&s, &rt, NULL);
+            const color_st color = {.blend_en = enabled, .logic_op = NVN_LOGIC_OP_COPY};
+            const blend_st blend = {
+                .src_rgb = variant ? NVN_BLEND_FUNC_SRC_ALPHA : NVN_BLEND_FUNC_ONE,
+                .dst_rgb = NVN_BLEND_FUNC_ONE,
+                .src_a = NVN_BLEND_FUNC_ONE,
+                .dst_a = NVN_BLEND_FUNC_ZERO,
+                .eq_rgb = variant ? NVN_BLEND_EQUATION_SUB : NVN_BLEND_EQUATION_ADD,
+                .eq_a = NVN_BLEND_EQUATION_ADD,
+            };
+            put_state(&s, 1, &color, sizeof color);
+            put_state(&s, 0, &blend, sizeof blend);
+            q_draw(&s); end(&s);
+            const int gets = g_pipe_gets, draws = g_gdraws;
+            submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+            CHECK(g_pipe_gets == gets + 1 && g_gdraws == draws + 1);
+            CHECK(g_last_pdesc.cfmt[0] == NVN_FORMAT_RGBA8 && (g_last_pdesc.chmask.mask & 0xf) == 0xf);
+            CHECK((g_last_pdesc.color.blend_en & 1) == enabled);
+            if (enabled) {
+                CHECK(g_last_pdesc.blend[0].src_rgb == blend.src_rgb && g_last_pdesc.blend[0].eq_rgb == blend.eq_rgb);
+            }
+            if (!variant) original = g_last_pdesc;
+            else {
+                const int same = memcmp(&original, &g_last_pdesc, sizeof original) == 0;
+                printf("PIPE_BLEND_KEY enabled=%u same=%d expected=%u\n", enabled, same, !enabled);
+                CHECK(same == !enabled);
+            }
+        }
+    }
+    pass_fresh();
+}
+
 // 状态记录里不是状态的位（位域没占满的填充：游戏状态对象没写到的内存残留）不进管线描述：每类状态、残留填什么，交给后端的描述都逐字节等于残留为 0 的那份
 //   （后端按整份字节判等与散列，逐字节相等就是同一条管线；按需后台的待定表也按整份字节比）。负对照：只差一个有定义的位，描述必须不同。
 //   残留取遍单个位与全 1：期望值（残留为 0 的那份）由用例自己拼，不依赖被测的清零。
@@ -7105,6 +7148,10 @@ static void t_state_reserved_bits(void) {
             memset(&g_fprog, 0, sizeof g_fprog); g_fprog.sh[0] = &g_fsh[0]; g_fprog.sh[1] = &g_fsh[1]; g_fprog.color_out_mask = 0xffffffffu; g_resolve_rc = 0;
             tex_t rt = mk_tex(864, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
             stream s = {0}; put_set_rt(&s, &rt, NULL);
+            if (k[i].kind == 0) {
+                const color_st color = {.blend_en = 1, .logic_op = NVN_LOGIC_OP_COPY};
+                put_state(&s, 1, &color, sizeof color);
+            }
             put_state(&s, k[i].kind, &v, k[i].kind == 0 || k[i].kind == 5 ? 8 : 4);
             p_draw *d = put(&s, OP_DRAW, sizeof *d); d->prim = 4; d->count = 3; end(&s);
             const int gets = g_pipe_gets; submit1(&s); fake_complete(NVN_GPU_DONE_OK);
@@ -9471,6 +9518,7 @@ int main(int argc, char **argv) {
     t_draw();
     t_arena697_detail();
     t_logic_op_accounting();
+    t_disabled_blend_pipe_key();
     t_state_reserved_bits();
     t_pipe_fail_table();
     t_gs_dirty_and_topology();
