@@ -275,6 +275,7 @@ struct nvn_gpu_pipe_s {
     VkFormat *stage_tfmt[6];
     int8_t texel_binds;   // 有没有纹素缓冲类的绑定项：0 还没数，1 有，-1 没有（见 bind_descriptor_groups）
     uint32_t stage_nent[6];
+    uint8_t fb_sample_stages, fb_image_stages; // 图形布局中可能访问采样图或存储图的阶段
     uint32_t stage_push_off[6], stage_push_bytes[6];
     nvn_gpu_pipe_desc key;
     uint32_t actual_samples; // 主机实际管线样本数；key 保留请求以匹配预热与查找。
@@ -475,6 +476,7 @@ struct nvn_gpu_cmd_s {
     struct { nvn_gpu_buf buf; uint64_t off; } vbuf[16];
     struct { nvn_gpu_binding b; } binds[6][64];   // 每阶段一张表，bind 只替换该阶段
     uint32_t nbinds[6];
+    uint64_t fb_sample_binds[5], fb_image_binds[5]; // 位号对应本段实际绑定槽
     uint8_t pool_active;
     nvn_gpu_pool_table pool_binds[6][64];  // 各阶段布局项上的池快照，cmd_ref 保活
     VkDescriptorPool *pool_dpools; uint32_t pool_ndpools, pool_dpool_cap;
@@ -5862,6 +5864,8 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
         for (uint32_t i = 0; i < p->stage_nent[st] && p->stage_ents[st]; i++) {
             const nvn_gpu_layout_ent *e = &p->stage_ents[st][i];
             const int img = e->cls == NVN_GPU_RES_TEX || e->cls == NVN_GPU_RES_TEX_SAMP || e->cls == NVN_GPU_RES_IMAGE;
+            if (e->cls == NVN_GPU_RES_IMAGE) p->fb_image_stages |= 1u << st;
+            else if (img) p->fb_sample_stages |= 1u << st;
             const int wr = (e->access & NVN_GPU_ACC_W) != 0;
             if (st != NVN_GPU_SH_FS && (img || wr)) p->pd_prefrag = 1;
             if (wr) p->pd_store = 1;
@@ -7171,6 +7175,7 @@ void nvn_gpu_bind(nvn_gpu_cmd ch, nvn_gpu_stage st, const nvn_gpu_binding *b, ui
         }
     }
     uint32_t count = 0;
+    uint64_t samples = 0, images = 0;
     for (uint32_t i = 0; i < n && i < 64; i++) {
         if (b[i].ent < 64 && c->pool_binds[st][b[i].ent]) {
             set_sticky(c, NVN_GPU_E_LAYOUT, "普通绑定与池表使用相同布局项"); return;
@@ -7182,6 +7187,10 @@ void nvn_gpu_bind(nvn_gpu_cmd ch, nvn_gpu_stage st, const nvn_gpu_binding *b, ui
         const nvn_gpu_layout_ent *e = c->pipe->stage_nent[st] ? &c->pipe->stage_ents[st][b[i].ent] : NULL;
         if (e && e->cls != b[i].cls) { set_sticky(c, NVN_GPU_E_LAYOUT, "绑定项 %u 类别 %u != 布局 %u", i, b[i].cls, e->cls); return; }
         struct nvn_gpu_tex_s *bt = bind_tex_of(&b[i]);
+        if (bt && st != NVN_GPU_SH_CS) {
+            if (b[i].cls == NVN_GPU_RES_IMAGE) images |= UINT64_C(1) << count;
+            else samples |= UINT64_C(1) << count;
+        }
         if (bt && bt->samples == 1 && (bt->target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE || bt->target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY)) {
             set_sticky(c, NVN_GPU_E_UNSUPPORTED, "msaa_sampled_single: 多重采样纹理降为单采样后不能作为多采样着色器输入"); return;
         }
@@ -7209,6 +7218,10 @@ void nvn_gpu_bind(nvn_gpu_cmd ch, nvn_gpu_stage st, const nvn_gpu_binding *b, ui
         count++;
     }
     c->nbinds[st] = count;
+    if (st != NVN_GPU_SH_CS) {
+        c->fb_sample_binds[st] = samples;
+        c->fb_image_binds[st] = images;
+    }
 }
 
 // 测试读数：各类状态命令实际录了几次（下标同 ES_*：管线、视口、裁剪、混合常量、模板、深度偏移、顶点缓冲、索引缓冲、push）
