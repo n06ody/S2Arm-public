@@ -36,12 +36,18 @@ TEST_TARGETS += native-test-nvn_replay
 
 # native-test-nvn_res：资源池与绑定构造的省重（贴图内容纪元 / 整组绑定沿用 / 驱动段暂存按内容命中 / 换管线按布局立脏）。
 # 与 t_nvn_replay 共用同一份替身（重命名它的 main 后 include）。
+ifeq ($(shell uname -s),Linux)
+NVN_GUEST_ZERO_TEST_FLAGS = -DS2A_TEST_GUEST_ZERO -Wl,--wrap=mincore -Wl,--wrap=pread
+endif
 .PHONY: native-test-nvn_res
 native-test-nvn_res:
 	@mkdir -p $(BUILD)/tests
-	$(CC) $(CFLAGS) -DS2A_TEST_TEX_BYTES -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	$(CC) $(CFLAGS) $(NVN_GUEST_ZERO_TEST_FLAGS) -DS2A_TEST_TEX_BYTES -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
 	  -o $(BUILD)/tests/t_nvn_res graphics/nvn/tests/t_nvn_res.c graphics/nvn/tests/nvn_clear_view_unused.c graphics/nvn/tests/count_buf_lookups.c graphics/nvn/tests/count_resource_locks.c $(filter-out $(NVN_REPLAY_DIR)/rp_buf.c $(NVN_REPLAY_DIR)/rp_res.c,$(NVN_REPLAY_CORE)) $(NVN_REPLAY_WEAK) -lm
 	timeout 30 $(BUILD)/tests/t_nvn_res
+ifeq ($(shell uname -s),Linux)
+	timeout 30 $(BUILD)/tests/t_nvn_res --guest-zero
+endif
 	timeout 30 $(BUILD)/tests/t_nvn_res --dirtylog-off   # 开关 nvk_buf_dirtylog 关：贴图核对走整张逐页比（同修前）
 	@echo '✓ t_nvn_res：贴图内容按纪元只查一次（换段重查 / 写后重传 / WriteTexels 强制作废）/ 连续同参数绘制第二笔整组沿用 / 驱动段暂存按内容命中 / 换管线按布局立脏'
 TEST_TARGETS += native-test-nvn_res

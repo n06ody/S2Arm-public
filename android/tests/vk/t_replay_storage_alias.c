@@ -13,6 +13,11 @@ void rp_perf_add(int i, uint64_t n) { (void)i; (void)n; }
 uint64_t rp_sub_serial(void) { return fixture_fence_value + 1; }
 uint64_t rp_seg_serial(void) { return fixture_fence_value + 1; }
 int rp_buf_gpu_pending(uint64_t addr, uint64_t n) { (void)addr; (void)n; return 0; }
+// This fixture does not establish the guest mapping and page provenance needed to skip reading bytes.
+int rp_buf_guest_zero(const void *src, size_t size, const void *pool) {
+    (void)src; (void)size; (void)pool;
+    return 0;
+}
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *sub) { *sub = rp_sub_serial(); return active; }
 
 // 此夹具只有计算和传输命令，始终处在渲染通道外。
