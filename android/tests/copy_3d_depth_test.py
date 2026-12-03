@@ -49,7 +49,7 @@ preamble = r'''
 #define REF_TEX 1
 #define REF_BUF 2
 struct nvn_gpu_tex_s { uint32_t w,h,depth,levels,target,layers,format,nvn_format,aspect; VkImage image; int bc_decoded; };   /* bc_decoded：压缩贴图现解；本测试的贴图都不是 */
-struct nvn_gpu_buf_s { VkBuffer buffer; uint64_t size; };
+struct nvn_gpu_buf_s { VkBuffer buffer; uint64_t size; VkDeviceSize mirror_allocation; };
 struct nvn_gpu_cmd_s { int sticky,in_pass,xfer_dirty,wb_active,tb_active; VkCommandBuffer cb; };
 static const struct { VkPipeline pipe; } g_d24_readback = {.pipe = VK_NULL_HANDLE};
 static const struct { int tex_upload_pool; } g = {0};
@@ -87,7 +87,7 @@ bc_stub = bc_signature + r''' {
 '''
 # The new decoded-BC upload path is outside this bounds fixture too.
 bc_upload_stub = bc_upload_signature + r''' {
-    (void)c; (void)t; (void)level; (void)layer; (void)r; (void)b; (void)off; (void)row_bytes; (void)image_bytes;
+    (void)c; (void)t; (void)level; (void)layer; (void)r; (void)b; (void)off; (void)row_bytes; (void)image_bytes; (void)deswizzled;
     bc_upload_calls++; set_sticky(c, NVN_GPU_E_UNSUPPORTED, "BC upload not implemented by bounds fixture");
 }
 '''
@@ -107,6 +107,17 @@ cold_write_stub = cold_write_signature + r'''
     last_cold_write.bytes = bytes;
     last_cold_write.writer = writer;
     last_cold_write.exact = exact;
+}
+'''
+# This bounds fixture only uses coherent mappings. A call into the
+# non-coherent write ledger is outside its contract.
+mirror_src = (root / 'android/native/nvn/backend_vulkan_mirror.inc').read_text()
+match = re.search(r'^static void mirror_write_rows\([^{};]*\)(?=\s*{)', mirror_src, re.MULTILINE)
+if not match:
+    raise RuntimeError('production mirror_write_rows signature not found')
+mirror_stub = match.group(0) + r''' {
+    (void)b; (void)off; (void)packed; (void)pitch; (void)rows; (void)slice_rows; (void)slices;
+    set_sticky(c, NVN_GPU_E_UNSUPPORTED, "non-coherent path outside 3D copy bounds fixture");
 }
 '''
 # #1581 K：一个拷贝区域只取一个面——面选择（copy_face_aspect）与 copy_buf_tex_impl 的 face / source_ready 取值在函数外，一起切出来
@@ -185,7 +196,7 @@ with tempfile.TemporaryDirectory(prefix='copy-3d-depth-') as path:
         if (sysinc / name).exists(): (inc / name).symlink_to(sysinc / name)
     def run(name, stub, body, expected=None):
         c_file = d / (name + '.c'); exe = d / name
-        c_file.write_text(preamble + stub + bc_upload_stub + d24_readback_stub + cold_write_stub + body + main)
+        c_file.write_text(preamble + stub + bc_upload_stub + d24_readback_stub + cold_write_stub + mirror_stub + body + main)
         subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra', '-Werror',
                         '-I' + str(inc), '-I' + str(root/'graphics/nvn/gfx/nvn'),
                         '-I' + str(root/'graphics/nvn/gfx/nvn/include'),

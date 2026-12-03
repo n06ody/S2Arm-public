@@ -198,6 +198,8 @@ int nvn_gpu_readback_enabled(void) __attribute__((weak));
 int nvn_gpu_readback_cmd_enabled(nvn_gpu_cmd c) __attribute__((weak));
 // 弱链接[replay]：nvn_gpu_readback_record
 uint64_t nvn_gpu_readback_record(nvn_gpu_cmd c, nvn_gpu_readback_span *spans, uint32_t count) __attribute__((weak));
+// 弱链接[replay]：nvn_vk_mirror_readback_oom
+void nvn_vk_mirror_readback_oom(nvn_gpu_cmd) __attribute__((weak));
 
 static int compare_write_ref(const void *a, const void *b) {
     const struct rp_gpu_write_ref *x = a, *y = b;
@@ -213,8 +215,10 @@ static void sub_record_readback(struct sub *s, nvn_gpu_cmd c) {
     nvn_gpu_readback_span local_spans[16] = {0};
     struct rp_gpu_write_ref *refs = count <= 16 ? local_refs : calloc(count, sizeof *refs);
     nvn_gpu_readback_span *spans = count <= 16 ? local_spans : calloc(count, sizeof *spans);
-    if (!refs || !spans) red("%s", "回写暂存：复制表分配失败，使用镜像回写");
-    else {
+    if (!refs || !spans) {
+        red("%s", "回写范围表分配失败");
+        if (nvn_vk_mirror_readback_oom) nvn_vk_mirror_readback_oom(c);
+    } else {
         for (uint32_t i = 0; i < count; i++)
             refs[i] = (struct rp_gpu_write_ref){s->gw[i].pool_key, s->gw[i].id, i};
         qsort(refs, count, sizeof *refs, compare_write_ref);
@@ -509,6 +513,9 @@ static void seg_cut(int next_occ) {
     rp_dirty_all();
 }
 
+// 弱链接[replay]：nvn_vk_mirror_read_u64
+int nvn_vk_mirror_read_u64(nvn_gpu_buf, uint64_t, uint64_t *) __attribute__((weak));
+
 // The producer and the CPU read are ordered by the existing segment fence.
 // Keep public completion and GPU writeback on the logical submission's tail.
 int rp_readback_u64(nvn_gpu_cmd *cmd, const nvn_gpu_readback_span *reads, uint32_t count, uint64_t *values) {
@@ -521,6 +528,10 @@ int rp_readback_u64(nvn_gpu_cmd *cmd, const nvn_gpu_readback_span *reads, uint32
         !nvn_gpu_ok(nvn_gpu_fence_wait(g_fence + g_mid, 5000000000ull, NULL))) return 0;
     // rp_buf_hold_begin keeps these mirror references alive across the cut.
     for (uint32_t i = 0; i < count; i++) {
+        const int cached = nvn_vk_mirror_read_u64
+            ? nvn_vk_mirror_read_u64(reads[i].src, reads[i].offset, &values[i]) : 0;
+        if (cached < 0) return 0;
+        if (cached) continue;
         const uint8_t *mapped = nvn_gpu_buf_cpu(reads[i].src);
         if (!mapped) return 0;
         memcpy(&values[i], mapped + reads[i].offset, sizeof values[i]);

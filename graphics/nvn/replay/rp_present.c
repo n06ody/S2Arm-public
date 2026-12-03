@@ -37,6 +37,8 @@ static uint64_t g_tc_wall0, g_tc_cpu0;                           // 上一次上
 static uint64_t g_tc_wall, g_tc_cpu, g_tc_n, g_tc_cross;          // 窗口累计：同线程样本的墙钟、CPU、样本数；跨线程样本数
 // 弱链接[replay]：nvn_gpu_gputime_win_take（后端调试读数 nvk_gputime 的窗口累计：GPU 段内纳秒 / 段间空着纳秒 / 段数，取走清零）
 void nvn_gpu_gputime_win_take(uint64_t out[3]) __attribute__((weak));
+// 弱链接[replay]：nvn_vk_mirror_report_window（缓存镜像，同一诊断窗口）
+void nvn_vk_mirror_report_window(void) __attribute__((weak));
 static uint64_t tc_thread_cpu_ns(void) { struct timespec t; return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) ? 0 : (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static pthread_mutex_t g_pmu = PTHREAD_MUTEX_INITIALIZER;
 static nvn_gpu_surface g_surf; static int g_hz;
@@ -320,6 +322,7 @@ static uint64_t present_impl(const tex_t *t, double period_s, const int crop[4],
             rp_perf_add(rp_sub_tid() == (long)(uintptr_t)pthread_self() ? RP_PERF_SUB_TID_SAME : RP_PERF_SUB_TID_OTHER, 1);   // 三条时间线：最近一次提交是不是也在上屏这条线程上
             fseg_frame(&g_fseg, now, atomic_load_explicit(&g_tgt_itv, memory_order_relaxed), atomic_load_explicit(&g_tgt_set_ns, memory_order_relaxed));
             if (now - t_last >= 5000000000ull) {
+                if (nvn_vk_mirror_report_window) nvn_vk_mirror_report_window();
                 uint64_t pf[RP_PERF_N], nd = 0, nsk = 0; rp_perf_take(pf); rp_draw_stats(&nd, &nsk);
                 { char pb[1024]; if (rp_pipe_fail_summary(pb, sizeof pb)) nvn_plat_log(NVN_PLAT_LOG_INFO, "present", pb); }   // 图形管线失败分类：有新失败 / 新挡下的窗口才打
                 uint64_t fr = g_n_shown + 1 - n_last; double sec = (double)(now - t_last) / 1e9, f = fr ? (double)fr : 1.0;

@@ -9,6 +9,7 @@
 #include "nvn_dirty.h"
 #include "nvn_refl.h"
 #include "rp_shader.h"
+#include <sys/mman.h>
 
 static nvn_gpu_err test_err;
 static struct rp_prog gfx, compute;
@@ -23,6 +24,26 @@ int rp_tex_clear_active;   // The fixture never records delayed texture clears.
     fprintf(stderr, "UBOA fixture line %d: %s (%d %s)\n", __LINE__, #expr, test_err.rc.code, test_err.why); \
     exit(2); \
 } } while (0)
+
+static void fixture_millisecond(void) {
+    const struct timespec pause = {.tv_nsec = 1000000};
+    nanosleep(&pause, NULL);
+}
+#include "replay_mirror_memory_fixture.h"
+
+static atomic_int land_gate, land_entered, land_release;
+void rp_test_pool_gone(void) {
+    REQUIRE(!atomic_load(&land_gate));
+    REQUIRE(!atomic_load(&land_entered) || atomic_load(&land_release));
+}
+void rp_test_land_copy(void *dst, const void *src, size_t size) {
+    if (atomic_exchange(&land_gate, 0)) {
+        atomic_store(&land_entered, 1);
+        for (unsigned i = 0; i < 4000 && !atomic_load(&land_release); i++) fixture_millisecond();
+        REQUIRE(atomic_load(&land_release));
+    }
+    memcpy(dst, src, size);
+}
 
 void dm_fault_hook_register(int (*fn)(void *, int, void *)) { REQUIRE(fn != NULL); }
 void dm_guest_write_prep_register(void (*fn)(void *, size_t)) { prepare_write = fn; }
@@ -145,6 +166,151 @@ static void inline_pointer(uint64_t location, uint64_t value) {
     if (!rp_op_update_ub_gpu(g_cmd, op, op)) rp_op_update_ub(op, op);
 }
 
+static void *commit_next(void *arg) {
+    atomic_store((atomic_int *)arg, 1);
+    commit_replay();
+    return NULL;
+}
+
+static unsigned test_landing_overlap(const char *dir, uint64_t addr, int overlap) {
+    const uint64_t second = addr + (overlap ? 32 : nvn_dirty_page_size());
+    const uint64_t first_value = 0x12345678, second_value = 0xabcdef;
+    nvn_be_sub_begin();
+    producer(dir, addr, first_value);
+    prepare_write((void *)(uintptr_t)addr, sizeof first_value);
+    atomic_store(&land_gate, 1);
+    const uint64_t first = nvn_be_sub_commit();
+    for (unsigned i = 0; i < 4000 && !atomic_load(&land_entered); i++) fixture_millisecond();
+    REQUIRE(atomic_load(&land_entered) && !rp_fence_done(first));
+
+    nvn_be_sub_begin();
+    producer(dir, second, second_value);
+    prepare_write((void *)(uintptr_t)second, sizeof second_value);
+    const unsigned submitted = atomic_load(&fixture_submits);
+    pthread_t next;
+    atomic_int started = 0;
+    REQUIRE(!pthread_create(&next, NULL, commit_next, &started));
+    for (unsigned i = 0; i < 4000 && !atomic_load(&started); i++) fixture_millisecond();
+    REQUIRE(atomic_load(&started));
+    // The fake scheduler holds a real successful fence's callback. Baseline
+    // and the disjoint negative control can both drive vkQueueSubmit here.
+    for (unsigned i = 0; i < 200 && atomic_load(&fixture_submits) == submitted; i++) fixture_millisecond();
+    const int early = atomic_load(&fixture_submits) != submitted;
+    atomic_store(&land_release, 1);
+    REQUIRE(!pthread_join(next, NULL));
+    const int intact = !memcmp((void *)(uintptr_t)addr, &first_value, sizeof first_value) &&
+        !memcmp((void *)(uintptr_t)second, &second_value, sizeof second_value);
+    const unsigned bad = early == overlap || !intact;
+    printf("UBOA %s early_submit=%d intact=%d bad=%u\n", overlap ? "same-atom" : "different-atom", early, intact, bad);
+    return bad;
+}
+
+int nvn_vk_mirror_host_copy(nvn_gpu_buf b, uint64_t off, const void *src, uint64_t bytes);
+uint64_t nvn_vk_mirror_create(uint64_t bytes, nvn_gpu_buf *out);
+void nvn_vk_mirror_report_window(void);
+
+static unsigned test_cache_ownership(void) {
+    uint8_t zero[1024] = {0}, replacement[1024];
+    memset(replacement, 0x5a, sizeof replacement);
+    nvn_gpu_buf in_use, spare;
+    REQUIRE(nvn_vk_mirror_create(sizeof zero, &in_use) == FIXTURE_ATOM);
+    REQUIRE(nvn_vk_mirror_create(sizeof zero, &spare) == FIXTURE_ATOM);
+    nvn_gpu_buf readback = make_buf(2 * sizeof zero, NVN_GPU_MEM_SHARED, NULL);
+    REQUIRE(readback && nvn_vk_mirror_host_copy(in_use, 0, zero, sizeof zero) == 1);
+    nvn_vk_mirror_report_window();
+
+    nvn_be_sub_begin();
+    nvn_gpu_copy_buf(g_cmd, in_use, 0, readback, 0, sizeof zero);
+    atomic_store(&fixture_submit_gate, 1);
+    pthread_t worker;
+    atomic_int started = 0;
+    REQUIRE(!pthread_create(&worker, NULL, commit_next, &started));
+    for (unsigned i = 0; i < 4000 && !atomic_load(&fixture_submit_entered); i++) fixture_millisecond();
+    REQUIRE(atomic_load(&fixture_submit_entered));
+    // We are inside the driver entry point, before the Vulkan queue accepts
+    // the work. The reservation denies writes to one allocation only.
+    const int busy = nvn_vk_mirror_host_copy(in_use, 0, replacement, sizeof replacement);
+    const int independent = nvn_vk_mirror_host_copy(spare, 0, replacement, sizeof replacement);
+    atomic_store(&fixture_submit_release, 1);
+    REQUIRE(!pthread_join(worker, NULL));
+
+    // Force an invalidate of a partial atom. It must keep the adjacent bytes.
+    REQUIRE(nvn_vk_mirror_host_copy(spare, 1, replacement, 1) == 1);
+    nvn_be_sub_begin();
+    nvn_gpu_copy_buf(g_cmd, spare, 0, readback, sizeof zero, sizeof replacement);
+    commit_replay();
+    const uint8_t *mapped = nvn_gpu_buf_cpu(readback);
+    const int intact = !memcmp(mapped, zero, sizeof zero);
+    const int copied = !memcmp(mapped + sizeof zero, replacement, sizeof replacement);
+    const unsigned bad = (busy != 0) + (independent != 1) + !intact + !copied;
+    nvn_vk_mirror_report_window();
+    printf("UBOA cache-ownership busy=%d independent=%d intact=%d copied=%d bad=%u\n",
+           busy, independent, intact, copied, bad);
+    nvn_gpu_buf_release(readback, NULL, NULL);
+    nvn_gpu_buf_release(spare, NULL, NULL);
+    nvn_gpu_buf_release(in_use, NULL, NULL);
+    return bad;
+}
+
+static unsigned test_partial_atom(nvn_gpu_buf mirror, uint64_t off, nvn_gpu_buf readback) {
+    nvn_be_sub_begin();
+    nvn_gpu_fill_buf(g_cmd, mirror, off, 32, UINT32_C(0xb3b3b3b3));
+    commit_replay();
+    uint8_t replacement[32];
+    memset(replacement, 0x5a, sizeof replacement);
+    REQUIRE(nvn_vk_mirror_host_copy(mirror, off + 32, replacement, sizeof replacement) == 1);
+    nvn_be_sub_begin();
+    nvn_gpu_copy_buf(g_cmd, mirror, off, readback, 0, 64);
+    commit_replay();
+    const uint8_t *bytes = nvn_gpu_buf_cpu(readback);
+    unsigned bad = 0;
+    for (unsigned i = 0; i < 64; i++) bad += bytes[i] != (i < 32 ? 0xb3 : 0x5a);
+    printf("UBOA partial-atom gpu_half=%02x host_half=%02x bad=%u\n", bytes[0], bytes[32], bad);
+    return bad;
+}
+
+static unsigned test_guest_zero_mirror(void) {
+    const size_t size = 256 * 1024, page = nvn_dirty_page_size();
+    REQUIRE(size >= page && size % page == 0);
+    uint8_t *guest = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    REQUIRE(guest != MAP_FAILED);
+    REQUIRE(nvn_dirty_log_configure(1));
+    nvn_dirty_add_range(guest, size);
+    nvn_be_pool_add(guest, size);
+    nvn_gpu_buf mirror;
+    uint64_t off;
+    nvn_be_sub_begin();
+    REQUIRE(rp_buf_resolve(g_cmd, (uintptr_t)guest, size, &mirror, &off));
+    commit_replay();
+    REQUIRE(fixture_is_cached(nvn_gpu_buf_cpu(mirror)));
+    unsigned char pages[256];
+    REQUIRE(size / page <= sizeof pages);
+    REQUIRE(!mincore(guest, size, pages));
+    unsigned resident = 0;
+    for (size_t i = 0; i < size / page; i++) resident += !!(pages[i] & 1);
+
+    nvn_gpu_buf readback = make_buf(size, NVN_GPU_MEM_SHARED, NULL);
+    REQUIRE(readback);
+    nvn_be_sub_begin();
+    nvn_gpu_copy_buf(g_cmd, mirror, off, readback, 0, size);
+    commit_replay();
+    const uint8_t *bytes = nvn_gpu_buf_cpu(readback);
+    REQUIRE(bytes != NULL);
+    unsigned nonzero = 0;
+    for (size_t i = 0; i < size; i++) nonzero += bytes[i] != 0;
+    printf("UBOA guest-zero pages_touched=%u gpu_nonzero_bytes=%u bad=%u\n",
+           resident, nonzero, resident + nonzero);
+    nvn_gpu_buf_release(readback, NULL, NULL);
+    nvn_be_pool_del(guest);
+    nvn_dirty_remove_range(guest);
+    REQUIRE(!munmap(guest, size));
+    return resident + nonzero;
+}
+
+static void fixture_land_bytes(void *user, const char *name, uint64_t n) {
+    if (!strcmp(name, "land_staged_bytes")) *(uint64_t *)user = n;
+}
+
 int main(int argc, char **argv) {
     REQUIRE(argc == 3);
     const char *dir = argv[1], *arm = argv[2];
@@ -155,13 +321,28 @@ int main(int argc, char **argv) {
     const int cs_read = !strcmp(arm, "compute") || cs_inline;
     const int gpu = !strcmp(arm, "gpu") || inline_gpu || cs_read || repeat;
     const int expect_new = inline_only || gpu;
-    REQUIRE(expect_new || writable || !strcmp(arm, "cpu"));
+    const int overlap = !strcmp(arm, "same-atom"), disjoint = !strcmp(arm, "different-atom");
+    const int partial = !strcmp(arm, "partial-atom"), zero = !strcmp(arm, "guest-zero");
+    const int ownership = !strcmp(arm, "cache-ownership");
+    REQUIRE(expect_new || writable || overlap || disjoint || partial || zero || ownership || !strcmp(arm, "cpu"));
+    const char *profile = getenv("S2A_FIXTURE_MIRROR_PROFILE");
+    unsigned bad = 0;
     char why[256] = {0};
     REQUIRE(!s2a_vk_device_create(&g_dev, why, sizeof why));
     printf("device: %s (%s)\n", g_dev.properties.deviceName, g_dev.driver_name);
+    fixture_poison_cached = zero;
+    fixture_profile(profile);
+    atomic_store(&g_c207_gputime, ownership);
+    if (profile) g_land_test_on = getenv("S2A_FIXTURE_FORCE_STAGING") ? 1 : 0;
     g_desc.host_device = &g_dev;
     g_desc.app_label = "replay-ubo-pointer";
     REQUIRE(open_backend());
+    if (zero || ownership) {
+        bad = zero ? test_guest_zero_mirror() : test_cache_ownership();
+        REQUIRE(OK(nvn_gpu_close(5000000000ull, &test_err)));
+        REQUIRE(!s2a_vk_device_destroy(&g_dev, 1));
+        return bad || g_fail ? 1 : 0;
+    }
 
     static const uint32_t old_color[4] = {17, 34, 51, 255}, new_color[4] = {71, 190, 93, 255};
     const size_t page = nvn_dirty_page_size(), bytes = 5 * page;
@@ -238,8 +419,24 @@ int main(int argc, char **argv) {
 
     // Prime the mirror before recording the producer, so the stale value is A.
     nvn_be_sub_begin();
-    REQUIRE(rp_buf_resolve(g_cmd, pointer_addr, sizeof old_addr, NULL, NULL));
+    nvn_gpu_buf mirror;
+    uint64_t mirror_off;
+    REQUIRE(rp_buf_resolve(g_cmd, pointer_addr, sizeof old_addr, &mirror, &mirror_off));
     commit_replay();
+    if (profile) {
+        const int cached = fixture_is_cached(nvn_gpu_buf_cpu(mirror));
+        const int want_cached = !strcmp(profile, "noncoherent");
+        const int reject = !strcmp(profile, "allocation-failure");
+        const int mismatched = cached != want_cached || (reject && !atomic_load(&fixture_rejected_cached));
+        printf("UBOA %s memory=%s actual_cached=%d expected_cached=%d allocation_rejected=%d bad=%d\n",
+               arm, profile, cached, want_cached, atomic_load(&fixture_rejected_cached), mismatched);
+        bad += mismatched;
+    }
+    if (overlap || disjoint || partial) {
+        bad += partial ? test_partial_atom(mirror, mirror_off, readback) :
+                         test_landing_overlap(dir, pointer_addr, overlap);
+        goto cleanup;
+    }
 
     nvn_be_sub_begin();
     if (gpu) producer(dir, pointer_addr, inline_gpu ? old_addr : new_addr);
@@ -272,11 +469,10 @@ int main(int argc, char **argv) {
     commit_replay();
 
     const uint32_t *want = expect_new ? new_color : old_color;
-    unsigned bad = 0;
     if (cs_read) {
         uint32_t actual[4];
         memcpy(actual, output, sizeof actual);
-        bad = memcmp(actual, want, sizeof actual) != 0;
+        bad += memcmp(actual, want, sizeof actual) != 0;
         printf("UBOA %s expected=%u,%u,%u,%u actual=%u,%u,%u,%u bad=%u\n",
                arm, want[0], want[1], want[2], want[3], actual[0], actual[1], actual[2], actual[3], bad);
     } else {
@@ -292,7 +488,10 @@ int main(int argc, char **argv) {
     REQUIRE(!memcmp(guest + 3 * page, new_color, sizeof new_color));
     for (unsigned i = 0; i < 16; i++) REQUIRE(guest[3 * page + sizeof new_color + i] == 0xa5);
     const uint64_t final_addr = expect_new && !repeat ? new_addr : old_addr;
-    REQUIRE(!memcmp(ptr, &final_addr, sizeof final_addr));
+    if (memcmp(ptr, &final_addr, sizeof final_addr)) {
+        fprintf(stderr, "UBOA %s writeback read stale pointer bytes\n", arm);
+        bad++;
+    }
     printf("UBOA %s writable_reject=%llu target_and_neighbor_intact=1\n", arm, (unsigned long long)rejected);
     if (repeat) {
         const uint8_t desired[4] = {old_color[0], old_color[1], old_color[2], old_color[3]};
@@ -309,6 +508,13 @@ int main(int argc, char **argv) {
         bad++;
     }
 
+    if (getenv("S2A_FIXTURE_FORCE_STAGING")) {
+        uint64_t staged = 0;
+        nvn_gpu_stats(fixture_land_bytes, &staged, 0);
+        printf("UBOA %s staged_bytes=%llu expected=0\n", arm, (unsigned long long)staged);
+        bad += staged != 0;
+    }
+cleanup:
     rp_draw_reset();
     nvn_be_pool_del(guest);
     nvn_dirty_remove_range(guest);
