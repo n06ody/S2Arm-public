@@ -38,6 +38,11 @@ void rp_occl_pass_opened(int declared) { CHECK(!declared, "unexpected occlusion"
 void rp_occl_pass_closed(void) {}
 void rp_occl_pause(nvn_gpu_cmd c) { (void)c; }
 int rp_buf_gpu_pending(uint64_t addr, uint64_t size) { (void)addr; (void)size; return 0; }
+// This fixture does not establish the guest mapping and page provenance needed to skip reading bytes.
+int rp_buf_guest_zero(const void *src, size_t size, const void *pool) {
+    (void)src; (void)size; (void)pool;
+    return 0;
+}
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *last_sub) {
     *last_sub = rp_sub_serial();
     return active;
