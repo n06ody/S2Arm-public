@@ -27,6 +27,15 @@
 
 #include <stdio.h>
 #include <string.h>
+#include "rp_land_bound_diag.h"
+
+#ifdef S2A_LAND_BOUND_DIAG_BASELINE
+static int diag_post(uint64_t addr, const struct rp_land_bound_event *event) {
+    return rp_post_gpu_write_prefix(addr, event->binding_bytes, event->copy_bytes);
+}
+#else
+#define diag_post rp_post_gpu_write_diag
+#endif
 
 static int g_checks, g_fail;
 #define CHECK(c) do { g_checks++; if (!(c)) { g_fail++; printf("【红】 %s:%d  %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -39,6 +48,8 @@ struct rp_target rp_R;
 
 static uint64_t g_vt;   // 虚拟钟（纳秒）：只有「干活」替身推进它，回放实现自己不许动
 static int g_tm;        // 1 = 打开 debug.s2a.nvk_exec_tm（第二遍运行）；rp_exec.c 在第一次回放时读一次
+static int g_diag_run, g_diag_flag, g_diag_lines, g_diag_lands, g_diag_notes;
+static char g_diag_text[2][640];
 static int g_hitch = 1; // 1 = 打开 debug.s2a.nvk_hitch_log（长帧日志 / 逐帧分项账）；rp_exec.c 在第一次累加时读一次
 uint64_t s2a_rp_test_clock_ns(void) { return g_vt; }   // 供 rp_exec.c 的 now_ns（见文件头）
 
@@ -46,10 +57,15 @@ uint64_t s2a_rp_test_clock_ns(void) { return g_vt; }   // 供 rp_exec.c 的 now_
 // 本用例只走 nvn_be_exec 的循环：状态、通道、传输、绘制、资源都不在这里验，给出链接需要的空实现。
 static int g_red; static char g_last_red[200];
 void nvn_plat_log(int level, const char *cls, const char *text) {
-    (void)cls; if (level != NVN_PLAT_LOG_RED) return;
+    if (cls && !strcmp(cls, "land-bound-diag")) {
+        if (g_diag_lines < 2) snprintf(g_diag_text[g_diag_lines], sizeof g_diag_text[0], "%s", text);
+        g_diag_lines++;
+    }
+    if (level != NVN_PLAT_LOG_RED) return;
     g_red++; snprintf(g_last_red, sizeof g_last_red, "%s", text);
 }
 int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "nvk_land_bound_diag")) return g_diag_flag;
     if (!strcmp(name, "nvk_exec_tm")) return g_tm;
     if (!strcmp(name, "nvk_hitch_log")) return g_hitch;   // 长帧日志 / 逐帧分项账的开关
     return dflt;
@@ -60,10 +76,12 @@ static const char *g_unimpl_name;
 uint64_t nvn_unimpl(const char *cls, const char *name, const void *site) { (void)cls; (void)site; g_unimpl_name = name; return 1; }
 
 static nvn_gpu_rc ok_rc(void) { return (nvn_gpu_rc){NVN_GPU_OK}; }
-nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gpu_err *err) { (void)d; (void)err; *out = NULL; return ok_rc(); }
+nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gpu_err *err) { (void)d; (void)err; *out = g_diag_run ? (nvn_gpu_cmd)&g_diag_run : NULL; return ok_rc(); }
 void nvn_gpu_cmd_abort(nvn_gpu_cmd c) { (void)c; }
 nvn_gpu_rc nvn_gpu_cmd_commit(nvn_gpu_cmd c, uint64_t signal, nvn_gpu_done_fn done, void *user, nvn_gpu_err *err) {
-    (void)c; (void)signal; (void)done; (void)user; (void)err; return ok_rc();
+    (void)c; (void)err;
+    if (g_diag_run && done) { const nvn_gpu_done d = {.signal = signal, .status = NVN_GPU_DONE_OK}; done(user, &d); }
+    return ok_rc();
 }
 nvn_gpu_rc nvn_gpu_fence_wait(uint64_t v, uint64_t timeout_ns, nvn_gpu_err *err) { (void)v; (void)timeout_ns; (void)err; return ok_rc(); }
 void nvn_gpu_occlusion(nvn_gpu_cmd c, int32_t slot) { (void)c; (void)slot; }
@@ -112,7 +130,19 @@ void rp_dispatch(nvn_gpu_cmd c, const p_dispatch *dp, const void *rec) { (void)c
 void rp_multi_draw(nvn_gpu_cmd c, const p_multi_draw *m, const void *rec) { (void)c; (void)m; (void)rec; }
 void rp_debug_dump_poll(uint64_t *fence) { (void)fence; }
 uint64_t rp_buf_gpu_write_note(uint64_t addr, uint64_t len, uint64_t *pool_key) { (void)addr; (void)len; if (pool_key) *pool_key = 0; return 0; }
-uint64_t rp_buf_gpu_write_note_prefix(uint64_t addr, uint64_t len, uint64_t copy_len, uint64_t *pool_key, int *merged) { (void)copy_len; (void)addr; (void)len; if (pool_key) *pool_key = 0; if (merged) *merged = 0; return 0; }   // 同段合并的登记入口（rp_post_gpu_write_rows 用）：本测试只测计时，不登记
+uint64_t rp_buf_gpu_write_note_prefix(uint64_t addr, uint64_t len, uint64_t copy_len, uint64_t *pool_key, int *merged) {
+    (void)len; (void)copy_len;
+    if (pool_key) *pool_key = g_diag_run ? 0xbadfff : 0;
+    if (merged) *merged = addr == 0xa10013;
+    if (!g_diag_run) return 0;
+    if (addr == 0xa10013) {
+#ifndef S2A_LAND_BOUND_DIAG_BASELINE
+        rp_land_bound_diag_merge(2, 1);
+#endif
+        return 1;
+    }
+    return ++g_diag_notes;
+}
 void rp_buf_gpu_write_land(uint64_t pool_key, uint64_t id, int ok) { (void)pool_key; (void)id; (void)ok; }
 // 计时夹具不录贴图上传，若收到前置段撤销通知应报红。
 void rp_res_xfer_aborted(uint64_t sub) { (void)sub; CHECK(0); }
@@ -121,7 +151,12 @@ void rp_buf_gpu_write_snapshot(const struct rp_gpu_write_ref *refs, uint32_t cou
     (void)refs; (void)count; (void)spans; CHECK(0);
 }
 void rp_buf_gpu_write_land_from(uint64_t pool_key, uint64_t id, int ok, const uint8_t *staged) {
-    (void)pool_key; (void)id; (void)ok; (void)staged; CHECK(0);
+    (void)pool_key; (void)id; (void)ok; (void)staged; CHECK(g_diag_run);
+}
+uint64_t rp_buf_gpu_write_land_diag(uint64_t pool_key, uint64_t id, int ok, const uint8_t *staged) {
+    (void)pool_key; (void)staged;
+    g_diag_lands++;
+    return ok && id == 1 ? 4194304 : 0;
 }
 void rp_buf_frame_flip(void) {}
 void rp_buf_hold_begin(void) {}   // 本测试只测计时：回放窗口（池销毁的镜像缓冲延后放）在 t_nvn_replay / 隔离夹具里测
@@ -183,7 +218,44 @@ static void check_attr(const char *tag, const uint64_t fr[RP_FR_N]) {
     }
 }
 
+static int check_land_diag(void) {
+    struct rp_land_bound_event e = {.binding_bytes = 2097152, .copy_bytes = 2097152,
+        .groups = {142, 3, 1}, .slot = 2, .set = 0, .binding = 35,
+        .info = {.digest = {0xab}, .key = {0x31}, .reason = "store-pointer-use", .opcode = 234}};
+    g_diag_run = 1;
+    for (int arm = 0; arm < 2; arm++) {
+        rp_exec_reset();
+        g_diag_flag = arm;
+        for (unsigned submit = 0; submit < 17; submit++) {
+            g_diag_notes = 0;
+            nvn_be_sub_begin();
+            CHECK(diag_post(0xa10001, &e));
+            e.slot = 3;
+            CHECK(diag_post(0xa10002, &e));
+            e.slot = 2;
+            const struct rp_land_bound_event small = {.binding_bytes = 64, .copy_bytes = 64};
+            CHECK(diag_post(0xa10004, &small));
+            CHECK(rp_post_gpu_write(0xa10013, 512));
+            nvn_be_sub_commit();
+        }
+        CHECK(g_diag_lines == (arm ? 2 : 0));
+        CHECK(g_diag_lands == (arm ? 1 : 0));
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        CHECK(strstr(g_diag_text[i], "fence=2176 span=1 "));
+        CHECK(strstr(g_diag_text[i], "groups=142,3,1"));
+        CHECK(strstr(g_diag_text[i], "landed=4194304"));
+        CHECK(strstr(g_diag_text[i], "reason=store-pointer-use opcode=234"));
+        CHECK(strstr(g_diag_text[i], "module=ab000000"));
+        CHECK(strstr(g_diag_text[i], i ? "slot=3" : "slot=2"));
+        CHECK(!strstr(g_diag_text[i], "a1000") && !strstr(g_diag_text[i], "badfff"));
+    }
+    printf("land-bound-diag %d checks, %d failures, landed_spans=%d records=%d\n", g_checks, g_fail, g_diag_lands, g_diag_lines);
+    return g_fail != 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "land-bound-diag")) return check_land_diag();
     g_tm = argc > 1 && !strcmp(argv[1], "tm");   // 第二遍运行：打开逐命令计时（第一次回放时生效）
 
     // ① 三层 OP_CALL 嵌套：每层先干 1 毫秒自己的活，再调下一层。

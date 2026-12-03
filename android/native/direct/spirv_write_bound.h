@@ -10,11 +10,16 @@ struct s2a_write_bound {
   uint32_t group_stride, end_first_group;
 };
 
+struct wb_reject {
+  const char* reason;
+  uint16_t opcode;
+};
+
 struct wb_id {
   const uint32_t* def;
   uint32_t set, binding, builtin, stride, entry_block, visit;
   uint32_t values[2], stores;
-  unsigned escaped : 1, loaded : 1, chained : 1, member_zero : 1, block : 1, init_checked : 1, initialized : 1;
+  unsigned escaped : 1, loaded : 1, chained : 1, member_zero : 1, block : 1, init_checked : 1, initialized : 1, escape_op : 16;
 };
 
 struct wb_module {
@@ -23,7 +28,14 @@ struct wb_module {
   uint32_t bound, local_x, epoch, budget;
   struct wb_id* ids;
   uint32_t* todo;
+  struct wb_reject* reject;
 };
+
+static int wb_reject(struct wb_module* m, const char* reason, unsigned opcode) {
+  if (m->reject && !m->reject->reason)
+    *m->reject = (struct wb_reject){reason, opcode};
+  return 0;
+}
 
 static unsigned wb_op(const uint32_t* p) {
   return p[0] & 65535;
@@ -195,8 +207,10 @@ static int wb_index(struct wb_module* m) {
         d->stores++;
       } else if ((op == SpvOpAccessChain || op == SpvOpInBoundsAccessChain) && j == 3) {
         d->chained = 1;
-      } else
+      } else {
+        if (!d->escaped) d->escape_op = op;
         d->escaped = 1;
+      }
     }
   }
   return 1;
@@ -285,6 +299,9 @@ static int wb_builtin(struct wb_module* m, uint32_t var, struct wb_expr* out) {
   }
 }
 static int wb_eval(struct wb_module* m, uint32_t id, uint32_t driver, unsigned depth,
+                   struct wb_expr* out);
+
+static int wb_eval_impl(struct wb_module* m, uint32_t id, uint32_t driver, unsigned depth,
                    struct wb_expr* out) {
   const uint32_t* p = wb_id(m, id)->def;
   if (!p || depth > 72 || !m->budget)
@@ -297,12 +314,15 @@ static int wb_eval(struct wb_module* m, uint32_t id, uint32_t driver, unsigned d
     return 0;
   struct wb_expr a, b;
   uint32_t k;
-  switch (wb_op(p)) {
+  unsigned op = wb_op(p);
+  switch (op) {
     case SpvOpCopyObject:
     case SpvOpBitcast:
       return wb_eval(m, p[3], driver, depth + 1, out);
     case SpvOpCompositeExtract: {
       const uint32_t* load = wb_def(m, p[3], SpvOpLoad, 4);
+      if (wb_len(p) == 5 && p[4] && load && wb_id(m, load[3])->builtin)
+        return wb_reject(m, "non-x-index", op);
       return wb_len(p) == 5 && !p[4] && load && wb_builtin(m, load[3], out);
     }
     case SpvOpLoad: {
@@ -311,10 +331,12 @@ static int wb_eval(struct wb_module* m, uint32_t id, uint32_t driver, unsigned d
       if (!q)
         return 0;
       if (wb_op(q) == SpvOpAccessChain || wb_op(q) == SpvOpInBoundsAccessChain) {
-        if (wb_len(q) == 5 && wb_constant(m, q[4], &k) && !k && wb_builtin(m, q[3], out))
+        const int known_component = wb_len(q) == 5 && wb_constant(m, q[4], &k);
+        if (known_component && !k && wb_builtin(m, q[3], out))
           return 1;
         if (!driver || q[3] != driver)
-          return 0;
+          return wb_reject(m, known_component && k && wb_id(m, q[3])->builtin ?
+                            "non-x-index" : "data-dependent-load", op);
         for (unsigned j = 4; j < wb_len(q); j++)
           if (!wb_constant(m, q[j], &k))
             return 0;
@@ -384,6 +406,15 @@ static int wb_eval(struct wb_module* m, uint32_t id, uint32_t driver, unsigned d
   }
 }
 
+static int wb_eval(struct wb_module* m, uint32_t id, uint32_t driver, unsigned depth,
+                   struct wb_expr* out) {
+  if (wb_eval_impl(m, id, driver, depth, out))
+    return 1;
+  const uint32_t* p = wb_id(m, id)->def;
+  return wb_reject(m, depth > 72 || !m->budget ? "analysis-budget" : "index-expression",
+                   p ? wb_op(p) : 0);
+}
+
 static uint32_t wb_descriptor(struct wb_module* m, unsigned set, unsigned binding) {
   uint32_t var = 0;
   for (uint32_t i = 1; i < m->bound; ++i) {
@@ -398,45 +429,59 @@ static uint32_t wb_descriptor(struct wb_module* m, unsigned set, unsigned bindin
 static struct s2a_write_bound wb_slot(struct wb_module* m, uint32_t var, uint32_t driver) {
   struct s2a_write_bound unknown = {0}, result = {0};
   struct wb_id* root = wb_id(m, var);
-  if (!var || root->escaped || root->stores)
+  if (!var || root->escaped || root->stores) {
+    wb_reject(m, var ? "store-pointer-use" : "descriptor-unresolved", root->escape_op);
     return unknown;
+  }
   const uint32_t* ptr = wb_def(m, root->def[1], SpvOpTypePointer, 4);
-  if (!ptr || (ptr[2] != SpvStorageClassUniform && ptr[2] != SpvStorageClassStorageBuffer))
+  if (!ptr || (ptr[2] != SpvStorageClassUniform && ptr[2] != SpvStorageClassStorageBuffer)) {
+    wb_reject(m, "storage-class", SpvOpTypePointer);
     return unknown;
+  }
   const uint32_t* block = wb_def(m, ptr[3], SpvOpTypeStruct, 3);
-  if (!block || wb_len(block) != 3 || !m->ids[ptr[3]].member_zero || !m->ids[ptr[3]].block)
+  if (!block || wb_len(block) != 3 || !m->ids[ptr[3]].member_zero || !m->ids[ptr[3]].block) {
+    wb_reject(m, "block-layout", SpvOpTypeStruct);
     return unknown;
+  }
   const uint32_t* array = wb_def(m, block[2], SpvOpTypeRuntimeArray, 3);
-  if (!array || m->ids[block[2]].stride != 4 || !wb_scalar(m, array[2]))
+  if (!array || m->ids[block[2]].stride != 4 || !wb_scalar(m, array[2])) {
+    wb_reject(m, "array-layout", SpvOpTypeRuntimeArray);
     return unknown;
+  }
   for (uint32_t i = 1; i < m->bound; ++i) {
     struct wb_id* d = &m->ids[i];
     const uint32_t* p = d->def;
     if (!p || (wb_op(p) != SpvOpAccessChain && wb_op(p) != SpvOpInBoundsAccessChain) || p[3] != var)
       continue;
-    if (d->chained || d->escaped)
+    if (d->chained || d->escaped) {
+      wb_reject(m, "store-pointer-use", d->escaped ? d->escape_op : SpvOpAccessChain);
       return unknown;
+    }
     if (!d->stores)
       continue;
     uint32_t member;
     struct wb_expr value;
     if (wb_len(p) != 6 || !wb_constant(m, p[4], &member) || member ||
         !wb_eval(m, p[5], driver, 0, &value) || value.base || value.group > UINT32_MAX / 4 ||
-        value.tail >= UINT32_MAX / 4)
+        value.tail >= UINT32_MAX / 4) {
+      wb_reject(m, "index-shape-or-range", wb_op(p));
       return unknown;
+    }
     uint32_t stride = value.group * 4, end = value.tail * 4 + 4;
     if (stride > result.group_stride)
       result.group_stride = stride;
     if (end > result.end_first_group)
       result.end_first_group = end;
   }
+  if (!result.end_first_group) wb_reject(m, "no-store", 0);
   return result;
 }
 
-static struct s2a_write_bound* s2a_spirv_write_bounds(const void* blob, size_t bytes,
+static struct s2a_write_bound* s2a_spirv_write_bounds_explain(const void* blob, size_t bytes,
                                                       const char* entry,
                                                       const nvn_gpu_layout_ent* ents,
-                                                      uint32_t count) {
+                                                      uint32_t count, struct wb_reject* reject) {
+  if (reject) for (unsigned i = 0; i < count; ++i) reject[i] = (struct wb_reject){"module-unproved", 0};
   if (!count || !blob || ((uintptr_t)blob & 3) || bytes < 20 || bytes > (4u << 20))
     return NULL;
   uint32_t local[3];
@@ -458,18 +503,30 @@ static struct s2a_write_bound* s2a_spirv_write_bounds(const void* blob, size_t b
       if (ents[i].src_kind != NVN_RB_SBUFP || ents[i].count != 1 ||
           !(ents[i].access & NVN_GPU_ACC_W))
         continue;
+      if (reject) {
+        m.reject = &reject[i];
+        *m.reject = (struct wb_reject){0};
+      }
       struct s2a_write_bound b =
           wb_slot(&m, wb_descriptor(&m, ents[i].set, ents[i].binding), driver);
       if (!b.end_first_group)
         continue;
       if (!bounds)
         bounds = calloc(count, sizeof(*bounds));
-      if (!bounds)
+      if (!bounds) {
+        wb_reject(&m, "bounds-allocation", 0);
         break;
+      }
       bounds[i] = b;
     }
   }
   free(m.todo);
   free(m.ids);
   return bounds;
+}
+
+static inline struct s2a_write_bound* s2a_spirv_write_bounds(const void* blob, size_t bytes,
+                                                            const char* entry,
+                                                            const nvn_gpu_layout_ent* ents, uint32_t count) {
+  return s2a_spirv_write_bounds_explain(blob, bytes, entry, ents, count, NULL);
 }

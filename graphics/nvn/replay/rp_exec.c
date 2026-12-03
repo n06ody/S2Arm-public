@@ -9,6 +9,7 @@
 #include "nvn_backend.h"
 #include "nvn_mtl.h"   // 上沿声明（nvn_be_* 与 NVN_EV_WAIT；文件名是历史名，内容与 Metal 无关）
 #include "rp_gpu_time.h"   // 逐帧 GPU 时间：各交段处经 rp_gt_commit 记帧号，完成回调的时长累计到那一帧（nvn_be_gpu_ms）
+#include "rp_land_bound_diag.h"
 #include <limits.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -47,8 +48,13 @@ struct ts_segment { struct ts_segment *next; uint32_t count; nvn_gpu_timestamp_r
 struct post { volatile uint32_t *val; uint32_t mode, v; uint64_t report; uint32_t type; struct ts_segment *ts; uint32_t slot; };   // 完成后写事件值（mode 0 写 / 1 加）；report 非 0 = 计数器报告的写回地址
 struct occ_ev { uint32_t pos; uint32_t report; uint64_t addr; };   // 遮挡计数的事件：发生时本段已经开过 pos 个槽；report 0 = 复位、1 = 报告（写回 addr）
 struct gw_ev { uint64_t pool_key, id, readback_plus_one; };   // 本段里 GPU 写进池的一段（rp_buf_gpu_write_note 的登记）
+struct land_bound_sample {
+    unsigned count, dropped;
+    struct { struct rp_land_bound_event event; uint64_t id, landed; } writes[24];
+};
 struct sub { struct ts_segment *ts_head, *ts_current; uint32_t refs; /* 录制者/末段回调持一引用，每个 mid 回调另持一引用。 */
              struct post *p; int n, cap, nfx; /* nfx：p 里时间戳报告以外的条数 */ uint64_t t_commit; struct occ_ev *oe; int noe, oecap; uint64_t fence; struct gw_ev *gw; int ngw, gwcap; uint64_t readback_bytes;
+    struct land_bound_sample *land_diag;
     uint64_t *oc; uint32_t noc, occ_base; };   // oc：中途交过段的提交，各段的遮挡槽结果按整次提交的槽号攒在这里（没拆过为 NULL）；occ_base：最后一段的第一个槽号
 // 分时读数（上屏那边每 5 秒取走一次清零）：一次队列提交里回放花的、交给后端花的、游戏等围栏花的、段从提交到完成隔了多久
 // 回放层只从这里取时刻。宿主单测（android/tests/replay_exec_time_test.c）把本文件整个编进测试 TU 时先定义
@@ -136,6 +142,8 @@ static uint64_t g_done_fence;  // 已完成的最大围栏值（完成回调写�
 static uint64_t g_occ_acc;     // 遮挡计数：自上次复位以来已完成的各槽之和（只在完成回调里动）
 int s2a_nvn_render_cond(void);  // 宿主：这一款的条件渲染开没开（每款参数 render_cond）
 static struct sub *g_sub;      // 当前段挂着的完成后副作用
+static int g_land_diag_on = -1;
+static int g_land_diag_sampled;
 static nvn_gpu_cmd g_cmd;      // 当前段（NULL = 后端没给出段：本次提交只走状态，不编码）
 static nvn_gpu_cmd g_pre;      // 前置段：本次提交里资源同步用的传输（池镜像、贴图上传），先于 g_cmd 提交。用到才开
 static uint64_t g_sub_serial;  // 第几次提交（资源按它判断「本次提交里已经用过」）
@@ -234,6 +242,50 @@ static void sub_record_readback(struct sub *s, nvn_gpu_cmd c) {
 }
 
 static void sub_release(struct sub *s);
+
+// 弱链接[replay]：rp_buf_gpu_write_land_diag
+uint64_t rp_buf_gpu_write_land_diag(uint64_t pool_key, uint64_t id, int ok, const uint8_t *staged) __attribute__((weak));
+
+static int land_diag_has_span(const struct land_bound_sample *sample, uint64_t id) {
+    for (unsigned i = 0; i < sample->count; ++i)
+        if (sample->writes[i].id == id) return 1;
+    return 0;
+}
+
+static void land_diag_hex(char *out, const uint8_t *bytes, size_t count) {
+    static const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < count; ++i) {
+        out[2 * i] = digits[bytes[i] >> 4];
+        out[2 * i + 1] = digits[bytes[i] & 15];
+    }
+    out[2 * count] = '\0';
+}
+
+static void land_diag_report(const struct sub *s) {
+    const struct land_bound_sample *sample = s->land_diag;
+    for (unsigned i = 0; i < sample->count; ++i) {
+        const struct rp_land_bound_event *e = &sample->writes[i].event;
+        if (!sample->writes[i].landed) continue;
+        char digest[65], key[17], line[512];
+        land_diag_hex(digest, e->info.digest, sizeof e->info.digest);
+        land_diag_hex(key, e->info.key, sizeof e->info.key);
+        snprintf(line, sizeof line,
+                 "fence=%llu span=%llu module=%s key=%s source=%s groups=%u,%u,%u slot=%u set=%u binding=%u "
+                 "binding_bytes=%llu requested=%llu landed=%llu bound_end=%llu pad=%llu reason=%s opcode=%u",
+                 (unsigned long long)s->fence, (unsigned long long)sample->writes[i].id, digest, key,
+                 e->info.library ? "libpack" : "compiled", e->groups[0], e->groups[1], e->groups[2],
+                 e->slot, e->set, e->binding, (unsigned long long)e->binding_bytes,
+                 (unsigned long long)e->copy_bytes, (unsigned long long)sample->writes[i].landed,
+                 (unsigned long long)e->bound_end, (unsigned long long)e->head_padding, e->info.reason, e->info.opcode);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "land-bound-diag", line);
+    }
+    if (sample->dropped) {
+        char line[100];
+        snprintf(line, sizeof line, "fence=%llu truncated=%u", (unsigned long long)s->fence, sample->dropped);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "land-bound-diag", line);
+    }
+}
+
 static void sub_done(void *user, const nvn_gpu_done *d) {
     if (d->status == NVN_GPU_DONE_FAILED && rp_res_byte_upload_failed) rp_res_byte_upload_failed();
     struct sub *s = user;
@@ -258,7 +310,13 @@ static void sub_done(void *user, const nvn_gpu_done *d) {
     for (int i = 0; i < s->ngw; i++) {
         const struct gw_ev *w = &s->gw[i];
         const uint8_t *staged = executed && w->readback_plus_one ? d->readback + (w->readback_plus_one - 1) : NULL;
-        rp_buf_gpu_write_land_from(w->pool_key, w->id, executed, staged);
+        if (executed && s->land_diag && rp_buf_gpu_write_land_diag && land_diag_has_span(s->land_diag, w->id)) {
+            uint64_t landed = rp_buf_gpu_write_land_diag(w->pool_key, w->id, executed, staged);
+            for (unsigned j = 0; j < s->land_diag->count; ++j)
+                if (s->land_diag->writes[j].id == w->id) s->land_diag->writes[j].landed = landed;
+        } else {
+            rp_buf_gpu_write_land_from(w->pool_key, w->id, executed, staged);
+        }
     }
     if (d->status != NVN_GPU_DONE_FAILED)   // 没执行的段不做任何成功回写
         for (int i = 0; i < s->n; i++) {
@@ -304,12 +362,14 @@ static void sub_done(void *user, const nvn_gpu_done *d) {
       }
       g_occ_acc = acc; }
     if (s->fence) { uint64_t f = __atomic_load_n(&g_done_fence, __ATOMIC_RELAXED); if (s->fence > f) __atomic_store_n(&g_done_fence, s->fence, __ATOMIC_RELEASE); }
+    if (s->land_diag) land_diag_report(s);
     sub_release(s);
 }
 // 最后一段没交成的提交（开段失败）：它的回写、事件、计数器都不做（同「提交段失败」），登记过的 GPU 写按失败落地。
 // 中途回调与录制者各持引用，原子减到零者释放，避免 orphan 发布后再读已释放内存。
 static void sub_release(struct sub *s) {
     if (__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL)) return;
+    free(s->land_diag);
     ts_free(s); free(s->gw); free(s->oe); free(s->p); free(s->oc); free(s);
 }
 static void light_done(void *user, const nvn_gpu_done *d) { (void)user; (void)d; }   // 补点亮栅栏的空段：没有副作用要写回
@@ -409,6 +469,8 @@ int rp_cold_submit_scope(nvn_gpu_cmd cmd, nvn_gpu_cmd *pre) {
 }
 
 void rp_exec_reset(void) {   // 会话收尾：遮挡计数与条件渲染的账清掉
+    g_land_diag_on = -1;
+    g_land_diag_sampled = 0;
     __atomic_store_n(&g_bad_readback_fence, 0, __ATOMIC_RELEASE);
     g_occ_used = g_occ_counting = g_occ_seg = g_occ_pass = 0; g_occ_cur = -1; g_occ_next = 0; g_occ_acc = 0;
     g_rc_skip = g_rc_active = 0; g_rc_npend = g_rc_nsub = 0; if (g_rc_occ) memset(g_rc_occ, 0, (size_t)g_rc_ocap * 8); g_rc_on = 0;
@@ -418,6 +480,8 @@ void nvn_be_sub_begin(void) {
     rp_buf_hold_begin();   // 回放窗口开：到 nvn_be_sub_commit 收尾之前，别的线程销毁池不当场放镜像缓冲（rp_buf.c）
     g_sub = calloc(1, sizeof *g_sub);
     if (g_sub) g_sub->refs = 1;
+    if (g_land_diag_on < 0) g_land_diag_on = nvn_plat_flag("nvk_land_bound_diag", 0) != 0;
+    g_land_diag_sampled = g_land_diag_on && rp_land_bound_diag_sample(rp_sub_fence());
     rc_retire(); g_rc_npend = 0; g_rc_skip = g_rc_active = 0;
     g_occ_seg = g_occ_used; g_occ_next = 0; g_occ_base = 0; g_occ_cur = -1; g_occ_pass = 0;
     nvn_gpu_err err = {0}; nvn_gpu_cmd_desc d = {g_occ_seg ? OCC_SLOTS : 0, "nvn submit"};
@@ -718,7 +782,7 @@ static void post_event(volatile uint32_t *val, uint32_t mode, uint32_t v) {
 // 仅登记真正写到的行，不把行间 / 片间填充覆盖回游戏内存。
 // 数据相关重叠（nvk_sync_lag=4）：这一栅栏之后是否有「显卡会写游戏缓冲」的活。有 → 真等（游戏接下来要读它）；
 // 没有（只画不写）→ 放行，让 CPU 回放与显卡执行重叠。计算派发写存储缓冲 / 存储图像时走 rp_post_gpu_write* 登记，这里就是信号源。
-static int post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t copy_bytes, uint64_t row, uint64_t image, uint32_t rows, uint32_t images) {
+static int post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t copy_bytes, uint64_t row, uint64_t image, uint32_t rows, uint32_t images, uint64_t *span) {
     __atomic_store_n(&g_wrote_since_wait, 1, __ATOMIC_RELEASE);
     struct sub *s = g_sub; uint64_t count = (uint64_t)rows * images;
     if (!s || !bytes || !count || count > (uint64_t)(INT_MAX - s->ngw)) return 0;
@@ -740,18 +804,43 @@ static int post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t copy_byte
             while (s->ngw > start) { struct gw_ev v = s->gw[--s->ngw]; rp_buf_gpu_write_land(v.pool_key, v.id, 0); }
             return 0;
         }
+        if (span) *span = id;
         if (merged) continue;   // 并进了本次提交已记的一条，它的落地项已在本次提交的表里
         s->gw[s->ngw++] = (struct gw_ev){.pool_key = key, .id = id};
     }
     return 1;
 }
 int rp_post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t row, uint64_t image, uint32_t rows, uint32_t images) {
-    return post_gpu_write_rows(addr, bytes, bytes, row, image, rows, images);
+    return post_gpu_write_rows(addr, bytes, bytes, row, image, rows, images, NULL);
 }
 int rp_post_gpu_write_prefix(uint64_t addr, uint64_t len, uint64_t copy_len) {
-    return post_gpu_write_rows(addr, len, copy_len, len, len, 1, 1);
+    return post_gpu_write_rows(addr, len, copy_len, len, len, 1, 1, NULL);
 }
 int rp_post_gpu_write(uint64_t addr, uint64_t len) { return rp_post_gpu_write_rows(addr, len, len, len, 1, 1); }
+
+int rp_land_bound_diag_active(void) { return g_land_diag_sampled && g_sub; }
+
+int rp_post_gpu_write_diag(uint64_t addr, const struct rp_land_bound_event *event) {
+    uint64_t bytes = event->binding_bytes, id = 0;
+    int ok = post_gpu_write_rows(addr, bytes, event->copy_bytes, bytes, bytes, 1, 1, &id);
+    if (!ok || !rp_land_bound_diag_active() || bytes < RP_LAND_BOUND_DIAG_MIN) return ok;
+    if (!g_sub->land_diag) g_sub->land_diag = calloc(1, sizeof *g_sub->land_diag);
+    struct land_bound_sample *sample = g_sub->land_diag;
+    if (!sample) return ok;
+    if (sample->count == sizeof sample->writes / sizeof sample->writes[0]) {
+        sample->dropped++;
+        return ok;
+    }
+    sample->writes[sample->count].event = *event;
+    sample->writes[sample->count++].id = id;
+    return ok;
+}
+
+void rp_land_bound_diag_merge(uint64_t removed, uint64_t kept) {
+    struct land_bound_sample *sample = g_sub ? g_sub->land_diag : NULL;
+    for (unsigned i = 0; sample && i < sample->count; ++i)
+        if (sample->writes[i].id == removed) sample->writes[i].id = kept;
+}
 
 static void post_report(uint64_t addr, uint32_t type) {
     struct sub *s = g_sub; if (!s || !addr) return;

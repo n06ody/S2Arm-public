@@ -46,7 +46,10 @@ static nvn_gpu_shader shader(const char *dir,const char *name,const nvn_gpu_layo
 }
 // 受控替身：程序来源、通道、池登记。镜像分配、GPU 写区间排除、地址解析、派发与 Vulkan 都是真的。
 int g_s2a_logfd=2,s2a_nvn_rast_flip;
-static alignas(4096) unsigned char guest[4096];
+#ifndef S2A_REPLAY_TEST_GUEST_BYTES
+#define S2A_REPLAY_TEST_GUEST_BYTES 4096
+#endif
+static alignas(4096) unsigned char guest[S2A_REPLAY_TEST_GUEST_BYTES];
 static struct rp_prog prog;static uint32_t pending;
 int rp_shader_resolve_compute(const struct rp_prog **o){*o=&prog;return 0;}
 int rp_shader_resolve(const struct rp_shader_req *q,const struct rp_prog **o){(void)q;*o=NULL;return -1;}

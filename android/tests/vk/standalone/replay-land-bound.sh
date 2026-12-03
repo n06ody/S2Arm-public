@@ -39,7 +39,7 @@ build_test() {
 build_test
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
-for arm in off default dynamic atomic indirect over-bound linear translated wrapped reopen; do
+for arm in off default dynamic atomic indirect over-bound linear translated wrapped reopen diag-proof diag-atomic diag-off diag-small; do
     timeout 120 "$out/test" "$out/shaders" "$arm" 2>&1 | tee "$out/$arm.log"
     if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/$arm.log"; then exit 1; fi
 done

@@ -12,6 +12,7 @@ S2A_RP_EXEC_TEST_CLOCK 把 now_ns 换成虚拟钟），所以编译命令里不�
   · tm：再打开逐命令计时，另验 g_op_ns[OP_CALL] 只记递归自身开销、不含子列表。
 """
 import shutil
+import os
 import subprocess
 import sys
 import tempfile
@@ -80,6 +81,7 @@ static void check_count1266(void) {
 
 int main(int argc, char **argv) {
     int rc=regression_main(argc,argv); if(rc) return rc;
+    if (argc > 1 && !strcmp(argv[1], "land-bound-diag")) return 0;
     check_count1266();
     printf("count-group exit checks: %d checks, %d failures\n", g_checks,g_fail);
     return g_fail ? 1 : 0;
@@ -96,6 +98,8 @@ def main():
         wrapper = Path(td) / 'count_group_wrapper.c'
         wrapper.write_text(WRAPPER.replace('SOURCE_C', str(HERE / 'replay_exec_time_test.c')))
         cmd = [CC, '-std=c11', '-D_DEFAULT_SOURCE', '-Wall', '-Wextra', '-Werror']
+        if os.getenv('S2A_LAND_BOUND_DIAG_BASELINE'):
+            cmd.append('-DS2A_LAND_BOUND_DIAG_BASELINE')
         for directory in INCLUDES:
             cmd += ['-I', str(directory)]
         # 同 native-test-nvn_replay：Darwin 的 ld64 不接受未定义弱引用，按源码登记（弱链接[replay]）逐个放行，强符号漏了照样红
@@ -103,7 +107,7 @@ def main():
                                        text=True, cwd=REPO).split() if sys.platform == 'darwin' else []
         cmd += [str(wrapper), *weak, '-lm', '-o', str(binary)]
         subprocess.run(cmd, check=True, cwd=REPO)
-        for args in ([], ['tm']):
+        for args in ([], ['tm'], ['land-bound-diag']):
             r = subprocess.run([str(binary), *args], text=True, capture_output=True, timeout=60)
             sys.stdout.write(r.stdout)
             if r.returncode:

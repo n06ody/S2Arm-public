@@ -10,6 +10,7 @@
 #define _DEFAULT_SOURCE 1   // glibc 在严格 POSIX 编译下隐藏 mincore 的声明。
 #endif
 #include "rp_exec.h"
+#include "rp_land_bound_diag.h"
 #include "rp_res.h"
 #include "nvn_unimpl.h"
 #include "nvn_plat.h"
@@ -25,6 +26,9 @@
 // 弱链接[replay]：dm_guest_write_prepare
 // 生产宿主接入写跟踪，独立回放夹具的可写客体内存可以省略。
 void dm_guest_write_prepare(void *addr, size_t len) __attribute__((weak));
+
+// 弱链接[replay]：rp_land_bound_diag_merge
+void rp_land_bound_diag_merge(uint64_t removed, uint64_t kept) __attribute__((weak));
 
 // 弱链接[replay]：rp_pass_tex_clear_xfer
 #pragma weak rp_pass_tex_clear_xfer
@@ -400,6 +404,7 @@ uint64_t rp_buf_gpu_write_note_prefix(uint64_t addr, uint64_t len, uint64_t copy
                 old_sum += g->len;
                 if (hit < 0) { hit = k; id = g->id; }
                 else {   // 又一条与并集相接：吸进第一条，自己撤掉（它的登记号还在本次提交的落地表里，迟到的落地按「找不到」忽略）
+                    if (rp_land_bound_diag_merge) rp_land_bound_diag_merge(g->id, id);
                     rp_perf_add(RP_PERF_GW_MERGED_N, 1);
                     s->gw[k] = s->gw[--s->ngw]; __atomic_sub_fetch(&g_gw_live, 1, __ATOMIC_RELEASE);
                     if (hit == s->ngw) hit = k;   // 被换走的是最后一条、恰好是 hit：它现在在 k
@@ -552,7 +557,7 @@ void rp_buf_gpu_write_snapshot(const struct rp_gpu_write_ref *refs, uint32_t cou
 void rp_buf_gpu_write_land(uint64_t pool_key, uint64_t id, int ok) {
     rp_buf_gpu_write_land_from(pool_key, id, ok, NULL);
 }
-void rp_buf_gpu_write_land_from(uint64_t pool_key, uint64_t id, int ok, const uint8_t *staged) {   // 线程：[完成回调]
+uint64_t rp_buf_gpu_write_land_diag(uint64_t pool_key, uint64_t id, int ok, const uint8_t *staged) {   // 线程：[完成回调]
     // 登记保留到锁外拷贝结束：同步和镜像选择都必须避开尚未完整落地的区间。
     // 锁内只标记正在拷，13 MB 的拷贝放到锁外做：这一段原来持锁拷贝，
     // 与提交线程的缓冲解析抢同一把锁，重叠档实测「锁等待」11.1–21.2 毫秒/帧（见坑记录续 25）。
@@ -569,7 +574,7 @@ void rp_buf_gpu_write_land_from(uint64_t pool_key, uint64_t id, int ok, const ui
         if (s->nlr < 16) s->lr[s->nlr++] = (struct land_rng){off, len};   // 锁外拷贝期间要避开的区间
         break; }
     pthread_mutex_unlock(&g_bmu);
-    if (!found) return;
+    if (!found) return 0;
     if (src && copy_len) {
         void *dst = (void *)(uintptr_t)(mem + off);
         // 和 Metal 纹理落地相同，先按实际写回区间合并解保护并记脏，避免 memcpy 逐块写缺页。
@@ -592,6 +597,10 @@ void rp_buf_gpu_write_land_from(uint64_t pool_key, uint64_t id, int ok, const ui
     __atomic_sub_fetch(&g_gw_live, 1, __ATOMIC_RELEASE);   // 锁内撤登记与计数保持一致
     if (!s->landing) pthread_cond_broadcast(&g_land_cv);   // 池销毁 / 会话收尾可安全解除目标映射
     pthread_mutex_unlock(&g_bmu);
+    return src ? copy_len : 0;
+}
+void rp_buf_gpu_write_land_from(uint64_t pool_key, uint64_t id, int ok, const uint8_t *staged) {
+    rp_buf_gpu_write_land_diag(pool_key, id, ok, staged);
 }
 
 // 本次提交读过哪些页：同一提交即使拆段，也不能直接覆盖先前绘制会读的镜像（读过的页再同步要排进主段，见 sync_cpu_run）。
