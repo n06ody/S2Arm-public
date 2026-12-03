@@ -636,8 +636,25 @@ void nvn_gpu_copy_buf(nvn_gpu_cmd c, nvn_gpu_buf src, uint64_t soff, nvn_gpu_buf
     (void)c; (void)src; CHECK(dst == &g_arena_buf && g_buf_cpu_fake && bytes == 12);
     if (dst == &g_arena_buf && g_buf_cpu_fake) memcpy(g_arena + doff, g_buf_cpu_fake + soff, (size_t)bytes);
 }
+// Host-only write witness: a later CPU fill must leave the copy destination
+// word alone. Actual GPU execution and shader readback are covered separately.
+static int probe_driver_slices, driver_reserve_clean;
+static const uint32_t driver_word_witness = 0xd15c0ffe;
+static void probe_driver_reservation(const nvn_gpu_buf_copy *region) {
+    if (!probe_driver_slices) return;
+    uint8_t expected[0xa00];
+    memset(expected, 0xa5, sizeof expected);
+    memset(expected + 0x644, 0, 4);
+    CHECK(region->dst == &g_arena_buf && region->doff >= 0x644 &&
+          region->doff - 0x644 <= sizeof g_arena - sizeof expected);
+    if (region->dst != &g_arena_buf || region->doff < 0x644 ||
+        region->doff - 0x644 > sizeof g_arena - sizeof expected) return;
+    uint8_t *slice = g_arena + region->doff - 0x644;
+    if (memcmp(slice, expected, sizeof expected)) driver_reserve_clean = 0;
+    memcpy(slice + 0x644, &driver_word_witness, 4);
+}
 void nvn_gpu_copy_bufs_uniform(nvn_gpu_cmd c, const nvn_gpu_buf_copy *v, uint32_t n, uint32_t stages) { (void)c; g_ncopyv++; g_copyv_stages |= stages;
-    for (uint32_t i = 0; i < n; i++) { CHECK(v[i].bytes == 4); if (g_nc4 < 64) { g_c4[g_nc4].s = v[i].src; g_c4[g_nc4].soff = v[i].soff; g_c4[g_nc4].d = v[i].dst; g_c4[g_nc4].doff = v[i].doff; g_c4[g_nc4].at_draw = g_ndd; g_nc4++; } g_ncopy4++; } }
+    for (uint32_t i = 0; i < n; i++) { CHECK(v[i].bytes == 4); probe_driver_reservation(&v[i]); if (g_nc4 < 64) { g_c4[g_nc4].s = v[i].src; g_c4[g_nc4].soff = v[i].soff; g_c4[g_nc4].d = v[i].dst; g_c4[g_nc4].doff = v[i].doff; g_c4[g_nc4].at_draw = g_ndd; g_nc4++; } g_ncopy4++; } }
 void nvn_gpu_dispatch(nvn_gpu_cmd c, nvn_gpu_pipe cp, uint32_t x, uint32_t y, uint32_t z, nvn_gpu_buf ind, uint64_t ind_off) { (void)c; g_disp_ind = ind; g_disp_off = ind_off; g_ndisp++; g_disp[0] = x; g_disp[1] = y; g_disp[2] = z; g_disp_pipe = cp; }
 void nvn_gpu_set_dyn(nvn_gpu_cmd c, const nvn_gpu_dyn *d) { (void)c; g_set_dyns++; g_last_dyn = *d; }
 void nvn_gpu_set_vbuf(nvn_gpu_cmd c, uint32_t stream, nvn_gpu_buf b, uint64_t off) { (void)c; if (g_order_active && stream == 0) { g_order_vbuf = b; g_order_voff = off; } if (g_nvb < 4) { g_vb[g_nvb].stream = stream; g_vb[g_nvb].off = off; } g_nvb++; }
@@ -685,8 +702,14 @@ static uint32_t g_caps_min_ssbo; static uint64_t g_caps_max_ssbo;   // 用例临
 static uint32_t g_caps_min_texel, g_caps_max_texel; static uint64_t g_caps_max_ubo; static uint32_t g_caps_max_patch;   // g_caps_max_ubo / g_caps_max_patch：用例临时设的上限（0 = 不报）
 void nvn_gpu_caps_get(nvn_gpu_caps *out) { memset(out, 0, sizeof *out); out->min_ubo_align = 64; out->caps = (NVN_GPU_CAP_BLIT_SCALED | g_caps_extra) & ~g_caps_remove; out->min_ssbo_align = g_caps_min_ssbo; out->max_ssbo_range = g_caps_max_ssbo;
     out->min_texel_align = g_caps_min_texel; out->max_texel_elems = g_caps_max_texel; out->max_ubo_range = g_caps_max_ubo; out->max_patch_size = g_caps_max_patch; }
+static int fail_driver_allocation;   // one-shot OOM on the Nth driver slice
 static int g_arena697_fail;
 nvn_gpu_rc nvn_gpu_arena_alloc(nvn_gpu_cmd c, uint64_t bytes, uint32_t align, nvn_gpu_slice *out, nvn_gpu_err *err) { (void)c; (void)err;
+    if (bytes == 0xa00 && fail_driver_allocation && --fail_driver_allocation == 0) {
+        memset(out, 0, sizeof *out);
+        if (err) err->rc.code = NVN_GPU_E_OOM;
+        return (nvn_gpu_rc){NVN_GPU_E_OOM};
+    }
     if(g_arena697_fail) { memset(out,0,sizeof *out);memset(err,0,sizeof *err);
         err->rc.code=g_arena697_fail==3?NVN_GPU_OK:NVN_GPU_E_ORDER;
         if(g_arena697_fail!=2 && g_arena697_fail!=3) {
@@ -7227,6 +7250,83 @@ static int binst_slices_ok(int n, uint8_t need, const uint64_t *rec_off, const i
     }
     return ok;
 }
+static void t_driver_slice_init(tex_t *target, uint64_t base) {
+    enum { CARRY, WRITE, NEW_SEGMENT, OOM };
+    p_bind_buf saved[6][16];
+    memcpy(saved, rp_S.ssbo, sizeof saved);
+    for (int scenario = CARRY; scenario <= OOM; scenario++) {
+        rp_draw_reset();
+        memset(rp_S.ssbo, 0, sizeof rp_S.ssbo);
+        g_fprog.binst_unread = 0;
+        g_dd_on = probe_driver_slices = driver_reserve_clean = 1;
+        g_arena_used = g_ndd = g_nc4 = 0;
+        memset(g_arena, 0xa5, sizeof g_arena);
+        g_hz_bump_at = scenario == WRITE ? 0 : -1;
+        fail_driver_allocation = scenario == OOM ? 4 : 0;
+
+        stream s = {0};
+        mdi_prelude(&s, target);
+        for (int st = 0; st < 2; st++) {
+            p_bind_buf *sb = put(&s, OP_BIND_SSBO, sizeof *sb);
+            *sb = (p_bind_buf){.stage = st, .index = 2, .addr = base + 32 + 16 * st, .size = 64 + 4 * st};
+        }
+        tex_t next_target = *target;
+        next_target.serial++;
+        p_draw_idx *last = NULL;
+        const uint8_t *last_record = NULL;
+        for (int i = 0; i < 2; i++) {
+            if (i && scenario == CARRY) put_set_rt(&s, &next_target, NULL);
+            last_record = s.b + s.n;
+            last = put(&s, OP_DRAW_IDX, sizeof *last);
+            last->prim = 4; last->itype = (i && scenario == NEW_SEGMENT) ? -1 : 1;
+            last->ibuf = base + 3 * PG; last->ind = base + 4 * PG + 20 * i;
+        }
+        end(&s);
+        submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        if (scenario == NEW_SEGMENT) {
+            // The old table still has this record. Reuse its exact address with
+            // a valid draw in a new command segment, after the prior one retired.
+            last->itype = 1;
+            stream setup = {0}; mdi_prelude(&setup, target); end(&setup);
+            uint64_t lists[] = {(uintptr_t)setup.b, (uintptr_t)last_record};
+            nvn_be_submit(NULL, lists, 2); fake_complete(NVN_GPU_DONE_OK);
+        }
+        probe_driver_slices = g_dd_on = 0;
+        g_hz_bump_at = -1;
+        CHECK(driver_reserve_clean);
+        CHECK(!fail_driver_allocation);
+        CHECK(g_ndd == 2);
+        CHECK(g_nc4 == ((scenario == WRITE || scenario == NEW_SEGMENT) ? 6 : 4));
+        if (scenario == OOM && g_nc4 == 4) {
+            // Only the first complete pair was copied before the first draw.
+            CHECK(g_c4[0].at_draw == 0 && g_c4[1].at_draw == 0);
+            CHECK(g_c4[2].at_draw == 1 && g_c4[3].at_draw == 1);
+        }
+        for (int draw = 0; draw < g_ndd; draw++) for (int st = 0; st < 2; st++) {
+            uint8_t expected[0xa00] = {0};
+            const float point = 2047.0f;
+            const uint64_t addr = base + 32 + 16 * st;
+            const uint32_t size = 64 + 4 * st;
+            size_t slot = (st ? 0x510 : 0x110) + 16 * 2;
+            memcpy(expected + slot, &addr, 8); memcpy(expected + slot + 8, &size, 4);
+            memcpy(expected + 0x610, &point, 4);
+            memcpy(expected + 0x644, &driver_word_witness, 4);
+            CHECK(g_dd[draw].b[st] == &g_arena_buf);
+            CHECK(g_dd[draw].off[st] <= sizeof g_arena - sizeof expected &&
+                  !memcmp(g_arena + g_dd[draw].off[st], expected, sizeof expected));
+        }
+        if (g_nc4 >= 4 && (scenario == WRITE || scenario == NEW_SEGMENT)) {
+            uint8_t unused[0xa00];
+            memset(unused, 0xa5, sizeof unused);
+            memcpy(unused + 0x644, &driver_word_witness, 4);
+            for (int k = 2; k < 4; k++) {
+                CHECK(g_c4[k].doff != g_dd[1].off[k-2] + 0x644);
+                CHECK(!memcmp(g_arena + g_c4[k].doff - 0x644, unused, sizeof unused));
+            }
+        }
+    }
+    memcpy(rp_S.ssbo, saved, sizeof saved);
+}
 static void t_draw_ind_binst(void) {
     uint64_t base = (uint64_t)(uintptr_t)g_pmem, ind = base + 4 * PG;
     struct rp_prog saved = g_fprog;
@@ -7297,6 +7397,7 @@ static void t_draw_ind_binst(void) {
         if (!binst_slices_ok(3, 3, ro, edge[k].min_draw, edge[k].what)) CHECK(0);
     }
     g_flag_binst_hoist = -1; rp_draw_reset();
+    t_driver_slice_init(&rtt, base);
     g_fprog = saved;
 }
 

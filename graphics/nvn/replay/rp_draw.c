@@ -84,7 +84,7 @@ int rp_buf_cpu_read_source(uint64_t addr, uint64_t len, const uint8_t **source) 
 // SupportBuffer 里现在要填的字段（翻译器产物的布局；其余保持 0）
 enum { SB_RENDER_SCALE = 192, SB_S2A_FLAGS = 1392, SB_S2A_POINT = 1408, SB_RENDER_SCALE_Y = 1440, SB_RENDER_SCALE_COUNT = 73 };
 // 驱动常量段 c0 的合成布局（着色器从它读存储缓冲描述符表、最大点径、base instance）
-enum { DRV0_BYTES = 0xA00 };
+enum { DRV0_BYTES = 0xA00, DRV0_BASE_INSTANCE = 0x644 };
 static const int k_drv0_base[5] = {0x110, 0x510, 0x410, 0x210, 0x310};   // 各图形阶段的存储缓冲表起点
 
 // 逐笔日志读游戏内存（贴图首 8 字节、常量缓冲前 20 个四元组）：这段内存可能整页无读权限（真机重场景里被采样的一批贴图在池标 0x2a1 =
@@ -726,15 +726,20 @@ static void arena_fail_detail(nvn_gpu_rc rc, const nvn_gpu_err *err, uint64_t by
 static uint64_t dt_now(void);   // 计时器（定义在文件后部）
 static int g_btm;   // 暂存分段计时开关（跟 nvk_bind_tm 一起，见 rp_bind_tm 那边）
 static uint64_t g_bt[8];   // 分段计时累加（正式定义在后面，这里先给暂存路径用）
-static int alloc_copy(nvn_gpu_cmd c, uint64_t n, const void *src, nvn_gpu_slice *sl) {
+static int alloc_slice(nvn_gpu_cmd c, uint64_t n, nvn_gpu_slice *sl) {
     const uint32_t align = caps_cached()->min_ubo_align ? caps_cached()->min_ubo_align : 256;
     nvn_gpu_err err = {0};
     const uint64_t a0 = g_btm ? dt_now() : 0;
     nvn_gpu_rc rc = nvn_gpu_arena_alloc(c, n, align, sl, &err);
-    const uint64_t a1 = g_btm ? dt_now() : 0;
     if (!nvn_gpu_ok(rc) || !sl->cpu) { arena_fail_detail(rc, &err, n); return 0; }
+    if (a0) g_bt[6] += dt_now() - a0;
+    return 1;
+}
+static int alloc_copy(nvn_gpu_cmd c, uint64_t n, const void *src, nvn_gpu_slice *sl) {
+    if (!alloc_slice(c, n, sl)) return 0;
+    const uint64_t t = g_btm ? dt_now() : 0;
     if (src) memcpy(sl->cpu, src, (size_t)n); else memset(sl->cpu, 0, (size_t)n);
-    if (a0) { const uint64_t a2 = dt_now(); g_bt[6] += a1 - a0; g_bt[7] += a2 - a1; }
+    if (t) g_bt[7] += dt_now() - t;
     return 1;
 }
 
@@ -1092,14 +1097,14 @@ static int sb_unmapped(const p_bind_buf *sb) { return !sb_len(sb, 1); }
 static nvn_gpu_slice g_cold_drv;   // 只在本笔：归约预录和片元绑定共用的 CPU DRV0
 static nvn_gpu_slice g_ind_drv[RP_PROG_STAGES];
 static uint8_t g_ind_drv_ok[RP_PROG_STAGES];
-static void fill_graphics_drv(nvn_gpu_slice *sl, int st, uint32_t base_instance) {
+static void fill_graphics_drv(nvn_gpu_slice *sl, int st) {
     for (int r = 0; r < 16; r++) { const p_bind_buf *sb = &rp_S.ssbo[st][r]; if (!sb->addr) continue;
         uint64_t a = sb->addr; uint32_t sz = (uint32_t)sb->size;
         memcpy(sl->cpu + k_drv0_base[st] + 16 * r, &a, 8);
         memcpy(sl->cpu + k_drv0_base[st] + 16 * r + 8, &sz, 4);
     }
     float max_point = 2047.0f;
-    memcpy(sl->cpu + 0x610, &max_point, 4); memcpy(sl->cpu + 0x644, &base_instance, 4);
+    memcpy(sl->cpu + 0x610, &max_point, 4);
 }
 
 // ---------- 间接绘制 base instance 的通道级批量拷（开关 debug.s2a.nvk_binst_hoist：0 逐笔拷；1 批量、每段一次拷贝各带全屏障；2 批量、一次多区域拷贝 + 精确屏障（缺省）；会话打开时读定） ----------
@@ -1188,12 +1193,14 @@ static void hz_build(nvn_gpu_cmd c, const void *rec, uint8_t mask) {
         if (e->carried) { e->carried = 0; continue; }
         int ok = 1;
         for (int st = 0; st < RP_PROG_STAGES && ok; st++) if (mask >> st & 1) {
-            if (!alloc_copy(c, DRV0_BYTES, NULL, &e->sl[st])) ok = 0;
+            nvn_gpu_slice *sl = &e->sl[st];
+            if (!alloc_slice(c, DRV0_BYTES, sl)) { ok = 0; break; }
+            memset(sl->cpu + DRV0_BASE_INSTANCE, 0, sizeof(uint32_t));
         }
         if (!ok) { t->n = i; break; }   // 暂存区满：表截在这里，后面的照旧逐笔
         e->mask = mask;
         for (int st = 0; st < RP_PROG_STAGES; st++) if (mask >> st & 1) {
-            cv[ncv++] = (nvn_gpu_buf_copy){e->buf, e->off + (e->indexed ? 16 : 12), e->sl[st].buf, e->sl[st].off + 0x644, 4};
+            cv[ncv++] = (nvn_gpu_buf_copy){e->buf, e->off + (e->indexed ? 16 : 12), e->sl[st].buf, e->sl[st].off + DRV0_BASE_INSTANCE, 4};
         }
     }
     if (ncv && g_hz_on == 2) nvn_gpu_copy_bufs_uniform(c, cv, ncv, mask);   // 一次多区域拷贝，屏障只到读驱动段的这几个阶段（不发全屏障）
@@ -1914,7 +1921,7 @@ static int cold_prepare(nvn_gpu_cmd c, const nvn_gpu_pipe_desc *recipe, const nv
     if (proof->prefix_mask) {
         // The same slice is consumed by the ordinary FS binding path below.
         if (!alloc_copy(c, DRV0_BYTES, NULL, &driver)) return 0;
-        fill_graphics_drv(&driver, fs, 0);
+        fill_graphics_drv(&driver, fs);
         scan.prefix = (struct nvn_gpu_cold_prefix){
             .buf = driver.buf, .fragment_ent = proof->prefix_ent, .byte = proof->prefix_byte,
             .mask = proof->prefix_mask,
@@ -2236,7 +2243,15 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
                     if (e) rp_perf_add(RP_PERF_BINST_ONE, 1);
                 } else if (e) rp_perf_add(RP_PERF_BINST_HZ, 1);
                 if (e) for (int st = 0; st < RP_PROG_STAGES; st++) if (need >> st & 1) {
-                    g_ind_drv[st] = e->sl[st]; fill_graphics_drv(&g_ind_drv[st], st, 0);
+                    g_ind_drv[st] = e->sl[st];
+                    // 只初始化本笔实绑的切片，避开已预留给 GPU 拷贝的 firstInstance。
+                    uint8_t *cpu = g_ind_drv[st].cpu;
+                    const size_t tail = DRV0_BASE_INSTANCE + sizeof(uint32_t);
+                    const uint64_t t = g_btm ? dt_now() : 0;
+                    memset(cpu, 0, DRV0_BASE_INSTANCE);
+                    memset(cpu + tail, 0, DRV0_BYTES - tail);
+                    if (t) g_bt[7] += dt_now() - t;
+                    fill_graphics_drv(&g_ind_drv[st], st);
                     g_ind_drv_ok[st] = 1; g_lb[st].ok = 0;
                 }
             }
@@ -2250,7 +2265,7 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
             //   不拷、不为拷贝收通道，驱动段走普通内容缓存（base_instance 那个字没人读）。未知 / 读的照旧拷。
             if (g_prog->binst_unread >> st & 1) continue;
             if (!alloc_copy(c, DRV0_BYTES, NULL, &g_ind_drv[st])) { skip("arena_alloc_failed", rec); return; }
-            fill_graphics_drv(&g_ind_drv[st], st, 0);
+            fill_graphics_drv(&g_ind_drv[st], st);
             // Stay in the main command stream after any GPU producer; a pre-submit
             // transfer command would move this read before that producer.
             if (!copied) { rp_perf_add(RP_PERF_BINST_ONE, 1); if (!rp_pass_is_open || rp_pass_is_open()) rp_perf_add(RP_PERF_BINST_CUT, 1); rp_pass_flush(c); }
