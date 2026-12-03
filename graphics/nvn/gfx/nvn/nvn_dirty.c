@@ -63,6 +63,17 @@ typedef struct dirty_log {
     struct dirty_log *next;
     struct { _Atomic uint64_t seq; _Atomic uintptr_t a, b; } ev[];
 } dirty_log;
+enum { LOG_BLOCK_EVENTS = 8, LOG_READER_BLOCKS = 256 };
+struct dirty_event { uintptr_t a, b; };
+struct dirty_log_block {
+    uint64_t ident, first;
+    uintptr_t lo, hi;
+    struct dirty_event events[LOG_BLOCK_EVENTS];
+};
+// Bounded direct-mapped cache, shared by the texture reader's independent cursors.
+// Only the serialized range reader touches it. Entries from dead logs never match a new ident.
+static struct dirty_log_block g_log_blocks[LOG_READER_BLOCKS];
+
 typedef struct { uintptr_t base, end, mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; size_t cap; _Atomic int live;
                  _Atomic(dirty_log *) log;
                  _Atomic uint64_t last; } range_t;   // last: the largest write generation of any page in the range (CAS max next to every gen store): a range not written since a stamp answers without its page scan
@@ -258,6 +269,7 @@ void nvn_dirty_reset_session(void) {
     }
     while (g_all_logs) { dirty_log *l = g_all_logs; g_all_logs = l->next; free(l); }
     g_log_bytes = 0; g_log_enabled = 0;
+    memset(g_log_blocks, 0, sizeof g_log_blocks);
     atomic_store(&g_nr, 0); atomic_store(&g_live, 0); atomic_store(&g_live_peak, 0);
     atomic_store(&g_now, 1); atomic_store(&g_overflow_logged, 0); atomic_store(&g_busy_red, 0); atomic_store(&g_hooks_on, 0);
     table_write_end();
@@ -350,6 +362,10 @@ static uintptr_t chunk_last_page(range_t *r, uintptr_t p) {
 // 追加一条事件（缺页路径可调：只有原子操作）。先把槽的 seq 清 0（读者见 0 = 正在写），写区间，最后发布 seq = 下标 + 1。
 static void log_append(dirty_log *lg, uintptr_t a, uintptr_t b) {
     const uint64_t i = atomic_fetch_add_explicit(&lg->head, 1, memory_order_acq_rel);
+#ifdef S2A_TEST_DIRTY_LOG
+    extern void nvn_dirty_test_log_reserved(uintptr_t);
+    nvn_dirty_test_log_reserved(a);
+#endif
     __typeof__(&lg->ev[0]) e = &lg->ev[i % lg->cap];
     atomic_store_explicit(&e->seq, 0, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
@@ -715,23 +731,92 @@ int nvn_dirty_log_open(const void *span, uint64_t *ident, uint64_t *cursor) {
     *ident = lg->ident; *cursor = atomic_load_explicit(&lg->head, memory_order_acquire);
     return 1;
 }
+enum log_event_state { LOG_LOST = -1, LOG_PENDING, LOG_PUBLISHED };
+static inline enum log_event_state log_read_event(dirty_log *lg, uint64_t i, struct dirty_event *out) {
+    const __typeof__(&lg->ev[0]) e = &lg->ev[i % lg->cap];
+    const uint64_t s1 = atomic_load_explicit(&e->seq, memory_order_acquire);
+    const uintptr_t a = atomic_load_explicit(&e->a, memory_order_relaxed), b = atomic_load_explicit(&e->b, memory_order_relaxed);
+    atomic_thread_fence(memory_order_acquire);
+    const uint64_t s2 = atomic_load_explicit(&e->seq, memory_order_relaxed);
+    if (s1 == i + 1 && s2 == i + 1) { *out = (struct dirty_event){a, b}; return LOG_PUBLISHED; }
+    if (s1 > i + 1 || s2 > i + 1 || atomic_load_explicit(&lg->head, memory_order_acquire) - i > lg->cap)
+        return LOG_LOST;
+    return LOG_PENDING;
+}
 int nvn_dirty_log_read(const void *span, uint64_t ident, uint64_t *cursor, void (*fn)(void *user, uintptr_t a, uintptr_t b), void *user) {
     dirty_log *lg = log_usable(span);
     if (!lg || lg->ident != ident || !cursor) return 0;
     const uint64_t head = atomic_load_explicit(&lg->head, memory_order_acquire), from = *cursor;
     if (head < from || head - from > lg->cap) return 0;   // 环绕：游标之后有事件已被覆盖
-    uint64_t next = head;   // 读完后游标停在哪：第一条还没发布完的事件（它的页还没变可写，写入不可能发生，下次重读）
+    uint64_t next = head;   // 第一条还没发布完的事件（它的页还没变可写，下次重读）
     for (uint64_t i = from; i < head; i++) {
-        __typeof__(&lg->ev[0]) e = &lg->ev[i % lg->cap];
-        const uint64_t s1 = atomic_load_explicit(&e->seq, memory_order_acquire);
-        const uintptr_t a = atomic_load_explicit(&e->a, memory_order_relaxed), b = atomic_load_explicit(&e->b, memory_order_relaxed);
-        atomic_thread_fence(memory_order_acquire);
-        const uint64_t s2 = atomic_load_explicit(&e->seq, memory_order_relaxed);
-        if (s1 == i + 1 && s2 == i + 1) { fn(user, a, b); continue; }
-        if (s1 > i + 1 || s2 > i + 1 || atomic_load_explicit(&lg->head, memory_order_acquire) - i > lg->cap) return 0;   // 已被下一圈覆盖
-        if (next == head) next = i;   // 写者取了槽还没发布：后面已发布的照读（重复读无害），游标不越过它
+        struct dirty_event event;
+        enum log_event_state state = log_read_event(lg, i, &event);
+        if (state == LOG_PUBLISHED) fn(user, event.a, event.b);
+        else if (state == LOG_LOST) return 0;
+        else if (next == head) next = i;   // 后面已发布的照读（重复读无害），游标不越过缺口
     }
     if (atomic_load(&lg->bad) || atomic_load(&g_track_unreliable)) return 0;   // 读的过程中作废了：这一轮读到的不算
+    *cursor = next;
+    return 1;
+}
+
+int nvn_dirty_log_read_range(const void *span, uint64_t ident, uint64_t *cursor, uintptr_t lo, uintptr_t hi,
+                             void (*fn)(void *, uintptr_t, uintptr_t), void *user, struct nvn_dirty_log_work *work) {
+    *work = (struct nvn_dirty_log_work){0};
+    dirty_log *lg = log_usable(span);
+    if (!lg || lg->ident != ident || !cursor) return 0;
+    const uint64_t head = atomic_load_explicit(&lg->head, memory_order_acquire), from = *cursor;
+    if (head < from || head - from > lg->cap) return 0;
+    uint64_t next = head;
+    for (uint64_t i = from; i < head;) {
+        unsigned count = LOG_BLOCK_EVENTS - (unsigned)(i % LOG_BLOCK_EVENTS);
+        if (head - i < count) count = (unsigned)(head - i);
+        struct dirty_log_block *block = NULL;
+        if (count == LOG_BLOCK_EVENTS) {
+            block = &g_log_blocks[(ident * 131 + i / LOG_BLOCK_EVENTS) % LOG_READER_BLOCKS];
+            work->blocks++;
+            if (block->ident == ident && block->first == i) {
+                if (block->lo < hi && block->hi > lo) {
+                    work->cached_events += LOG_BLOCK_EVENTS;
+                    for (unsigned k = 0; k < LOG_BLOCK_EVENTS; k++) {
+                        const struct dirty_event e = block->events[k];
+                        if (e.a < hi && e.b > lo) fn(user, e.a, e.b);
+                    }
+                }
+                i += count;
+                continue;
+            }
+        }
+        struct dirty_log_block fresh;
+        if (block) {
+            fresh.ident = ident;
+            fresh.first = i;
+            fresh.lo = UINTPTR_MAX;
+            fresh.hi = 0;
+        }
+        for (unsigned k = 0; k < count; k++) {
+            struct dirty_event e;
+            work->slots++;
+            enum log_event_state state = log_read_event(lg, i + k, &e);
+            if (state == LOG_LOST) return 0;
+            if (state == LOG_PENDING) {
+                if (next == head) next = i + k;
+                block = NULL;   // 后续事件仍可读，但有未发布槽的块不能进入缓存
+                continue;
+            }
+            if (block) {
+                fresh.events[k] = e;
+                if (e.a < fresh.lo) fresh.lo = e.a;
+                if (e.b > fresh.hi) fresh.hi = e.b;
+            }
+            if (e.a < hi && e.b > lo) fn(user, e.a, e.b);
+        }
+        if (block) *block = fresh;
+        i += count;
+    }
+    // 已发布的块可复用，也要和真实日志一样受当前环容量、换底与跟踪可靠性约束。
+    if (log_usable(span) != lg || atomic_load_explicit(&lg->head, memory_order_acquire) - from > lg->cap) return 0;
     *cursor = next;
     return 1;
 }

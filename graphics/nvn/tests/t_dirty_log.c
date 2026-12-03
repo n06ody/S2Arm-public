@@ -47,6 +47,86 @@ static void collect(void *user, uintptr_t a, uintptr_t b) {
 }
 static int read_log(const void *span, uint64_t id, uint64_t *cur) { memset(g_hit, 0, sizeof g_hit); g_events = 0; return nvn_dirty_log_read(span, id, cur, collect, NULL); }
 
+static int read_range(const void *span, uint64_t id, uint64_t *cur, uintptr_t lo, uintptr_t hi,
+                      struct nvn_dirty_log_work *work) {
+    memset(g_hit, 0, sizeof g_hit);
+    g_events = 0;
+    return nvn_dirty_log_read_range(span, id, cur, lo, hi, collect, NULL, work);
+}
+
+static void range_budget(uint8_t *mem, size_t pg) {
+    nvn_dirty_add_range(mem, 256 * pg);
+    const void *span = nvn_dirty_span(mem, 256 * pg);
+    uint64_t id, start;
+    if (!span || !nvn_dirty_log_open(span, &id, &start)) { CK(0); return; }
+    nvn_dirty_protect(mem, 256 * pg);
+    for (unsigned i = 0; i < 64; i++) g_prep(mem + i * pg, pg);
+    unsigned slots = 0, cached = 0, blocks = 0;
+    for (unsigned i = 0; i < 64; i++) {
+        uint64_t cur = start;
+        const uintptr_t lo = (uintptr_t)(mem + (64 + i) * pg);
+        struct nvn_dirty_log_work work;
+        CK(read_range(span, id, &cur, lo, lo + pg, &work) && !g_events && cur == start + 64);
+        slots += work.slots;
+        cached += work.cached_events;
+        blocks += work.blocks;
+    }
+    printf("range budget: ring slots=%u, cached events=%u, blocks=%u (expected 64/0/512)\n",
+           slots, cached, blocks);
+    CK(slots == 64 && cached == 0 && blocks == 512);
+    uint64_t cur = start + 5;
+    struct nvn_dirty_log_work work;
+    CK(read_range(span, id, &cur, (uintptr_t)(mem + 4 * pg), (uintptr_t)(mem + 10 * pg), &work));
+    CK(g_events == 5 && !g_hit[4] && g_hit[5] && g_hit[9] && !g_hit[10] && cur == start + 64);
+    nvn_dirty_remove_range(mem);
+}
+
+static _Atomic uintptr_t g_hold_log_page;
+static _Atomic int g_log_reserved, g_release_log;
+void nvn_dirty_test_log_reserved(uintptr_t page) {
+    if (page != atomic_load(&g_hold_log_page)) return;
+    atomic_store(&g_log_reserved, 1);
+    while (!atomic_load(&g_release_log)) sched_yield();
+}
+
+static void range_gap_and_invalidation(uint8_t *mem, size_t pg) {
+    nvn_dirty_add_range(mem, 256 * pg);
+    const void *span = nvn_dirty_span(mem, 256 * pg);
+    uint64_t id, cur;
+    if (!span || !nvn_dirty_log_open(span, &id, &cur)) { CK(0); return; }
+    const uint64_t start = cur;
+    const uintptr_t lo = (uintptr_t)mem, hi = lo + 8 * pg;
+    mem[0] = 0;
+    nvn_dirty_protect(mem, 8 * pg);
+    atomic_store(&g_hold_log_page, lo);
+    pthread_t t;
+    if (pthread_create(&t, NULL, writer, mem)) { CK(0); return; }
+    while (!atomic_load(&g_log_reserved)) sched_yield();
+    for (unsigned i = 1; i < 8; i++) g_prep(mem + i * pg, pg);
+    struct nvn_dirty_log_work work;
+    CK(read_range(span, id, &cur, lo, hi, &work));
+    CK(cur == start && g_events == 7 && !g_hit[0] && g_hit[7] && !mem[0] && work.slots == 8);
+    atomic_store(&g_release_log, 1);
+    pthread_join(t, NULL);
+    atomic_store(&g_hold_log_page, 0);
+
+    CK(read_range(span, id, &cur, lo, hi, &work));
+    CK(cur == start + 8 && g_events == 8 && g_hit[0] && g_hit[7] && mem[0] == 0x6d && work.slots == 8);
+    uint64_t same = start;
+    CK(read_range(span, id, &same, lo, hi, &work) && same == cur && g_events == 8 && !work.slots);
+
+    for (unsigned i = 0; i < 57; i++) { nvn_dirty_protect(mem + 8 * pg, pg); g_prep(mem + 8 * pg, pg); }
+    same = start;
+    CK(!read_range(span, id, &same, lo, hi, &work) && same == start);   // 已缓存的第一个块也不能越过环覆盖
+    CK(nvn_dirty_replace_range(mem, 256 * pg));
+    CK(!read_range(span, id, &cur, lo, hi, &work) && cur == start + 8);
+    nvn_dirty_remove_range(mem);
+    nvn_dirty_add_range(mem, 256 * pg);
+    span = nvn_dirty_span(mem, 256 * pg);
+    CK(span && !read_range(span, id, &cur, lo, hi, &work));   // 同址新池不能借旧日志或块
+    nvn_dirty_remove_range(mem);
+}
+
 int main(void) {
     struct sigaction sa = {0}; sa.sa_sigaction = on_sig; sa.sa_flags = SA_SIGINFO;
     sigaction(SIGBUS, &sa, NULL); sigaction(SIGSEGV, &sa, NULL);
@@ -122,6 +202,9 @@ int main(void) {
     CK(nvn_dirty_replace_range(mem, 256 * pg));
     CK(!read_log(span, id, &cur) && !nvn_dirty_log_open(span, &id, &cur));
     nvn_dirty_remove_range(mem);
+
+    range_budget(mem, pg);
+    range_gap_and_invalidation(mem, pg);
 
     // 跟踪不可靠（mprotect 失败过）：一律不可用、页不算只读。全局状态，放最后
     nvn_dirty_add_range(mem, 256 * pg); span = nvn_dirty_span(mem, 256 * pg);
