@@ -7,6 +7,7 @@
 #include "nvn_mtl.h"
 #include "../replay/rp_state.h"
 #include "../replay/rp_exec.h"
+#include "../replay/rp_longframe.h"
 #include "../replay/rp_fps_seg.h"
 #include "../replay/rp_res.h"
 #include "../replay/rp_shader.h"
@@ -66,6 +67,8 @@ static int g_flag_ub_steal = -1;   // 用例设：开关 nvk_ub_fill_steal（-1 
 static int g_flag_split_pass = -1, g_flag_diag_load_dc, g_flag_diag_store_dc;   // 用例设：开关 nvk_split_pass（-1 = 缺省）、诊断开关 nvk_diag_load_dontcare / nvk_diag_store_dontcare
 static int g_flag_pool_stats;   // 用例设：开关 pool_stats（缺省同产品：关）
 static int g_diag_frames;
+static int g_longframe_detail;
+extern uint64_t nvn_be_upload_bytes(void);
 void s2a_direct_diag_frame(void) { g_diag_frames++; }
 #ifdef S2A_TEST_TREG_SCRUB
 static int g_ubo_split_flag = -1, g_count_scalar, g_scalar_lookup[2];
@@ -73,6 +76,7 @@ static void (*g_prebind_observe_draw)(void);
 void rp_test_scalar_lookup(int sampler) { if (g_count_scalar) g_scalar_lookup[sampler]++; }
 #endif
 int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "nvk_longframe_detail")) return g_longframe_detail;
     if (!strcmp(name, "nvk_bindless_inc_sync")) return g_flag_bindless_inc < 0 ? dflt : g_flag_bindless_inc;
 #ifdef S2A_TEST_TREG_SCRUB
     if (!strcmp(name, "nvk_ubo_dirty_split")) return g_ubo_split_flag < 0 ? dflt : g_ubo_split_flag;
@@ -1297,9 +1301,39 @@ static tex_t mk_tex(uint64_t serial, int64_t off, int fmt, uint32_t w, uint32_t 
 static void res_fresh(void) { rp_res_reset(); memset(g_tmem, 0, sizeof g_tmem); memset(&g_tp, 0, sizeof g_tp); g_tp.mem = g_tmem; g_tp.size = sizeof g_tmem; g_tp.flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
     g_nup = 0; g_dirty_written = 0; }
 
+static void t_longframe_detail(void) {
+    struct rp_lf_frame f;
+    char text[1280];
+    g_longframe_detail = 1;
+    nvn_be_begin_session();
+    CHECK(!rp_lf_start().start);  // Background work never charges a submitter.
+    rp_lf_foreground = 1;
+    for (int ms = 99; ms <= 102; ms++) {
+        // A 12 ms upload contains a 5 ms allocation.
+        rp_lf_end_at((struct rp_lf_scope){2000000, 0}, LF_BUFFER_ALLOC, 7000000, 0);
+        rp_lf_end_at((struct rp_lf_scope){1000000, 0}, LF_FIRST_UPLOAD, 13000000, 4096);
+        int emit = rp_lf_cut((uint64_t)ms * 1000000, &f);
+        CHECK(emit == (ms > 100));
+        if (!emit) continue;
+        CHECK(f.accounted_ns == 12000000);
+        rp_lf_format(text, sizeof text, (uint64_t)ms, &f, 2, 5000);
+        CHECK(strstr(text, "first=1/7000/12000") && strstr(text, "buffer_alloc=1/5000/5000"));
+        CHECK(strstr(text, "first_B=4096") && strstr(text, "process_mprotect_n/us=2/5"));
+    }
+    CHECK(rp_lf_cut(100000001, &f) && !f.accounted_ns);
+    g_longframe_detail = 0;
+    nvn_be_begin_session();
+    CHECK(!rp_lf_start().start && !rp_lf_cut(101000000, &f));
+    rp_lf_foreground = 0;
+}
 // 线性单级二维 CPU 贴图只重传脏行（upload_linear_dirty）：一行 4096 字节 = 一页。第一次整张传；第 10、11、40 页脏 → 两段（y 10 共 2 行、y 40 共 1 行），
 //   内容取新写的；脏页过半 → 整张；位图不可用（-1）→ 整张。
 static void t_tex_linear_dirty_rows(void) {
+    g_longframe_detail = 1;
+    nvn_be_begin_session();
+    rp_lf_foreground = 1;   // This fixture drives the replay segment directly.
+    uint64_t upload_before = nvn_be_upload_bytes();
+    (void)nvn_be_upload_ns_take();
     nvn_be_sub_begin();
     res_fresh();
     g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
@@ -1320,6 +1354,14 @@ static void t_tex_linear_dirty_rows(void) {
     CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL && rp_res_uploads() - u0 == 2);
     nvn_be_pkg_stats(&first, &repeat);
     CHECK(first - first0 == 1 && repeat - repeat0 == 1);   // 两个脏行区间是同一次重传
+    CHECK(nvn_be_upload_bytes() - upload_before == (64u + 3u) * 4096u);
+    CHECK(nvn_be_upload_ns_take() > 0);
+    CHECK(nvn_be_upload_ns_take() == 0);
+    struct rp_lf_frame measured;
+    CHECK(rp_lf_cut(101000000u, &measured));
+    CHECK(measured.stat[LF_FIRST_UPLOAD].n == 1 && measured.stat[LF_FIRST_UPLOAD].bytes == 64u * 4096u);
+    CHECK(measured.stat[LF_REUPLOAD].n == 1 && measured.stat[LF_REUPLOAD].bytes == 3u * 4096u);
+
     CHECK(g_nup == 2);
     CHECK(g_nup >= 1 && g_up[0].y == 10 && g_up[0].h == 2 && g_up[0].w == 4096 && g_up[0].pitch == 4096 && g_up[0].first[0] == 0xA1);
     CHECK(g_nup >= 2 && g_up[1].y == 40 && g_up[1].h == 1 && g_up[1].first[0] == 0xB2);
@@ -1334,6 +1376,9 @@ static void t_tex_linear_dirty_rows(void) {
     nvn_be_tex_release(&t);
     g_block_mem = NULL;
     nvn_be_sub_commit();
+    rp_lf_foreground = 0;
+    g_longframe_detail = 0;
+    nvn_be_begin_session();
 }
 
 // 结论 A：贴图初始化和登记都不建图；只有被用到的那一个建。
@@ -9510,6 +9555,7 @@ int main(int argc, char **argv) {
     t_frame_take_delta();
     t_graphics_cbuf_prep_before_pass();   // 图形阶段常量缓冲的 GPU 待写回必须在开通道前解析（本 PR）
     if (argc > 1 && t_table(argv[1])) g_fail++;
+    t_longframe_detail();
     t_tex_linear_dirty_rows();   // 放在倒数第二：它推高全局上传计数，前面有用例按「从 0 起」断言
     t_pool_stats_shutdown();   // 会话收尾会复位整个回放核心：必须是最后一个用例（不看上传计数）
     CHECK(g_dirtylog_dflt != 0 ? g_alog_events > 0 && g_alog_reads > 0 : g_alog_events == 0 && g_alog_reads == 0);   // 两档各走各的路：开那一档受跟踪的池真读了日志，关那一档一次也没开过

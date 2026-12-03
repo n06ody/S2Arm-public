@@ -1,4 +1,5 @@
 #include "rp_res.h"
+#include "rp_longframe.h"
 // 弱链接[replay]：nvn_gpu_pool_update
 // 弱链接[replay]：nvn_gpu_pool_texture_at
 #include "rp_auto_window.h"
@@ -700,6 +701,8 @@ void rp_res_xfer_aborted(uint64_t sub) {
 }
 
 static int upload_all(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c, int track) {
+    struct rp_lf_scope lf = rp_lf_start();
+    // Logical source bytes for a full upload (layout, including padding).
     tex_bytes_drop(x);
     rp_perf_add(RP_PERF_TEX_UP_N, 1); rp_perf_add(RP_PERF_TEX_UP_KB, t->L.size / 1024);
     { const char *why = NULL; int lc = x->sparse ? 0 : linear_class(t, &why, 1);   // 真要传：线性渲染目标也按线性逐行拷（见 linear_class）   // 线性：走下面 nvn_deswizzle 的逐行拷贝（源行距由公共布局解释）；虚拟池里的 SPARSE 标志不是线性族
@@ -795,7 +798,10 @@ done:
             x->byte_upload_epoch = byte_cache->failure_epoch;
         }
     }
-    if (!rc) note_tex_upload(x);
+    if (!rc) {
+        rp_lf_end(lf, x->ever_uploaded ? LF_REUPLOAD : LF_FIRST_UPLOAD, t->L.size);
+        note_tex_upload(x);
+    }
     if (!rc && track) { x->stamp = st; x->uploaded = 1; x->unarmed = !armed; if (!armed) rp_perf_add(RP_PERF_TEX_UNARMED, 1); g_uploads++; }   // 加保护没落地：下一次必重传（rp_tex_resolve）
     if (x->sparse && !rc) {
         x->vgen = vg; x->nruns = 0;   // 重传之后第一次检查整段走，按新的 vgen / stamp 重建物理段缓存
@@ -857,6 +863,7 @@ static int upload_linear_dirty(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c) 
     }
     free(bits);
     if ((uint64_t)dirty_rows * 2 > rows) { free(run); return -1; }
+    struct rp_lf_scope lf = nrun ? rp_lf_start() : (struct rp_lf_scope){0};
     uint8_t *tmp = NULL; size_t tcap = 0; int rc = 0;
     for (uint32_t i = 0; i < nrun; i++) {
         const uint32_t r0 = run[i][0], nr = run[i][1] - r0;
@@ -869,7 +876,10 @@ static int upload_linear_dirty(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c) 
     }
     free(tmp); free(run);
     if (rc) return 1;
-    if (nrun) note_tex_upload(x);   // 脏页核对后实际没有上传任何行时，只刷新同步代号
+    if (nrun) {
+        rp_lf_end(lf, LF_REUPLOAD, (uint64_t)dirty_rows * row_bytes);
+        note_tex_upload(x);
+    }   // 脏页核对后实际没有上传任何行时，只刷新同步代号
     rp_perf_add(RP_PERF_TEX_UP_PART, 1);
     x->stamp = st; x->unarmed = !armed; if (!armed) rp_perf_add(RP_PERF_TEX_UNARMED, 1); g_uploads++;
     return 0;

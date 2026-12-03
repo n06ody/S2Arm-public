@@ -6,6 +6,7 @@
 // 代际未变才发布到 g_progs。预热带（nvn/nvn_warm.c）按跨会话清单在后台重建热点程序，真实 draw 直接命中；
 // 缓存未命中时由提交线程生成请求；启用需求编译后，worker 只执行不可变请求并返回字节。
 // 线程：后台线程不读 rp_S、不编码命令、不提交；nvn_gpu_shader_load 的契约明确允许 [后台]（预取）。
+#include "../../../graphics/nvn/replay/rp_longframe.h"
 #include "rp_shader.h"
 #include "rp_state.h"
 #include "rp_res.h"
@@ -2052,7 +2053,9 @@ static enum live_status live_compile(uint64_t session, uint64_t generation, cons
     }
     if (g_texpool_diag) g_pool_attempts++;
     const uint64_t trace = diag_begin(identity, stages, 1);
+    struct rp_lf_scope lf = rp_lf_start();
     const int ran = s2a_compile_request_execute(session, generation, json, len, oc);
+    rp_lf_end(lf, LF_TRANSLATE, 0);
     const int ok = !ran && oc->bytes && oc->bytes_len;
     diag_end(trace, ok);
     return ok ? LIVE_OK : LIVE_REJECTED;
@@ -2176,6 +2179,7 @@ static struct entry *work_run(const struct work_snap *s) {
     size_t capture_len = 0;
 #endif
     uint8_t rsha[32]; int have_res = 0;   // 结果摘要（跨局缓存读到的已校验摘要 / 现编结果现算的）：挂在 entry 上给结果合并用，离线库 / 预编库来的不挂
+    struct rp_lf_scope lf_read = rp_lf_start();
     const char *root = getenv("S2A_SHADER_REVISION_ROOT"), *cdir = getenv("S2A_DIRECT_CACHE_DIR");
     if (root && s->pc.profile_hash && s->pc.profile_hash[0] && !nvn_plat_flag("no_offline", 0)) {
         struct s2a_offline_request oq = {0};
@@ -2194,7 +2198,9 @@ static struct entry *work_run(const struct work_snap *s) {
         atomic_fetch_add_explicit(&g_n_cache, 1, memory_order_relaxed);
         have_res = 1;
     }
-    if (!bytes && libpack_fetch(s->identity, (const uint8_t (*)[8])s->keys, s->stages, NULL, libpack_state_for_gate(s->lp_gate), &s->f, &s->pc, &bytes, &len)) {
+    int got_lib = !bytes && libpack_fetch(s->identity, (const uint8_t (*)[8])s->keys, s->stages, NULL, libpack_state_for_gate(s->lp_gate), &s->f, &s->pc, &bytes, &len);
+    rp_lf_end(lf_read, LF_LIBRARY, 0);
+    if (got_lib) {
         struct entry *le = build(bytes, len, s->views, s->stages, s->identity, 1);
         if (le) { le->prog.z_raw = 1; le->prog.lib_sourced = 1; }
         free(bytes); bytes = NULL; len = 0;
@@ -3233,6 +3239,7 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
     if (!e) {
         if (g_texpool_diag) g_pool_programs++;
         uint8_t *bytes = NULL; size_t len = 0;
+        struct rp_lf_scope lf_read = rp_lf_start();
         const char *root = getenv("S2A_SHADER_REVISION_ROOT"), *cdir = getenv("S2A_DIRECT_CACHE_DIR");
         if (root && pc.profile_hash && pc.profile_hash[0] && !nvn_plat_flag("no_offline", 0)) {
             struct s2a_offline_request oq = {0}; memcpy(oq.identity, rq.identity, 32); oq.direct_abi = pc.direct_abi; oq.profile_hash = pc.profile_hash; oq.profile_declared = pc.offline_profile_available;
@@ -3242,7 +3249,9 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
         if (!bytes && cdir && !nvn_plat_flag("no_disk_cache", 0) && s2a_program_cache_load(cdir, rq.identity, &bytes, &len, NULL, why, sizeof why) == 0) atomic_fetch_add_explicit(&g_n_cache, 1, memory_order_relaxed);
         // 出包预编库：口径同图形那条（跨局缓存之后、现编之前；同一句柄、同一张不可用表）。键 = 计算阶段 8 字节控制键 rp_S.skey[5]
         struct entry *lpe = NULL;
-        if (!bytes && libpack_fetch(rq.identity, NULL, 0, rp_S.skey[5], unaligned ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED, NULL, &pc, &bytes, &len)) {
+        int got_lib = !bytes && libpack_fetch(rq.identity, NULL, 0, rp_S.skey[5], unaligned ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED, NULL, &pc, &bytes, &len);
+        rp_lf_end(lf_read, LF_LIBRARY, 0);
+        if (got_lib) {
             lpe = build_compute(bytes, len, &rq.source, rq.identity, rp_S.skey[5], 1);
             free(bytes); bytes = NULL; len = 0;
             if (lpe && !lpe->failed) { lpe->prog.lib_sourced = 1; libpack_note_hit(rq.identity, "cs", unaligned ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED); }

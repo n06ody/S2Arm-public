@@ -9,6 +9,7 @@
 #define _GNU_SOURCE 1   // process_vm_readv（逐笔日志经内核读游戏内存）；编译参数已定义的不重复
 #endif
 #include "rp_exec.h"
+#include "rp_longframe.h"
 #include "rp_state.h"
 #include "rp_res.h"
 // 弱链接[replay]：rp_tex_ensure_storage
@@ -548,12 +549,15 @@ static nvn_gpu_rc rp_draw_pipe_async(const nvn_gpu_pipe_desc *pd, const p_set_rt
     int w;
     do {
         uint64_t t0 = rp_fu_now();
+        struct rp_lf_scope lf = {0};
+        if (rp_lf_active()) lf = (struct rp_lf_scope){t0, rp_lf.pending.accounted_ns};
         w = nvn_vk_pipe_demand_wait(pd, ident, slice, out, err ? err->why : NULL, err ? sizeof err->why : 0);
         uint64_t waited = rp_fu_now() - t0;
         if ((unsigned)w < RP_GFX_PIPE_WAIT_RESULTS) {
             __atomic_fetch_add(&g_pipe_wait[w].wall_ns, waited, __ATOMIC_RELAXED);
             __atomic_fetch_add(&g_pipe_wait[w].calls, 1, __ATOMIC_RELEASE);
         }
+        rp_lf_end_at(lf, LF_DEMAND_WAIT, t0 + waited, 0);
         if (may_skip) s2a_fu_budget_spend(&g_fu_budget, frame, waited);
     } while (w == 1 && !v.wait_ms);
     if (w == 0) return rp_fu_ok();

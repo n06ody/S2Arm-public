@@ -2,6 +2,7 @@
 // 一次游戏提交 = 一段后端命令 = 一个栅栏值；绘制攒在段里，不逐笔提交，CPU 不等完成。
 // 「GPU 完成后才可见」的 CPU 副作用（事件值、计数器）挂在本段的完成回调里做。
 #include "rp_exec.h"
+#include "rp_longframe.h"
 #include "rp_state.h"
 #include "rp_res.h"
 #include "nvn_unimpl.h"
@@ -1011,6 +1012,7 @@ void nvn_be_exec(const uint8_t *p) { (void)exec_list(p); }
 // 一次 NVN 队列提交（hle_nvn.c nvnQueueSubmitCommands）。跨队列停靠（等别的队列还没回放的信号）未接：见 OP_SIGNAL_EVENT+WAIT。
 void nvn_be_submit(void *q, const uint64_t *h, int n) {
     __atomic_fetch_add(&g_fr_subs, 1, __ATOMIC_RELAXED);   // 帧级账：这一帧提交了几次
+    if (rp_lf.enabled) rp_lf_foreground = 1;
     g_in_submit = 1;
     nvn_hle_queue_enter(q);
     uint64_t t0 = now_ns(); const uint64_t c0 = thr_cpu_ns();
@@ -1029,4 +1031,5 @@ void nvn_be_submit(void *q, const uint64_t *h, int n) {
     pf_add(RP_PERF_SUBMIT_NS, t3 - t0);
     { uint64_t c3 = thr_cpu_ns(); if (c0 && c3 >= c0) pf_add(RP_PERF_SUBMIT_CPU_NS, c3 - c0); }
     g_in_submit = 0;
+    if (rp_lf.enabled) rp_lf_foreground = 0;
 }

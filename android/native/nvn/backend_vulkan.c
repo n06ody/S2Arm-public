@@ -31,6 +31,7 @@
 #include <sys/stat.h>
 #include <time.h>
 
+#include "../../../graphics/nvn/replay/rp_longframe.h"
 #include "nvn_vk_fp16_store.h"
 #include "nvn_backend.h"
 #include "nvn_vk_cold_guard.h"
@@ -1076,9 +1077,26 @@ static int g_seg_stg_std = 1;   // 只留标准大小（开会话时读 nvk_stg_
 static uint64_t g_stg_wr[6];
 static uint64_t g_seg_stg_hit, g_seg_stg_miss, g_seg_stg_kept, g_seg_stg_rej, g_seg_stg_full;   // 取用命中 / 没命中；放回留下 / 因非标准大小没留 / 因表满没留（持 g_seg_mu 读写；会话读数，不随 take 清零）
 static struct { VkQueryPool q; uint32_t n; VkQueryType t; } g_seg_q[SEGPOOL_Q_N]; static uint32_t g_seg_nq;   // 按（查询数、类型）配：同数量的时间戳池与遮挡池不能混用
+// Staging pools grow on miss. Their only wait for a slot is contention
+// acquiring the pool mutex; there is no wait for an in-flight GPU slot.
+static void staging_pool_lock(void) {
+    if (!rp_lf_active()) { pthread_mutex_lock(&g_seg_mu); return; }
+    if (pthread_mutex_trylock(&g_seg_mu) == 0) return;
+    struct rp_lf_scope lf = rp_lf_start();
+    pthread_mutex_lock(&g_seg_mu);
+    rp_lf_end(lf, LF_STAGING_LOCK, 0);
+}
+
+static VkResult lf_allocate(VkDevice dev, const VkMemoryAllocateInfo *info,
+                            VkDeviceMemory *memory, enum rp_lf_kind kind) {
+    struct rp_lf_scope lf = rp_lf_start();
+    VkResult result = vkAllocateMemory(dev, info, NULL, memory);
+    rp_lf_end(lf, kind, 0);
+    return result;
+}
 static struct nvn_gpu_buf_s *seg_take_stg(uint64_t bytes) {
     struct nvn_gpu_buf_s *b = NULL;
-    pthread_mutex_lock(&g_seg_mu);
+    staging_pool_lock();
     for (uint32_t i = 0; i < g_seg_nstg; i++) if (g_seg_stg[i]->bytes == bytes) { b = g_seg_stg[i]; g_seg_stg[i] = g_seg_stg[--g_seg_nstg]; break; }
     if (b) g_seg_stg_hit++; else g_seg_stg_miss++;
     pthread_mutex_unlock(&g_seg_mu);
@@ -3276,7 +3294,7 @@ static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int
     ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = type;
-    if (vkAllocateMemory(g.d, &ai, NULL, &b->memory) != VK_SUCCESS) {
+    if (lf_allocate(g.d, &ai, &b->memory, LF_BUFFER_ALLOC) != VK_SUCCESS) {
         vkDestroyBuffer(g.d, b->buffer, NULL);
         free(b);
         return fail(err, NVN_GPU_E_OOM, "vkAllocateMemory 失败");
@@ -5848,7 +5866,10 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
 }
 
 static nvn_gpu_rc pipe_build(const nvn_gpu_pipe_desc *d, struct nvn_gpu_pipe_s **out, nvn_gpu_err *err) {
-    return pipe_build_flagged(d, 0, out, err, NULL);
+    struct rp_lf_scope lf = rp_lf_start();
+    nvn_gpu_rc r = pipe_build_flagged(d, 0, out, err, NULL);
+    rp_lf_end(lf, LF_SYNC_BUILD, 0);
+    return r;
 }
 
 // ---- 装缓存：双检去重（并发建同一配方只留一份）----
@@ -5940,13 +5961,16 @@ int nvn_vk_pipe_try_cached(const nvn_gpu_pipe_desc *d, nvn_gpu_pipe *out) {
     struct nvn_gpu_pipe_s *fresh = NULL;
     int compile_required = 0;
     const VkPipelineCreateFlags probe = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
+    struct rp_lf_scope lf = rp_lf_start();
     const nvn_gpu_rc br = pipe_build_flagged(d, probe, &fresh, NULL, &compile_required);
     if (compile_required) {
+        rp_lf_end(lf, LF_PROBE_REQUIRED, 0);
         __atomic_fetch_add(&g_pipe_cache_probe_miss, 1, __ATOMIC_RELAXED);
         pipe_call_leave();
         return 0;
     }
     if (!nvn_gpu_ok(br) || !fresh) {
+        rp_lf_end(lf, LF_PROBE_ERROR, 0);
         __atomic_fetch_add(&g_pipe_cache_probe_fail, 1, __ATOMIC_RELAXED);
         pipe_call_leave();
         return 0;
@@ -5955,10 +5979,12 @@ int nvn_vk_pipe_try_cached(const nvn_gpu_pipe_desc *d, nvn_gpu_pipe *out) {
     struct nvn_gpu_pipe_s *p = pipe_install_locked(fresh);
     pthread_mutex_unlock(&g_mu);
     if (!p) {
+        rp_lf_end(lf, LF_PROBE_ERROR, 0);
         __atomic_fetch_add(&g_pipe_cache_probe_fail, 1, __ATOMIC_RELAXED);
         pipe_call_leave();
         return 0;
     }
+    rp_lf_end(lf, LF_PROBE_HIT, 0);
     __atomic_fetch_add(&g_pipe_cache_probe_hit, 1, __ATOMIC_RELAXED);
     *out = p;
     pipe_call_leave();
@@ -6092,7 +6118,7 @@ static VkResult cpipe_create_handle(VkShaderModule module, const char *entry,
     return cpvr;
 }
 
-static nvn_gpu_rc cpipe_build(const nvn_gpu_stage_desc *cs, int mode, nvn_gpu_pipe *out, nvn_gpu_err *err) {
+static nvn_gpu_rc cpipe_build_inner(const nvn_gpu_stage_desc *cs, int mode, nvn_gpu_pipe *out, nvn_gpu_err *err) {
     (void)mode;
     if (!out) return fail(err, NVN_GPU_E_ARG, "out 为空");
     *out = NULL;
@@ -6214,6 +6240,13 @@ static nvn_gpu_rc cpipe_build(const nvn_gpu_stage_desc *cs, int mode, nvn_gpu_pi
 }
 
 // 计算管线只以 CS 身份为键（本路径尚不支持特化）。同键在途合并；完成后双检并安装。
+static nvn_gpu_rc cpipe_build(const nvn_gpu_stage_desc *cs, int mode, nvn_gpu_pipe *out, nvn_gpu_err *err) {
+    struct rp_lf_scope lf = rp_lf_start();
+    nvn_gpu_rc result = cpipe_build_inner(cs, mode, out, err);
+    rp_lf_end(lf, LF_SYNC_BUILD, 0);
+    return result;
+}
+
 static nvk_pf g_cpi;
 static pthread_once_t g_cpi_once = PTHREAD_ONCE_INIT;
 static void cpi_init(void) { nvk_pf_init(&g_cpi, sizeof(nvn_gpu_shader)); }
@@ -8648,7 +8681,7 @@ nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_g
         VkMemoryAllocateInfo exact = ai;
         exact.pNext = &dedicated;
         VkDeviceMemory memory;
-        if (vkAllocateMemory(g.d, &exact, NULL, &memory) == VK_SUCCESS) {
+        if (lf_allocate(g.d, &exact, &memory, LF_TEXTURE_ALLOC) == VK_SUCCESS) {
             t->memory = memory;
             t->memory_dedicated = 1;
         }
@@ -8658,7 +8691,7 @@ nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_g
         if (texmem_on()) t->memory = texmem_take(req.size, type, &t->mem_size);
         if (!t->memory) {
             VkDeviceMemory memory;
-            if (vkAllocateMemory(g.d, &ai, NULL, &memory) == VK_SUCCESS) t->memory = memory;
+            if (lf_allocate(g.d, &ai, &memory, LF_TEXTURE_ALLOC) == VK_SUCCESS) t->memory = memory;
         }
     }
     if (!t->memory || vkBindImageMemory(g.d, t->image, t->memory, 0) != VK_SUCCESS) {
@@ -9581,7 +9614,7 @@ static int bc_shadow_ensure(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, ui
     uint32_t type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL);
     if (type == UINT32_MAX) type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, 0, NULL);
     VkMemoryAllocateInfo ai = {0}; ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO; ai.allocationSize = req.size; ai.memoryTypeIndex = type;
-    if (type == UINT32_MAX || vkAllocateMemory(g.d, &ai, NULL, &mem) != VK_SUCCESS || vkBindBufferMemory(g.d, buf, mem, 0) != VK_SUCCESS) {
+    if (type == UINT32_MAX || lf_allocate(g.d, &ai, &mem, LF_BUFFER_ALLOC) != VK_SUCCESS || vkBindBufferMemory(g.d, buf, mem, 0) != VK_SUCCESS) {
         if (mem) vkFreeMemory(g.d, mem, NULL);
         vkDestroyBuffer(g.d, buf, NULL);
         set_sticky(c, NVN_GPU_E_OOM, "BC 上传：压缩影子显存分配失败（%llu 字节）", (unsigned long long)total); return 0;
@@ -9656,7 +9689,7 @@ static struct bc_temp *bc_temp_image(const struct nvn_gpu_tex_s *t, VkExtent3D e
     if (vkCreateImage(g.d, &ci, NULL, &tmp->image) != VK_SUCCESS) goto fail;
     vkGetImageMemoryRequirements(g.d, tmp->image, &mr);
     ai.allocationSize = mr.size; ai.memoryTypeIndex = s2a_vk_memory_type(g.dev, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL);
-    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g.d, &ai, NULL, &tmp->memory) != VK_SUCCESS ||
+    if (ai.memoryTypeIndex == UINT32_MAX || lf_allocate(g.d, &ai, &tmp->memory, LF_TEXTURE_ALLOC) != VK_SUCCESS ||
         vkBindImageMemory(g.d, tmp->image, tmp->memory, 0) != VK_SUCCESS) goto fail;
     return tmp;
 fail:

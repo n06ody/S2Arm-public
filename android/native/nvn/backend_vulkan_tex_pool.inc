@@ -66,7 +66,7 @@ static void tex_stg_drain_locked(void) {
 
 static struct nvn_gpu_buf_s *tex_stg_take(uint64_t bytes) {
     struct nvn_gpu_buf_s *b = NULL;
-    pthread_mutex_lock(&g_seg_mu);
+    staging_pool_lock();
     // 从尾部（最近归还、TLB/缓存更热）找同桶大小
     for (uint32_t i = g_tex_nstg; i > 0; i--) {
         if (g_tex_stg[i - 1]->bytes == bytes) {
