@@ -1737,6 +1737,18 @@ void rp_test_draw_layout_visit(unsigned kind, unsigned stage, unsigned ent);
 #define DRAW_LAYOUT_VISIT(kind, stage, ent) ((void)0)
 #endif
 
+static void release_draw_texel_views(const struct rp_prog *prog,
+                                     nvn_gpu_view views[RP_PROG_STAGES][RP_PROG_ENT_MAX]) {
+    for (unsigned st = 0; st < RP_PROG_STAGES; st++) {
+        struct rp_draw_ent_mask mask = rp_prog_draw_mask(prog, st, RP_DRAW_LAYOUT_VIEW);
+        while (mask.word[0] || mask.word[1]) {
+            const unsigned i = rp_draw_ent_pop(&mask);
+            DRAW_LAYOUT_VISIT(RP_TEST_RELEASE_VISIT, st, i);
+            if (views[st][i] && texel_tmp(&rp_prog_ent(prog, st)[i])) nvn_gpu_view_release(views[st][i]);
+        }
+    }
+}
+
 // OP_DRAW / OP_DRAW_IDX 共用。di 非空 = 带索引
 // 分时：一笔绘制里各步各花多久（累计到 rp_perf，上屏那边每 5 秒报一次）
 static uint64_t dt_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
@@ -2685,15 +2697,22 @@ afbc_draw_rebind:;
             nvn_plat_log(NVN_PLAT_LOG_INFO, "draw", b); } }
     }
     { uint64_t ts4[HIST_TEX]; int nt = 0;
-      for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && nt < HIST_TEX; i++) { const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
-          if (e->src_kind != NVN_RB_TEX || e->count > 1) continue;
-          if (reuse && e->count == 1 && e->cls == NVN_GPU_RES_TEX_SAMP && e->src_reg2 == UINT16_MAX &&
-              g_prebind.slots[st][i].serial) {
-              ts4[nt++] = g_prebind.slots[st][i].serial;
-              continue;
+      for (int st = 0; st < RP_PROG_STAGES && nt < HIST_TEX; st++) {
+          struct rp_draw_ent_mask mask = rp_prog_draw_mask(g_prog, st, RP_DRAW_LAYOUT_VIEW);
+          while ((mask.word[0] || mask.word[1]) && nt < HIST_TEX) {
+              const unsigned i = rp_draw_ent_pop(&mask);
+              DRAW_LAYOUT_VISIT(RP_TEST_HISTORY_VISIT, st, i);
+              const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
+              if (e->src_kind != NVN_RB_TEX || e->count > 1) continue;
+              if (reuse && e->count == 1 && e->cls == NVN_GPU_RES_TEX_SAMP && e->src_reg2 == UINT16_MAX &&
+                  g_prebind.slots[st][i].serial) {
+                  ts4[nt++] = g_prebind.slots[st][i].serial;
+                  continue;
+              }
+              uint64_t h = graphics_tex_handle(st, e->src_reg); tex_t snap; view_t sv; int hv;
+              if (rp_tex_snap_by_id(h ? (int)(h & 0xFFFFF) : rp_S.tex_base, &snap, &sv, &hv)) ts4[nt++] = snap.serial;
           }
-          uint64_t h = graphics_tex_handle(st, e->src_reg); tex_t snap; view_t sv; int hv;
-          if (rp_tex_snap_by_id(h ? (int)(h & 0xFFFFF) : rp_S.tex_base, &snap, &sv, &hv)) ts4[nt++] = snap.serial; }
+      }
       int noted = 0;
       for (int k = 0; k < rt->n; k++) if (rt->color[k]) { hist_note(rt->color[k]->serial, ts4, nt); noted = 1; }   // 每个颜色目标各记一条：多目标的绘制，第二个以后的目标也要能往上追
       if (!noted) hist_note(rt->depth ? rt->depth->serial : 0, ts4, nt); }
@@ -2704,8 +2723,7 @@ afbc_draw_rebind:;
     DT(RP_PERF_D_TAIL);
 draw_done:
     g_cold_drv.buf = NULL;
-    for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st]; i++)
-        if (texel_tmp(&rp_prog_ent(g_prog, st)[i]) && tv[st][i]) nvn_gpu_view_release(tv[st][i]);
+    release_draw_texel_views(g_prog, tv);
     if (prebind && prebind_complete) {
         const int valid = npending ? rp_sample_pin_end(&prebind_stamp, pending, npending) : reuse;
         if (!npending) rp_view_pin_end();
@@ -2719,9 +2737,7 @@ draw_done:
 
 afbc_draw_retry:
     // 先取的采样视图可能还在旧图上。再次解析前交回借用和临时缓冲视图。
-    for (int st = 0; st < RP_PROG_STAGES; st++)
-        for (uint32_t i = 0; i < g_prog->nent[st]; i++)
-            if (texel_tmp(&rp_prog_ent(g_prog, st)[i]) && tv[st][i]) nvn_gpu_view_release(tv[st][i]);
+    release_draw_texel_views(g_prog, tv);
     rp_view_pin_end();
     g_ntwb = 0;
     goto afbc_draw_rebind;

@@ -35,6 +35,9 @@ enum rp_draw_layout_kind {
     RP_DRAW_LAYOUT_VIEW,
     RP_DRAW_LAYOUT_KINDS
 };
+#ifdef S2A_TEST_DRAW_LAYOUT
+enum { RP_TEST_HISTORY_VISIT = RP_DRAW_LAYOUT_KINDS, RP_TEST_RELEASE_VISIT, RP_TEST_VISIT_KINDS };
+#endif
 struct rp_draw_ent_mask { uint64_t word[2]; };
 _Static_assert(RP_PROG_ENT_MAX == 128, "draw layout mask covers exactly one stage");
 struct rp_draw_layout {
