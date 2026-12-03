@@ -4261,8 +4261,10 @@ static void t_gs_bind(void) {
     for (int i = 0; i < 3; i++) { p_bind_buf *ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = i; ub->index = 0; ub->addr = base + PG + i * 64; ub->size = 64; }
     q_draw(&s);
     p_bind_buf *ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = 2; ub->index = 0; ub->addr = base + PG + 3 * 64; ub->size = 64;
+    area_scissor(&s, 64, 0, 1, 36);
     q_draw(&s); end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
     CHECK(g_gdraws == 2 && g_last_pdesc.st[NVN_GPU_SH_GS].sh == &g_fsh[2]);
+    CHECK(g_last_dyn.has_sc && g_last_dyn.sc[2] == 0 && g_last_dyn.sc[3] == 0);
     CHECK(g_bind_calls[NVN_GPU_SH_GS] == 2 && g_nfb[NVN_GPU_SH_GS] == 1);
     for (int st = 0; st < 3; st++) if (g_nfb[st] == 1) {
         unsigned char expected = st == 2 ? 0x44 : (unsigned char)(0x11 * (st + 1));
@@ -4310,10 +4312,12 @@ static void t_tessellation(void) {
       p_draw *d = put(&s, OP_DRAW, sizeof *d); d->prim = NVN_DRAW_PRIMITIVE_PATCHES; d->count = 4; d->instances = 1;
       // 仅改 TCS UBO 必须标脏并触发重新解析与重绑
       ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = NVN_GPU_SH_TCS; ub->index = 0; ub->addr = base + PG + 128; ub->size = 64;
+      area_scissor(&s, 64, 0, 1, 36);
       d = put(&s, OP_DRAW, sizeof *d); d->prim = NVN_DRAW_PRIMITIVE_PATCHES; d->count = 4; d->instances = 1;
       end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK); }
     CHECK(g_gdraws == 2 && g_resolves == 2);
     CHECK(g_last_da.prim == NVN_DRAW_PRIMITIVE_PATCHES && g_last_pdesc.prim == NVN_DRAW_PRIMITIVE_PATCHES && g_last_pdesc.patch_size == 4);
+    CHECK(g_last_dyn.has_sc && g_last_dyn.sc[2] == 0 && g_last_dyn.sc[3] == 0);
     CHECK(g_last_pdesc.st[NVN_GPU_SH_TCS].sh == &g_fsh[NVN_GPU_SH_TCS] && g_last_pdesc.st[NVN_GPU_SH_TES].sh == &g_fsh[NVN_GPU_SH_TES]);
     CHECK(g_bind_calls[NVN_GPU_SH_TCS] == 2 && g_bind_calls[NVN_GPU_SH_TES] == 1);
     CHECK(g_nfb[NVN_GPU_SH_TCS] == 1 && g_arena[g_fb[NVN_GPU_SH_TCS][0].u.b.off] == 0x77);
@@ -5575,6 +5579,32 @@ static void t_msoff(void) {
         submit1(&q); fake_complete(NVN_GPU_DONE_OK);
         CHECK(g_gdraws == g0 + 1 && nvn_unimpl_count("draw", "multisample_off_on_ms_target") == n0 + k[i].want);
     }
+    pass_fresh();
+}
+
+// 同一空裁剪和只读 VS，只有复位采样计数器后的绘制需要交给后端。
+static void t_empty_scissor_query(void) {
+    pass_fresh();
+    g_rcond = g_nocc_log = 0;
+    g_resolve_rc = 0;
+    stream s = {0};
+    q_env(&s);
+    area_scissor(&s, 64, 0, 4, 36);
+    int before = g_gdraws;
+    q_draw(&s);
+    q_counter(&s, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL);
+    q_draw(&s);
+    uint64_t report[2] = {UINT64_MAX, UINT64_MAX};
+    q_counter(&s, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, report);
+    end(&s);
+    submit1(&s);
+    CHECK(g_gdraws == before + 1 && g_last_dyn.has_sc && !g_last_dyn.sc[2] && !g_last_dyn.sc[3]);
+    CHECK(g_nocc_log == 2 && g_occ_log[0] == 0 && g_occ_log[1] == -1);
+    static const uint64_t samples[] = {0};
+    g_fake_occ = samples;
+    g_fake_nocc = 1;
+    fake_complete(NVN_GPU_DONE_OK);
+    CHECK(report[0] == 0);
     pass_fresh();
 }
 
@@ -9731,6 +9761,7 @@ int main(int argc, char **argv) {
     t_clear_rect();
     t_report_counter();
     t_report_position();
+    t_empty_scissor_query();
     t_occlusion();
     t_occl_first_reset_cap();
     t_msoff();

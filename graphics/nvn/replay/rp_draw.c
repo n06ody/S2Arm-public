@@ -1682,7 +1682,7 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
     return 1;
 }
 
-// 绘制时的动态状态（对照 nvn_mtl.m @12740–12776）。返回 0 = 裁剪矩形与目标没有交集：这笔什么都画不出，不发（iOS 同样跳过，不算未接）
+// 空裁剪只抑制片元覆盖。前光栅阶段有副作用或正在计数时，仍向后端发零面积裁剪和绘制。
 static int fill_dyn(nvn_gpu_dyn *d, uint32_t tw, uint32_t th, const void *rec) {
     memset(d, 0, sizeof *d);
     d->nvp = 1;
@@ -1695,7 +1695,12 @@ static int fill_dyn(nvn_gpu_dyn *d, uint32_t tw, uint32_t th, const void *rec) {
     // 裁剪矩形夹到目标范围内（原生接口不收负的起点；宽高是游戏给的任意数）
     if (rp_R.has_sc) {
         p_scissor sc;
-        if (!rp_clip_scissor(&rp_R.sc, tw, th, &sc)) return 0;
+        if (!rp_clip_scissor(&rp_R.sc, tw, th, &sc)) {
+            if (rp_occl_active && !rp_occl_active() && !rp_S.tf_on &&
+                !g_prog->sh[NVN_GPU_SH_GS] && !g_prog->sh[NVN_GPU_SH_TCS] &&
+                !g_prog->sh[NVN_GPU_SH_TES] && !prog_shader_writes(g_prog)) return 0;
+            sc = (p_scissor){0};
+        }
         d->has_sc = 1; d->sc[0] = sc.x; d->sc[1] = sc.y; d->sc[2] = sc.w; d->sc[3] = sc.h;
     }
     d->origin_ll = (uint8_t)rp_origin_lower_left(); d->depth_clamp = (uint8_t)(rp_S.depth_clamp != 0);
