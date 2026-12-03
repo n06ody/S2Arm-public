@@ -9405,6 +9405,56 @@ static void prebind_submit(stream *s) {
     fake_complete(NVN_GPU_DONE_OK);
 }
 
+static tex_t *scalar_replacement;
+static unsigned scalar_draws;
+static int scalar_counts[4][2];
+
+static void observe_scalar_draw(void) {
+    unsigned i = scalar_draws++;
+    CHECK(i < 4 && g_nfb[NVN_GPU_SH_FS] == 1);
+    if (i >= 4 || g_nfb[NVN_GPU_SH_FS] != 1) return;
+    const nvn_gpu_binding *b = &g_fb[NVN_GPU_SH_FS][0];
+    CHECK(b->u.ts.view && b->u.ts.view->of && b->u.ts.view->of->d.d.width == (i < 3 ? 16 : 8));
+    CHECK(b->u.ts.samp && b->u.ts.samp->x == (i < 3 ? 1 : 5));
+    memcpy(scalar_counts[i], g_scalar_lookup, sizeof g_scalar_lookup);
+    if (i == 2) {
+        // The slot handle stays identical. The fourth draw must see both new registrations.
+        samp_par sampler = {.ws = 5};
+        nvn_be_reg_tex(7, scalar_replacement, NULL);
+        nvn_be_reg_samp(3, &sampler);
+    }
+}
+
+static void t_clean_scalar_binding(void) {
+    pass_fresh();
+    g_resolve_rc = 0;
+    g_ubo_split_flag = -1;
+    g_tp.flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
+    tex_t first = mk_tex(9803, 0x8000, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    tex_t next = mk_tex(9804, 0x10000, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    samp_par sampler = {.ws = 1};
+    nvn_be_reg_tex(7, &first, NULL);
+    nvn_be_reg_samp(3, &sampler);
+    stream s = {0};
+    prebind_setup(&s);
+    for (int i = 0; i < 4; i++) q_draw(&s);
+    end(&s);
+    scalar_draws = 0;
+    scalar_replacement = &next;
+    g_prebind_observe_draw = observe_scalar_draw;
+    prebind_submit(&s);
+    g_prebind_observe_draw = NULL;
+    scalar_replacement = NULL;
+    CHECK(scalar_draws == 4);
+    for (int k = 0; k < 2; k++) {
+        printf("scalar %s steady=%d registry-change=%d (expected 0/1)\n", k ? "sampler" : "view",
+               scalar_counts[2][k] - scalar_counts[1][k], scalar_counts[3][k] - scalar_counts[2][k]);
+        CHECK(scalar_counts[2][k] == scalar_counts[1][k]);
+        CHECK(scalar_counts[3][k] - scalar_counts[2][k] == 1);
+    }
+    pass_fresh();
+}
+
 // Observe the final fragment bindings at draw time, after real record decoding.
 static int ubo_draws, ubo_indirect, ubo_lookups[6][2];
 static void observe_ubo_draw(void) {
@@ -9500,6 +9550,7 @@ int main(int argc, char **argv) {
     }
 #ifdef S2A_TEST_TREG_SCRUB
     if (argc == 2 && !strcmp(argv[1], "--ubo-dirty-split")) {
+        t_clean_scalar_binding();
         t_ubo_dirty_split(0, 0);
         t_ubo_dirty_split(-1, 0);
         t_ubo_dirty_split(-1, 1);
