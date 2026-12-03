@@ -1246,6 +1246,8 @@ static int compute_read_view(nvn_gpu_view v) {
 // Optional backend reflection for the final compute module. Zero means no proven endpoint.
 uint64_t nvn_gpu_shader_write_end(nvn_gpu_shader, unsigned, unsigned, unsigned, uint32_t) __attribute__((weak));
 int rp_post_gpu_write_prefix(uint64_t, uint64_t, uint64_t) __attribute__((weak));
+// 弱链接[replay]：rp_post_gpu_write_source
+int rp_post_gpu_write_source(uint64_t, uint64_t, unsigned) __attribute__((weak));
 // 首个会话直接派发；退出时只清缓存，以便下个会话使用自己的属性值。
 static int g_land_bound = -1;
 static int land_bound_on(void) {
@@ -1436,6 +1438,8 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
                         if (end > padding && end - padding < bytes) copy_bytes = end - padding;
                     }
                     if (copy_bytes < bytes) rp_post_gpu_write_prefix(sb->addr, bytes, copy_bytes);
+                    else if (rp_post_gpu_write_source)
+                        rp_post_gpu_write_source(sb->addr, bytes, st == NVN_GPU_SH_CS ? NVN_GPU_LAND_CS_SSBO : NVN_GPU_LAND_OTHER);
                     else rp_post_gpu_write(sb->addr, bytes); }
                 o->u.b.buf = gb; o->u.b.off = go; o->u.b.len = wl; break; }
             case NVN_RB_UBOA: {   // 计算存储缓冲来自「用户 UBO 槽 r 内 src_off 处的 8 字节 guest 裸指针」（map 3，NVK_STORAGE_UBO_ADDRESS）：
@@ -2819,7 +2823,11 @@ static const char *image_tbuf_resolve(nvn_gpu_cmd c, const struct rp_prog *pg, i
     const int write = (e->access & NVN_GPU_ACC_W) != 0;
     const char *why = texel_bind(c, buf, off, bytes, base.bytes, vfmt, gfx ? 2 : 1, write, out);
     if (why) return why;
-    if (write) rp_post_gpu_write((uint64_t)(uintptr_t)t.mem, bytes);
+    if (write) {
+        const uint64_t addr = (uint64_t)(uintptr_t)t.mem;
+        if (rp_post_gpu_write_source) rp_post_gpu_write_source(addr, bytes, NVN_GPU_LAND_IMAGE);
+        else rp_post_gpu_write(addr, bytes);
+    }
     return NULL;
 }
 void rp_dispatch(nvn_gpu_cmd c, const p_dispatch *dp, const void *rec) {

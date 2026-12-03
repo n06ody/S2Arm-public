@@ -38,7 +38,7 @@ src=(
 cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 \
     "${inc[@]}" "${src[@]}" \
-    -Wl,--wrap=vkGetPhysicalDeviceQueueFamilyProperties \
+    -Wl,--wrap=vkGetPhysicalDeviceQueueFamilyProperties,--wrap=vkQueueSubmit \
     -Wl,--gc-sections -lvulkan -lpthread -lm -o "$out/test"
 
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
@@ -50,7 +50,7 @@ SETTINGS
 export VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt"
 
 for dq in 0 1; do
-    for mode in on no-ts off debug-ts no-session legacy-debug legacy-land; do
+    for mode in on no-ts off debug-ts no-session legacy-debug legacy-land sync-diag hazard-diag; do
         log="$out/${mode}-dq${dq}.log"
         timeout 60 "$out/test" "$out/shaders" "$mode" "$dq" > "$log" 2>&1 || { cat "$log"; exit 1; }
         if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then cat "$log"; exit 1; fi

@@ -19,6 +19,8 @@
 #include <string.h>
 // 弱链接[replay]：nvn_gpu_seg_cost_take
 void nvn_gpu_seg_cost_take(uint64_t out[8]) __attribute__((weak));   // 后端命令段成本读数（安卓 Vulkan 后端提供；没有就全 0）
+// 弱链接[replay]：nvn_vk_diag_report_window
+void nvn_vk_diag_report_window(void) __attribute__((weak));
 
 // 弱链接登记（tools/weak_link_decl.py，场合 replay = 回放核心宿主单测）：后端 / 首用模块的可选件，缺实现时地址为空、走不到调用
 // 弱链接[replay]：s2a_direct_diag_frame
@@ -319,6 +321,7 @@ static uint64_t present_impl(const tex_t *t, double period_s, const int crop[4],
             rp_perf_add(rp_sub_tid() == (long)(uintptr_t)pthread_self() ? RP_PERF_SUB_TID_SAME : RP_PERF_SUB_TID_OTHER, 1);   // 三条时间线：最近一次提交是不是也在上屏这条线程上
             fseg_frame(&g_fseg, now, atomic_load_explicit(&g_tgt_itv, memory_order_relaxed), atomic_load_explicit(&g_tgt_set_ns, memory_order_relaxed));
             if (now - t_last >= 5000000000ull) {
+                if (nvn_vk_diag_report_window) nvn_vk_diag_report_window();
                 uint64_t pf[RP_PERF_N], nd = 0, nsk = 0; rp_perf_take(pf); rp_draw_stats(&nd, &nsk);
                 { char pb[1024]; if (rp_pipe_fail_summary(pb, sizeof pb)) nvn_plat_log(NVN_PLAT_LOG_INFO, "present", pb); }   // 图形管线失败分类：有新失败 / 新挡下的窗口才打
                 uint64_t fr = g_n_shown + 1 - n_last; double sec = (double)(now - t_last) / 1e9, f = fr ? (double)fr : 1.0;

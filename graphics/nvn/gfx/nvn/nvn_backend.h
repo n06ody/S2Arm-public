@@ -487,6 +487,17 @@ void nvn_gpu_copy_bufs_uniform(nvn_gpu_cmd c, const nvn_gpu_buf_copy *v, uint32_
 // 可选的后端自管回写暂存。只对不适合直接 CPU 回读的源录拷贝，未暂存项返回 offset=UINT64_MAX。
 // [提交]，在通道外调用，最后一段里所有源写之后。返回 0 表示未录复制，仍可走原镜像回写；已录制的副作用只通过 done 交付。
 typedef struct { nvn_gpu_buf src; uint64_t offset, bytes, readback_offset; } nvn_gpu_readback_span;
+// Provenance bits for optional diagnostics. A merged span can have several producers.
+enum {
+    NVN_GPU_LAND_CS_SSBO = 1u << 0, NVN_GPU_LAND_CS_PREFIX = 1u << 1,
+    NVN_GPU_LAND_COPY = 1u << 2, NVN_GPU_LAND_IMAGE = 1u << 3, NVN_GPU_LAND_OTHER = 1u << 4,
+};
+// Optional replay probes, installed for the lifetime of a backend session.
+struct nvn_gpu_diag_hooks {
+    void (*land_span)(nvn_gpu_cmd, unsigned, uint64_t);
+    void (*guest_fast)(uint64_t, uint64_t, uint64_t, int);
+    void (*shadow_write)(nvn_gpu_buf, uint64_t, uint64_t);
+};
 int nvn_gpu_readback_enabled(void);
 // 本段是否需要候选范围；auto 在 R0 同样观察负载，实际模式在开段时锁存。
 int nvn_gpu_readback_cmd_enabled(nvn_gpu_cmd c);

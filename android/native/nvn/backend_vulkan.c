@@ -368,6 +368,7 @@ struct vk_segment {
     int executed;
     int embedded;   // cmd owns this record; finish_cmd frees it with cmd
     int internal;   // 后端自己的段（呈现）：不占时间线上的值，完成后只回收
+    uint8_t diag_trace;
     uint64_t wsi_seq;   // 呈现段的序号（>0）：worker 等到它的栅栏后记进 g.wsi_done，取图复用信号量前按它等（见 backend_vulkan_wsi.inc）
     nvn_gpu_rc rc;
     char why[192];
@@ -387,6 +388,8 @@ struct feedback_copy {
 };
 
 enum { LOSS_PROGRAMS_PER_SEGMENT = 16 };
+enum { DIAG_LAND_BUCKETS = 6 };
+struct diag_read_range { nvn_gpu_buf buf; uint64_t lo, hi; };
 
 struct nvn_gpu_cmd_s {
     struct vk_segment segment; // reserve before recording: commit cannot lose done to allocation failure
@@ -395,6 +398,10 @@ struct nvn_gpu_cmd_s {
     uint64_t land_eligible_bytes;
     struct vk_land_slot *land_slot;
     VkDeviceSize land_bytes, land_invalidate_bytes;
+    uint64_t diag_land_bytes[DIAG_LAND_BUCKETS];
+    struct diag_read_range *diag_reads;
+    uint32_t diag_read_count, diag_read_cap;
+    struct nvn_gpu_cmd_s *diag_read_next;
     const struct nvn_gpu_pipe_s *loss_programs[LOSS_PROGRAMS_PER_SEGMENT], *loss_last_pipe;
     uint8_t loss_nprograms, loss_programs_truncated;
     VkCommandBuffer cb;
@@ -993,10 +1000,19 @@ static pthread_mutex_t g_seg_mu = PTHREAD_MUTEX_INITIALIZER;
 static int seg_reuse_on(void) { static int cur = -1; static uint32_t k; int c = __atomic_load_n(&cur, __ATOMIC_RELAXED); if (c < 0 || !(__atomic_add_fetch(&k, 1, __ATOMIC_RELAXED) & 63)) { c = nvn_plat_flag("nvk_seg_reuse", 1) != 0; __atomic_store_n(&cur, c, __ATOMIC_RELAXED); } return c; }
 // 命令段固定成本读数（每 5 秒随回放分时行打，见 rp_present.c）：开段次数与墙钟、其中取池 + vkResetCommandPool 的墙钟、交段次数与墙钟、
 //   时间戳查询池新建 / 复用次数。只是计数与取时钟，不改行为。
-enum { SEGC_BEGIN_N, SEGC_BEGIN_NS, SEGC_RESET_NS, SEGC_NEWPOOL_N, SEGC_COMMIT_N, SEGC_COMMIT_NS, SEGC_QNEW, SEGC_QREUSE, SEGC_N };
+enum {
+    SEGC_BEGIN_N, SEGC_BEGIN_NS, SEGC_RESET_NS, SEGC_NEWPOOL_N, SEGC_COMMIT_N, SEGC_COMMIT_NS, SEGC_QNEW, SEGC_QREUSE,
+    SEGC_DIAG_FIRST,
+    SEGC_GUEST_MU_NS = SEGC_DIAG_FIRST, SEGC_SUBMIT_MU_NS, SEGC_LANDDEP_N, SEGC_LANDDEP_NS,
+    SEGC_LANDDEP_LAG, SEGC_LANDDEP_BYTES, SEGC_QSUBMIT_NS, SEGC_N
+};
 static uint64_t g_segc[SEGC_N];
-void nvn_gpu_seg_cost_take(uint64_t out[SEGC_N]);
-void nvn_gpu_seg_cost_take(uint64_t out[SEGC_N]) { for (int i = 0; i < SEGC_N; i++) out[i] = __atomic_exchange_n(&g_segc[i], 0, __ATOMIC_RELAXED); }
+void nvn_gpu_seg_cost_take(uint64_t out[SEGC_DIAG_FIRST]);
+void nvn_gpu_seg_cost_take(uint64_t out[SEGC_DIAG_FIRST]) {
+    for (int i = 0; i < SEGC_DIAG_FIRST; i++) out[i] = __atomic_exchange_n(&g_segc[i], 0, __ATOMIC_RELAXED);
+}
+// 弱链接[androiddraw]：nvn_vk_diag_longframe_json
+#include "backend_vulkan_diag.inc"
 static uint64_t now_ns(void);
 static int seg_take_cmd(VkCommandPool *pool, VkCommandBuffer *cb, VkCommandBuffer *init_cb) {
     const uint64_t t0 = now_ns();
@@ -1526,6 +1542,11 @@ static inline void rel_epoch_bump(void) { __atomic_fetch_add(&g_rel_epoch, 1, __
 // 录制点（函数名 + 行号）随报错带出：「release 之后仍在使用」只在真机长局里出现（#937），
 // 光凭一句话分不清是哪类句柄、哪条录制路径，普查报告里这一行就要能定位。
 #define cmd_ref(c, obj, type) cmd_ref_at((c), (obj), (type), __func__, __LINE__)
+#define cmd_ref_read(c, buf, off, bytes, conservative) do { \
+    cmd_ref((c), (buf), REF_BUF); \
+    if (diag_on(NVN_DIAG_HAZARD_SHADOW) && rc_is((c)->sticky, NVN_GPU_OK)) \
+        diag_hazard_read((c), (buf), (off), (bytes), (conservative)); \
+} while (0)
 // 已持一份引用后登记到本段；分配失败时就地归还这份引用并记 OOM。线程：[提交]。
 // 池表用自己的一步式取引用（见 backend_vulkan_pool.inc 的 pool_cmd_ref），也走这里登记。
 static int cmd_ref_append(struct nvn_gpu_cmd_s *c, void *obj, int type) {
@@ -2085,6 +2106,7 @@ static void dtx_cmd_free(struct nvn_gpu_cmd_s *c);   // backend_vulkan_draw_tex.
 
 static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
     if (!c) return;
+    if (c->diag_reads) free(c->diag_reads);
     // 放弃的段（abort / 带粘滞错误不提交）没走过 vkEndCommandBuffer 的清空：两级回放队列里可能还有它的记录（往上传片里填、引用它的暂存缓冲 / 管线），
     // 先整队清空再归还 / 销毁下面这些资源。执行过的段已经过了 GPU 完成，记录早就做完了
     if (!executed) vk_dq_drain();
@@ -2220,7 +2242,14 @@ static VkResult land_readback_invalidate(struct nvn_gpu_vk *vk, const struct nvn
         .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = b->memory, .size = c->land_invalidate_bytes,
     };
     // 暂存由 GPU 独占写，录制的 HOST_READ 可见性屏障和上方实际 fence wait 均已完成。
-    return vkInvalidateMappedMemoryRanges(vk->d, 1, &range);
+    if (!diag_on(NVN_DIAG_LAND)) return vkInvalidateMappedMemoryRanges(vk->d, 1, &range);
+    const int section = diag_begin_section("S2A.NVN.LandInvalidate");
+    const uint64_t begin = now_ns();
+    const VkResult result = vkInvalidateMappedMemoryRanges(vk->d, 1, &range);
+    const uint64_t elapsed = now_ns() - begin;
+    diag_end_section(section);
+    diag_land_note(c, elapsed);
+    return result;
 }
 
 // 逐帧 GPU 时间：段的栅栏已等到时读首尾两个时间戳，算这一段在 GPU 上的独占时长，由 segment_done 报给回放层（gpu_time_open）。
@@ -2376,6 +2405,7 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
         }
     }
 
+    if (s->cmd && s->cmd->diag_read_count) diag_hazard_retire(s->cmd);
     char land_failure[112];
     if (!s->internal && !failed) {
         const VkResult r = land_readback_invalidate(vk, s->cmd, s->signal);
@@ -2430,11 +2460,14 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
             }
         }
         if (s->signal > 0 && s->signal > vk->completed) vk->completed = s->signal;
+        const uint64_t published_ns = diag_on(NVN_DIAG_SYNC) ? now_ns() : 0;
         submitted_compact_locked(vk);
         vk->stats[STAT_DONE_OK]++;
         pthread_cond_broadcast(&g_cv);
         pthread_mutex_unlock(&g_mu);
+        if (published_ns) diag_fence_note(s->signal, DIAG_PUBLISHED, published_ns, 0, 0);
     }
+    if (s->diag_trace) diag_end_fence(s->signal);
     if (s->fence) vkDestroyFence(vk->d, s->fence, NULL);
     int embedded = s->embedded;
     finish_cmd(s->cmd, s->executed);
@@ -2794,8 +2827,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
         return fail(err, NVN_GPU_E_ARG, "host_device 不是已建好的 Vulkan 设备上下文");
 
     memset(&g, 0, sizeof g);
-    g_nvn_diag = (uint32_t)nvn_plat_flag("nvk_diag", 0) & NVN_DIAG_ALL;
-    g_draw_tm = diag_on(NVN_DIAG_GPUTIME);
+    diag_open();
     memset(g_sh_ht, 0, sizeof g_sh_ht);
     g_sh_shared = g_sh_made = 0;
     g.dev = dev;
@@ -3119,6 +3151,8 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     g.nsub = g.capsub = 0;
     g.closed = 1;
     g.close_active = 0;
+    if (g_nvn_diag) diag_report_window(1);
+    nvn_vk_diag_hooks = (struct nvn_gpu_diag_hooks){0};
     g_open = 0;
     return rc(NVN_GPU_OK);
 }
@@ -3321,7 +3355,7 @@ void nvn_gpu_buf_release(nvn_gpu_buf bh, nvn_gpu_retired_fn retired, void *user)
 
 void nvn_gpu_buf_use(nvn_gpu_cmd ch, nvn_gpu_buf bh) {
     if (!ch || !bh) return;
-    cmd_ref((struct nvn_gpu_cmd_s *)ch, bh, REF_BUF);
+    cmd_ref_read((struct nvn_gpu_cmd_s *)ch, bh, 0, bh->bytes, 1);
 }
 
 // ---------------------------------------------------------------- arena
@@ -3625,6 +3659,9 @@ uint64_t nvn_gpu_readback_record(nvn_gpu_cmd c, nvn_gpu_readback_span *spans, ui
         if (!i || regions[i].src != regions[i-1].src) cmd_ref(c, regions[i].src, REF_BUF);
     // 录制失败走本段粘滞错误和 FAILED 回调，已经拿到的槽随命令回收。
     if (!rc_is(c->sticky, NVN_GPU_OK)) goto out;
+    if (diag_on(NVN_DIAG_HAZARD_SHADOW))
+        for (uint32_t i = 0; i < n; i++)
+            diag_hazard_read(c, regions[i].src, regions[i].region.srcOffset, regions[i].region.size, 0);
     mem_barrier(c, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     for (uint32_t first = 0; first < n;) {
@@ -3825,7 +3862,7 @@ void nvn_gpu_copy_buf(nvn_gpu_cmd ch, nvn_gpu_buf src, uint64_t soff, nvn_gpu_bu
     VkBufferCopy bc = {soff, doff, bytes};
     vkCmdCopyBuffer(c->cb, s->buffer, d->buffer, 1, &bc);
     c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补全屏障（见 nvn_gpu_dispatch）
-    cmd_ref(c, s, REF_BUF);
+    cmd_ref_read(c, s, soff, bytes, 0);
     cmd_ref(c, d, REF_BUF);
     cold_note_write(c, d, doff, bytes, 0, 0);
     pthread_mutex_lock(&g_mu);
@@ -3858,6 +3895,9 @@ void nvn_gpu_copy_bufs_uniform(nvn_gpu_cmd ch, const nvn_gpu_buf_copy *v, uint32
         while (i < n && k < RUN && v[i].src == s && v[i].dst == d) { r[k].srcOffset = v[i].soff; r[k].dstOffset = v[i].doff; r[k].size = v[i].bytes; k++; i++; }
         vkCmdCopyBuffer(c->cb, s->buffer, d->buffer, k, r);
         cmd_ref(c, s, REF_BUF); cmd_ref(c, d, REF_BUF);
+        if (diag_on(NVN_DIAG_HAZARD_SHADOW) && rc_is(c->sticky, NVN_GPU_OK))
+            for (uint32_t j = 0; j < k; j++)
+                diag_hazard_read(c, s, r[j].srcOffset, r[j].size, 0);
         if (g.cold_enabled) for (uint32_t j = 0; j < k; j++)
             cold_note_write(c, d, r[j].dstOffset, r[j].size, 0, 0);
     }
@@ -7016,7 +7056,7 @@ void nvn_gpu_set_vbuf(nvn_gpu_cmd ch, uint32_t stream, nvn_gpu_buf bh, uint64_t 
     if (stream >= 16) { set_sticky(c, NVN_GPU_E_ARG, "顶点流 %u 越界", stream); return; }
     c->vbuf[stream].buf = bh;
     c->vbuf[stream].off = off;
-    if (bh) cmd_ref(c, bh, REF_BUF);
+    if (bh) cmd_ref_read(c, bh, off, bh->bytes - off, 1);
 }
 
 // 先按地址查活视图表，再保活，绝不把旧 u.b 的 buffer 指针当作 view 解引用。
@@ -7120,8 +7160,17 @@ void nvn_gpu_bind(nvn_gpu_cmd ch, nvn_gpu_stage st, const nvn_gpu_binding *b, ui
         }
         else if (b[i].cls == NVN_GPU_RES_TBUF || b[i].cls == NVN_GPU_RES_IMAGE_TBUF) {
             if (!cmd_ref_texel_view(c, b[i].u.view, b[i].cls)) return;
+            if (diag_on(NVN_DIAG_HAZARD_SHADOW) && (!e || e->access != NVN_GPU_ACC_W)) {
+                const nvn_gpu_view view = b[i].u.view;
+                diag_hazard_read(c, view->buf, view->buffer_off, view->buffer_bytes, 0);
+            }
         }
-        else if ((b[i].cls == NVN_GPU_RES_UBO || b[i].cls == NVN_GPU_RES_SSBO) && b[i].u.b.buf) cmd_ref(c, b[i].u.b.buf, REF_BUF);
+        else if ((b[i].cls == NVN_GPU_RES_UBO || b[i].cls == NVN_GPU_RES_SSBO) && b[i].u.b.buf) {
+            cmd_ref(c, b[i].u.b.buf, REF_BUF);
+            if (diag_on(NVN_DIAG_HAZARD_SHADOW) && rc_is(c->sticky, NVN_GPU_OK) &&
+                (b[i].cls == NVN_GPU_RES_UBO || !e || e->access != NVN_GPU_ACC_W))
+                diag_hazard_read(c, b[i].u.b.buf, b[i].u.b.off, b[i].u.b.len, 0);
+        }
         count++;
     }
     c->nbinds[st] = count;
@@ -7626,7 +7675,7 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
             set_sticky(c, NVN_GPU_E_ARG, "draw_indirect_count：偏移、步长、最大跨度或设备上限非法"); return;
         }
         // GPU-produced count/commands are authoritative. The producer must obey Vulkan's device limit.
-        cmd_ref(c, a->cnt, REF_BUF);
+        cmd_ref_read(c, a->cnt, a->cnt_off, sizeof(uint32_t), 0);
         if (!rc_is(c->sticky, NVN_GPU_OK)) return;
     }
     struct nvn_gpu_pipe_s *p = c->pipe;
@@ -7761,15 +7810,23 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
             }
         }
         cmd_ref(c, a->ibuf, REF_BUF);
+        if (diag_on(NVN_DIAG_HAZARD_SHADOW) && rc_is(c->sticky, NVN_GPU_OK) && ib == a->ibuf->buffer) {
+            const uint64_t index_bytes = UINT64_C(1) << a->itype;
+            const uint64_t start = a->ind ? ioff : ioff + first * index_bytes;
+            const uint64_t bytes = a->ind ? a->ibuf->bytes - start : a->count * index_bytes;
+            diag_hazard_read(c, a->ibuf, start, bytes, a->ind != NULL);
+        }
         if (a->cnt && !rc_is(c->sticky, NVN_GPU_OK)) return;
         if (!c->es.ib_ok || c->es.ib != ib || c->es.ioff != ioff || c->es.it != it) {
             vkCmdBindIndexBuffer(c->cb, ib, ioff, it);
             c->es.ib = ib; c->es.ioff = ioff; c->es.it = it; c->es.ib_ok = 1; c->es_count[ES_IB]++;
         }
         if (a->ind) {
-            cmd_ref(c, a->ind, REF_BUF);
-            if (a->cnt && !rc_is(c->sticky, NVN_GPU_OK)) return;
             uint32_t stride = a->stride ? a->stride : (uint32_t)sizeof(VkDrawIndexedIndirectCommand);
+            const uint32_t draws_read = a->cnt ? a->max_draws : draws;
+            cmd_ref_read(c, a->ind, a->ind_off,
+                         draws_read ? (uint64_t)(draws_read - 1) * stride + sizeof(VkDrawIndexedIndirectCommand) : 0, 0);
+            if (a->cnt && !rc_is(c->sticky, NVN_GPU_OK)) return;
             if (a->cnt) {
                 DIAG_DRAW(vkCmdDrawIndexedIndirectCount(c->cb, a->ind->buffer, a->ind_off, a->cnt->buffer, a->cnt_off, a->max_draws, stride));
             } else if (draws > 1) {
@@ -7782,9 +7839,11 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
             DIAG_DRAW(vkCmdDrawIndexed(c->cb, a->count, inst, first, a->base_vertex, a->base_instance));
         }
     } else if (a->ind) {
-        cmd_ref(c, a->ind, REF_BUF);
-        if (a->cnt && !rc_is(c->sticky, NVN_GPU_OK)) return;
         uint32_t stride = a->stride ? a->stride : (uint32_t)sizeof(VkDrawIndirectCommand);
+        const uint32_t draws_read = a->cnt ? a->max_draws : draws;
+        cmd_ref_read(c, a->ind, a->ind_off,
+                     draws_read ? (uint64_t)(draws_read - 1) * stride + sizeof(VkDrawIndirectCommand) : 0, 0);
+        if (a->cnt && !rc_is(c->sticky, NVN_GPU_OK)) return;
         if (a->cnt) {
             DIAG_DRAW(vkCmdDrawIndirectCount(c->cb, a->ind->buffer, a->ind_off, a->cnt->buffer, a->cnt_off, a->max_draws, stride));
         } else if (draws > 1) {
@@ -7948,7 +8007,7 @@ void nvn_gpu_dispatch(nvn_gpu_cmd ch, nvn_gpu_pipe ph, uint32_t x, uint32_t y, u
     g_pd_replay_dispatch = 1;   // 回放派发：可见性由回放核心发布，pd 不记（见 g_pd_replay_dispatch）
     if (ind) {
         vkCmdDispatchIndirect(c->cb, ind->buffer, off);
-        cmd_ref(c, ind, REF_BUF);
+        cmd_ref_read(c, ind, off, sizeof(VkDispatchIndirectCommand), 0);
     } else {
         vkCmdDispatch(c->cb, x, y, z);
     }
@@ -9061,6 +9120,7 @@ static void copy_buf_tex_impl(nvn_gpu_cmd ch, nvn_gpu_buf bh, uint64_t off, uint
                                                      t->target == NVN_TEXTURE_TARGET_3D ? 0 : layer, 1};
     bc.imageOffset = o;
     bc.imageExtent = e;
+    if (diag_on(NVN_DIAG_HAZARD_SHADOW)) diag_hazard_read(c, b, off, image_bytes, 0);
     if (source_ready == COPY_SRC_HOST_UPLOAD && g.tex_upload_pool) {
         tex_batch_record(c, b, t, &bc);
         return;
@@ -9587,7 +9647,7 @@ static void bc_copy_from_buf(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, u
     if (!bc_shadow_ensure(c, t, sh_total) || !bc_decoder_ready(c)) return;
     VkBufferCopy *rg = calloc((size_t)bh, sizeof *rg);
     if (!rg) { set_sticky(c, NVN_GPU_E_OOM, "缓冲 → BC 贴图：拷贝区域表分配失败"); return; }
-    cmd_ref(c, b, REF_BUF);
+    cmd_ref_read(c, b, boff, image_bytes, 0);
     for (uint32_t z = 0; z < ext.depth && rc_is(c->sticky, NVN_GPU_OK); z++) {
         uint32_t s = t->target == NVN_TEXTURE_TARGET_3D ? (uint32_t)off.z + z : layer;
         if (s >= sh_slices) { set_sticky(c, NVN_GPU_E_ARG, "缓冲 → BC 贴图：切片越过压缩影子"); break; }
@@ -10193,7 +10253,10 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
     s->user = user;
     s->cb = c->cb;
 
+    const int diagnose = diag_on(NVN_DIAG_SYNC);
+    const uint64_t submit_mu_start = diagnose ? now_ns() : 0;
     pthread_mutex_lock(&g_submit_mu);
+    if (diagnose) __atomic_fetch_add(&g_segc[SEGC_SUBMIT_MU_NS], now_ns() - submit_mu_start, __ATOMIC_RELAXED);
 
     pthread_mutex_lock(&g_mu);
     int closing = g.closing, lost = g.device_lost, inject = g.fault_inject, failed_state = g.failed != 0;
@@ -10265,9 +10328,19 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
             si.pCommandBuffers = cbs;
             r = VK_ERROR_OUT_OF_HOST_MEMORY;
             if (si.commandBufferCount) {
+                if (c->diag_read_count) diag_hazard_submit(c);
                 atomic_store(&g.submitting, s);
                 c->gt_commit_ns = now_ns();   // 逐帧 GPU 时间：本段在 GPU 上不可能早于此刻开始（gpu_time_take 的上限）
-                r = vkQueueSubmit(g.queue, 1, &si, fence);
+                if (diagnose) {
+                    const int section = diag_begin_section("S2A.NVN.QueueSubmit");
+                    s->diag_trace = diag_begin_fence(signal);
+                    uint64_t driver_ns = 0;
+                    r = dq_queue_submit(g.queue, 1, &si, fence, &driver_ns);
+                    __atomic_fetch_add(&g_segc[SEGC_QSUBMIT_NS], driver_ns, __ATOMIC_RELAXED);
+                    diag_end_section(section);
+                } else {
+                    r = vkQueueSubmit(g.queue, 1, &si, fence);
+                }
             }
             if (r == VK_SUCCESS) {
                 s->fence = fence;
@@ -10324,8 +10397,15 @@ nvn_gpu_rc nvn_gpu_cmd_commit(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
     g.commit_active++;
     pthread_mutex_unlock(&g_mu);
     const uint64_t segc_t0 = now_ns();
+    const int section = diag_on(NVN_DIAG_SYNC) ? diag_begin_section("S2A.NVN.Commit") : 0;
     nvn_gpu_rc r = commit_impl(ch, signal, done, user, err);
-    __atomic_fetch_add(&g_segc[SEGC_COMMIT_N], 1, __ATOMIC_RELAXED); __atomic_fetch_add(&g_segc[SEGC_COMMIT_NS], now_ns() - segc_t0, __ATOMIC_RELAXED);
+    const uint64_t elapsed = now_ns() - segc_t0;
+    __atomic_fetch_add(&g_segc[SEGC_COMMIT_N], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_segc[SEGC_COMMIT_NS], elapsed, __ATOMIC_RELAXED);
+    if (diag_on(NVN_DIAG_SYNC)) {
+        diag_end_section(section);
+        diag_fence_note(signal, DIAG_COMMIT, segc_t0, elapsed, r.code);
+    }
     pthread_mutex_lock(&g_mu);
     g.commit_active--;
     pthread_cond_broadcast(&g_cv);
@@ -10349,7 +10429,7 @@ uint64_t nvn_gpu_fence_failed(void) {
     return v;
 }
 
-nvn_gpu_rc nvn_gpu_fence_wait(uint64_t v, uint64_t timeout_ns, nvn_gpu_err *err) {
+static nvn_gpu_rc fence_wait_impl(uint64_t v, uint64_t timeout_ns, nvn_gpu_err *err) {
     if (!g_open) return fail(err, NVN_GPU_E_STOPPED, "后端未打开");
     if (g_in_callback) return fail(err, NVN_GPU_E_ORDER, "回调里不许等栅栏");
     if (v == 0) return fail(err, NVN_GPU_E_ARG, "v = 0 不是提交过的值");
@@ -10391,6 +10471,17 @@ nvn_gpu_rc nvn_gpu_fence_wait(uint64_t v, uint64_t timeout_ns, nvn_gpu_err *err)
     }
     pthread_mutex_unlock(&g_mu);
     return rc(NVN_GPU_OK);
+}
+
+nvn_gpu_rc nvn_gpu_fence_wait(uint64_t v, uint64_t timeout_ns, nvn_gpu_err *err) {
+    if (!diag_on(NVN_DIAG_SYNC)) return fence_wait_impl(v, timeout_ns, err);
+    const int section = diag_begin_section("S2A.NVN.GuestWait");
+    const uint64_t begin = now_ns();
+    nvn_gpu_rc result = fence_wait_impl(v, timeout_ns, err);
+    const uint64_t elapsed = now_ns() - begin;
+    diag_end_section(section);
+    diag_fence_note(v, DIAG_GUEST, begin, elapsed, result.code);
+    return result;
 }
 
 // ---------------------------------------------------------------- 读数 / 测试钩子
