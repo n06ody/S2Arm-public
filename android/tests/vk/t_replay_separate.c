@@ -103,9 +103,17 @@ int main(int argc, char **argv) {
     sp.ws = NVN_WRAP_MODE_CLAMP_TO_EDGE; CHECK(OK(nvn_gpu_samp_create(&sp, &clamp, &e)), "create clamp sampler");
     sample_sampler = repeat; decoy_sampler = clamp; rp_state_reset();
     p_bind_handles bh = {0}; bh.stage = 1; bh.first = 130; bh.n = 1; bh.h[0] = 7; rp_state_op(OP_BIND_TEX, &bh, sizeof bh);
-    bh.first = 4; bh.h[0] = (uint64_t)3 << 20; rp_state_op(OP_BIND_SAMP, &bh, sizeof bh);
+    p_bind_handles batch = {.stage = 1, .first = 4, .n = 8};
+    rp_args_dirty[1] = 0;
+    CHECK(rp_state_op(OP_BIND_SAMP, &batch, sizeof batch), "explicit zero sampler span");
+    CHECK(rp_args_dirty[1] && rp_S.samp_bound[1][4] && rp_S.samp_bound[1][11] &&
+          !rp_S.samp_bound[1][3] && !rp_S.samp_bound[1][12], "zero handles bind exactly eight slots");
+    rp_args_dirty[1] = 0;
+    CHECK(rp_state_op(OP_BIND_SAMP, &batch, sizeof batch) && !rp_args_dirty[1], "same sampler span stays clean");
+    batch.h[0] = (uint64_t)3 << 20;
+    CHECK(rp_state_op(OP_BIND_SAMP, &batch, sizeof batch) && rp_args_dirty[1], "changed sampler in the span dirties the stage");
     const uint8_t pixels[8] = {255,0,0,255, 0,255,0,255};
-    for (int round = 0; round < 18; ++round) {
+    for (int round = 0; round < 19; ++round) {
         replay_submit++;
         nvn_gpu_cmd cmd = begin_cmd();
         // Production nvn_be_sub_begin advances the segment and dirties all
@@ -113,7 +121,12 @@ int main(int argc, char **argv) {
         segment++; rp_dirty_all();
         if (!round) nvn_gpu_tex_upload(cmd, input, 0, 0, NULL, pixels, 8, 8);
         else { sample_sampler = clamp; generation++; }
-        if (round >= 2) {
+        if (round == 18) {
+            ent->src_reg = 130; ent->src_reg2 = 4;
+            sample_sampler = repeat;   // Only the explicit zero slot selects clamp in this draw.
+            batch.h[0] = 0;
+            CHECK(rp_state_op(OP_BIND_SAMP, &batch, sizeof batch), "restore the explicit zero sampler");
+        } else if (round >= 2) {
             unsigned slot = (unsigned)(round - 2) / 2; int image = round & 1;
             ent->src_reg = (uint16_t)(32 + slot); ent->src_reg2 = UINT16_MAX;
             bh.first = 32 + (int)slot; bh.h[0] = ((uint64_t)3 << 20) | (image ? 9u : 7u);
@@ -137,10 +150,10 @@ int main(int argc, char **argv) {
         }
     }
     uint64_t drawn = 0, skipped = 0; rp_draw_stats(&drawn, &skipped);
-    CHECK(drawn == 18 && skipped == 0, "two separate and sixteen high-slot draws, no skips");
+    CHECK(drawn == 19 && skipped == 0, "three separate and sixteen high-slot draws, no skips");
     nvn_gpu_shader_release(prog.sh[0]); nvn_gpu_shader_release(prog.sh[1]); free(vsm); free(fsm);
     nvn_gpu_samp_release(repeat); nvn_gpu_samp_release(clamp); nvn_gpu_view_release(sample_view); nvn_gpu_tex_release(input);
     nvn_gpu_view_release(target_view); nvn_gpu_tex_release(output); nvn_gpu_buf_release(rb, NULL, NULL);
     CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close session"); s2a_vk_device_destroy(&g_dev, 1);
-    printf("separate core: repeat red, clamp green; high slots 32..39 x texture/image, 256 pixels, failures=%d\n", g_fail); return g_fail ? 1 : 0;
+    printf("separate core: repeat red, clamp green, explicit zero sampler span; 304 pixels, failures=%d\n", g_fail); return g_fail ? 1 : 0;
 }
