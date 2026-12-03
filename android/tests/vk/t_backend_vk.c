@@ -1874,7 +1874,7 @@ static int bc_track_wait_drained(void) {
 
 // C196：CPU 字节 → BC 的解码录在段里，放弃 / 失败的段连同解码资源一起回收；没有「解码已单独提交、段却放弃」的悬空资源，close 不用另等。
 //   ① 上传后 abort：临时图与解码输入图立即回收，close 立即成功。
-//   ② 第 2 片的解码输入图建失败（BC4 3D 两片）：段粘滞 DEVICE（BC 解码失败），commit 报错；第 1 片已建的资源随段回收。
+//   ② 第二种切片尺寸的解码输入图建失败：段粘滞 DEVICE（BC 解码失败），commit 报错；先前切片的资源随段回收。
 static void c196_bc_abort_reclaim(void) {
     static const uint8_t red[8] = {0,0xf8,0,0xf8,0,0,0,0};
     nvn_gpu_tex bc = make_tex(4, 4, NVN_FORMAT_RGBA_DXT1, NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_CPU_UPLOAD);
@@ -1890,16 +1890,21 @@ static void c196_bc_abort_reclaim(void) {
     CHECK(OK(r), "C196 ① abort 后 close 应立即成功：%d %s", r.code, e.why);
     if (!open_backend()) { g_bc_track = 0; return; }
     nvn_gpu_tex_desc td = {0}; td.d.target = NVN_TEXTURE_TARGET_3D; td.d.format = NVN_FORMAT_RGTC1_UNORM;   // 现解只收 BC4 的 3D
-    td.d.width = td.d.height = 4; td.d.depth = 2; td.d.levels = 1; td.usage = NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_CPU_UPLOAD;
+    td.d.width = 8; td.d.height = 4; td.d.depth = 2; td.d.levels = 1; td.usage = NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_CPU_UPLOAD;
     nvn_gpu_tex t3 = NULL; r = nvn_gpu_tex_create(&td, &t3, &e);
     CHECK(OK(r) && t3, "C196 ② 建 3D BC4：%d %s", r.code, e.why);
     if (t3) {
         uint8_t two[16]; memcpy(two, red, 8); memcpy(two + 8, red, 8);
+        // 两个切片的上传尺寸不同，第二次才会真的申请另一张输入图。
+        const NVNcopyRegion first = {0, 0, 0, 4, 4, 1}, second = {0, 0, 1, 8, 4, 1};
         bc_track_reset(); g_bc_fail_in = 2;
         c = begin_cmd();
-        nvn_gpu_tex_upload(c, t3, 0, 0, NULL, two, 8, 16);
+        nvn_gpu_tex_upload(c, t3, 0, 0, &first, red, 8, sizeof red);
+        CHECK(g_bc_in_seen == 1 && g_bc_img_live == 2 && nvn_gpu_cmd_record_ok(c),
+              "C196 ② 首片应录制成功并保留一对解码图：输入图尝试 %d，活图 %d", g_bc_in_seen, g_bc_img_live);
+        nvn_gpu_tex_upload(c, t3, 0, 0, &second, two, 16, sizeof two);
         g_bc_fail_in = 0;
-        CHECK(g_bc_in_seen == 2, "C196 ② 第 2 片解码输入图注入未命中（%d）", g_bc_in_seen);
+        CHECK(g_bc_in_seen == 2, "C196 ② 第二种尺寸的解码输入图注入未命中（%d）", g_bc_in_seen);
         r = nvn_gpu_cmd_commit(c, 1, on_done, NULL, &e);
         CHECK(r.code == NVN_GPU_E_DEVICE && strstr(e.why, "BC 解码失败"), "C196 ② 解码资源建失败应 commit 报 DEVICE：%d %s", r.code, e.why);
         if (OK(r)) nvn_gpu_fence_wait(1, 5000000000ull, &e);
@@ -1994,7 +1999,9 @@ static void c198_bc_bulk_upload(int pool_on) {
     t_bc_watch = 0;
     CHECK(t_bc_submits == 0 && t_bc_waits == 0, "C198 大批上传期间调用线程提交 %u 次、等待 %u 次（应 0）", t_bc_submits, t_bc_waits);
     pthread_mutex_lock(&g_bc_track_mu); int img_peak = g_bc_img_peak; VkDeviceSize stage_peak = g_bc_stage_peak; pthread_mutex_unlock(&g_bc_track_mu);
-    CHECK(img_peak == 2 * slices, "C198 段内应持有每片的临时图 + 输入图（%d 片 → %d 张），实得峰值 %d", slices, 2 * slices, img_peak);
+    // 每条 BC1 mip 链有 11 种尺寸，下一条链重遇同尺寸前已出了复用窗口。等尺寸的八片 BC4 共用一对图。
+    const int expected_images = 2 * (N2 * L2 + 1);
+    CHECK(img_peak == expected_images, "C198 段内解码图峰值（%d 片）：期望 %d 张，实得 %d 张", slices, expected_images, img_peak);
     if (pool_on) {
         CHECK(stage_peak == N2 * BUCKET, "C198 默认桶化暂存峰值：期望 %u → %llu 字节",
               (unsigned)(N2 * BUCKET), (unsigned long long)stage_peak);
@@ -10095,12 +10102,17 @@ static void c697_bc4_3d(void) {
     if (!OK(rc)) goto done;
     rc = nvn_gpu_fence_wait(1, 5000000000ull, &e);
     CHECK(OK(rc), "C697 BC4 3D wait：%s", e.why); if (!OK(rc)) goto done;
-    // 后片分配失败：前面切片的解码与目标图拷贝都还在待提交段中，abort 不得改旧内容。
+    // 三种块对齐或贴边的尺寸分别触发分配；失败前已录的异值上传，abort 后也须保留旧纹素与原块。
+    const NVNcopyRegion fail_regions[] = {{0, 0, 0, 7, 5, 1}, {0, 0, 1, 4, 5, 1}, {0, 0, 2, 7, 4, 1}};
+    uint8_t wrong[48] = {0};
+    for (int y = 0; y < 2; y++) for (int x = 0; x < 2; x++) c697_bc4_block(wrong + y * 24 + x * 8, 3);
     for (int fail_at = 2; fail_at <= 3; fail_at++) {
         c = begin_cmd(); g_bc4_temp_seen = 0; g_bc4_fail_temp = fail_at;
-        nvn_gpu_tex_upload(c, bc, 0, 0, NULL, blocks, 24, 184);
+        for (int i = 0; i < fail_at; i++)
+            nvn_gpu_tex_upload(c, bc, 0, 0, &fail_regions[i], wrong, 24, sizeof wrong);
         g_bc4_fail_temp = 0;
-        CHECK(g_bc4_temp_seen == fail_at, "C697 BC4 第%d片 OOM 未命中（%d）", fail_at, g_bc4_temp_seen);
+        CHECK(g_bc4_temp_seen == fail_at && !nvn_gpu_cmd_record_ok(c),
+              "C697 BC4 第 %d 种尺寸的 OOM 应命中并阻断录制（分配尝试 %d）", fail_at, g_bc4_temp_seen);
         nvn_gpu_cmd_abort(c);
     }
     c = begin_cmd();
