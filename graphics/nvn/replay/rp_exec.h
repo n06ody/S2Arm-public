@@ -257,6 +257,8 @@ int rp_post_gpu_write_rows(uint64_t addr, uint64_t row_bytes, uint64_t row_strid
 int rp_buf_gpu_write_pending(uint64_t addr, uint64_t len);
 // CPU 快照来源：0 可读地址待调用方验证，1 有在途 GPU 写，-1 越界或别名不能证明连续。
 int rp_buf_cpu_read_source(uint64_t addr, uint64_t len, const uint8_t **source);
+// 从活池复制宿主快照；返回值同 read_source，另有 -2 表示宿主页不可读。线程：[提交]。
+int rp_buf_cpu_snapshot(uint64_t addr, uint64_t len, void *dst);
 uint64_t rp_buf_gpu_write_note(uint64_t addr, uint64_t len, uint64_t *pool_key); void rp_buf_gpu_write_land(uint64_t pool_key, uint64_t id, int ok);
 struct rp_gpu_write_ref { uint64_t pool_key, id; uint32_t index; };
 void rp_buf_gpu_write_snapshot(const struct rp_gpu_write_ref *refs, uint32_t count, nvn_gpu_readback_span *spans);

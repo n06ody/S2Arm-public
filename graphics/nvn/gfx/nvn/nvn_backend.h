@@ -39,7 +39,7 @@
 extern "C" {
 #endif
 
-#define NVN_GPU_CONTRACT_VERSION 29   // 改任何签名或语义 +1；两个后端与核心同批改，t_nvn_backend.c 的签名表同批改
+#define NVN_GPU_CONTRACT_VERSION 30   // 改任何签名或语义 +1；两个后端与核心同批改，t_nvn_backend.c 的签名表同批改
 /* 定稿 #1（调用形式）：链接期直接调用 nvn_gpu_*。每个平台构建只链一个后端，Metal 3 / 4 的选择留在 Metal 后端内部。
    理由：零间接、可内联；同进程 A/B 对照没有真实消费者，不为它新增注册实体（vickwv 同意）。 */
 
@@ -189,6 +189,17 @@ nvn_gpu_rc nvn_gpu_buf_wrap(void *host, uint64_t bytes, nvn_gpu_buf *out, nvn_gp
 nvn_gpu_rc nvn_gpu_buf_create(uint64_t bytes, int mem, const void *init, nvn_gpu_buf *out, nvn_gpu_err *err);
 uint64_t nvn_gpu_buf_va(nvn_gpu_buf b);    // GPU 地址（无 CAP_GPU_VA 为 0）。线程：[任意]
 uint8_t *nvn_gpu_buf_cpu(nvn_gpu_buf b);   // CPU 地址（DEVICE 为 NULL）。线程：[任意]
+// 可选池镜像上传（后端持有使用区间）。新镜像在交给任何命令前登记。
+// 写入 [off, off+*bytes) 的首段，回填本次处理的正字节数。DIRECT 已拷贝，PRE/MAIN 由回放录有序传输。
+// PRE 排在本段主命令前、已提交命令后；MAIN 排在本段已录主命令后。池镜像仅由同一回放提交线程使用。
+typedef enum {
+    NVN_GPU_UPLOAD_PRE, NVN_GPU_UPLOAD_MAIN, NVN_GPU_UPLOAD_DIRECT
+} nvn_gpu_upload_route;
+// CPU 消费者有独立的快照契约：返回 1 才能使用 dst。仍由 GPU 持有的字节不能从镜像映射猜。
+// snapshot 仅在提交线程录制时调用；user 保持有效到 replay 释放镜像。登记返回 1 表示启用区间所有权。
+typedef int (*nvn_gpu_mirror_snapshot_fn)(nvn_gpu_buf b, const void *user, uint64_t off, uint64_t bytes, void *dst);
+int nvn_gpu_buf_mirror_track(nvn_gpu_buf b, nvn_gpu_mirror_snapshot_fn snapshot, const void *user);
+nvn_gpu_upload_route nvn_gpu_buf_mirror_upload(nvn_gpu_buf b, uint64_t off, const void *src, uint64_t *bytes, int ordered);
 // 释放。retired 可为 NULL；非 NULL 时在最后一次使用（总则 ①–④）结束后恰好调一次。线程：[任意]。NULL 句柄无操作。
 void nvn_gpu_buf_release(nvn_gpu_buf b, nvn_gpu_retired_fn retired, void *user);
 // 本 cmd 会经 GPU 地址间接用到 b（总则 ④）：后端保活到该 cmd 完成，并保证执行时驻留（Metal 驻留集 / useResource；Vulkan 只保活）。线程：[提交]。

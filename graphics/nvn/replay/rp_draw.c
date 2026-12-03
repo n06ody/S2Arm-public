@@ -9,6 +9,7 @@
 #define _GNU_SOURCE 1   // process_vm_readv（逐笔日志经内核读游戏内存）；编译参数已定义的不重复
 #endif
 #include "rp_exec.h"
+#include "rp_cpu_peek.h"
 #include "rp_state.h"
 #include "rp_res.h"
 // 弱链接[replay]：rp_tex_ensure_storage
@@ -33,12 +34,6 @@ static uint64_t afbc_generation(void) { return rp_tex_afbc_generation ? rp_tex_a
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
-#if defined(__APPLE__)
-#include <mach/mach.h>
-#else
-#include <sys/uio.h>
-#endif
 
 // 弱链接登记（tools/weak_link_decl.py，场合 replay = 回放核心宿主单测）：后端 / 首用模块的可选件，缺实现时地址为空、走不到调用
 // 弱链接[replay]：nvk_fu_frame_ms
@@ -76,9 +71,11 @@ int nvn_vk_cold_guard_draw(nvn_gpu_cmd, const nvn_gpu_draw_args *) __attribute__
 // 弱链接[replay]：nvn_vattr_must_cpu_decode
 // 弱链接[replay]：nvn_vattr_cpu_decode
 // 弱链接[replay]：rp_buf_cpu_read_source
+// 弱链接[replay]：rp_buf_cpu_snapshot
 int nvn_vattr_must_cpu_decode(uint32_t fmt) __attribute__((weak));
 int nvn_vattr_cpu_decode(uint32_t fmt, const uint8_t *src, float out[4]) __attribute__((weak));
 int rp_buf_cpu_read_source(uint64_t addr, uint64_t len, const uint8_t **source) __attribute__((weak));
+int rp_buf_cpu_snapshot(uint64_t addr, uint64_t len, void *dst) __attribute__((weak));
 
 
 // SupportBuffer 里现在要填的字段（翻译器产物的布局；其余保持 0）
@@ -86,21 +83,6 @@ enum { SB_RENDER_SCALE = 192, SB_S2A_FLAGS = 1392, SB_S2A_POINT = 1408, SB_RENDE
 // 驱动常量段 c0 的合成布局（着色器从它读存储缓冲描述符表、最大点径、base instance）
 enum { DRV0_BYTES = 0xA00 };
 static const int k_drv0_base[5] = {0x110, 0x510, 0x410, 0x210, 0x310};   // 各图形阶段的存储缓冲表起点
-
-// 逐笔日志读游戏内存（贴图首 8 字节、常量缓冲前 20 个四元组）：这段内存可能整页无读权限（真机重场景里被采样的一批贴图在池标 0x2a1 =
-// 虚拟 | 可压缩 | GPU 缓存 | CPU 不可访问 的池里，回放自己对这种池不读，cpu_content 见标志就返回 0），
-// 直接解引用会让回放线程吃 SIGSEGV（设备读数：开逐笔日志后重场景第一帧就崩在这里，SEGV_ACCERR 读）。
-// 经内核读：读不到只回 0（out 清零），不发信号。
-static int dbg_peek(const void *p, void *out, size_t n) {
-    memset(out, 0, n);
-#if defined(__APPLE__)
-    vm_size_t got = 0;
-    return vm_read_overwrite(mach_task_self(), (vm_address_t)(uintptr_t)p, (vm_size_t)n, (vm_address_t)(uintptr_t)out, &got) == KERN_SUCCESS && got == n;
-#else
-    struct iovec l = {out, n}, r = {(void *)(uintptr_t)p, n};
-    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
-#endif
-}
 
 int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size);   // rp_entry.c
 extern int s2a_nvn_rast_flip;   // hle_nvn.c：当前提交队列的正面光栅翻转位（建队列时按窗口原点定）
@@ -1356,11 +1338,27 @@ static const char *pool_table_resolve(nvn_gpu_cmd c, const struct rp_prog *pg, i
     g_ptd[row][i] = rp_pool_table(c, sp, sp ? rp_S.samp_base : rp_S.tex_base, pn, rp_prog_dtt(pg, pi)[i], rp_prog_dcls(pg, pi)[i], &why);
     return g_ptd[row][i] ? NULL : why ? why : "pool_table_unresolved";
 }
-static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st, uint32_t base_instance, const nvn_gpu_view *tv, const nvn_gpu_samp *ts, const void *rec);
+static const char *uboa_snapshot(const nvn_gpu_layout_ent *e, int st, uint64_t *target) {
+    const p_bind_buf *ub = e->src_reg < 16 ? &rp_S.ubo[st][e->src_reg] : NULL;
+    if (!ub || !ub->addr || !ub->size) return "uniform_buffer_unbound";
+    if ((uint64_t)e->src_off + 8 > ub->size || e->src_off > UINT64_MAX - ub->addr)
+        return "uniform_buffer_indirect_offset_outside";
+    if (e->access & NVN_GPU_ACC_W) return "compute_storage_indirect_writable_unknown";
+    if (!rp_buf_cpu_snapshot) return "uniform_buffer_not_host_readable";
+    const int status = rp_buf_cpu_snapshot(ub->addr + e->src_off, sizeof *target, target);
+    if (status > 0) return "uniform_buffer_gpu_pending";
+    if (status == -1) return "uniform_buffer_unresolved";
+    if (status) return "uniform_buffer_not_host_readable";
+    *target = nvn_ga2ca(*target);
+    return *target ? NULL : "compute_storage_indirect_null";
+}
+static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st, uint32_t base_instance,
+                         const nvn_gpu_view *tv, const nvn_gpu_samp *ts, const uint64_t *uboa, const void *rec);
 static nvn_gpu_slice g_spill; static uint64_t g_spill_len;   // 本次派发的共享内存溢出缓冲（rp_dispatch 分配，绑定时用；0 = 没有）
 static int g_spill_on = -1, g_spill_said;   // 平台开关 nvk_spill（缺省开；关时 spill 程序的派发报名跳过，真机 A/B 用）；会话内前 64 次 spill 派发各记一行
-static int bind_stage(nvn_gpu_cmd c, const struct rp_prog *pg, int st, uint32_t base_instance, const nvn_gpu_view *tv, const nvn_gpu_samp *ts, const void *rec) { return bind_stage_at(c, pg, st, st, base_instance, tv, ts, rec); }
-static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st, uint32_t base_instance, const nvn_gpu_view *tv, const nvn_gpu_samp *ts, const void *rec) {
+static int bind_stage(nvn_gpu_cmd c, const struct rp_prog *pg, int st, uint32_t base_instance, const nvn_gpu_view *tv, const nvn_gpu_samp *ts, const void *rec) { return bind_stage_at(c, pg, st, st, base_instance, tv, ts, NULL, rec); }
+static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st, uint32_t base_instance,
+                         const nvn_gpu_view *tv, const nvn_gpu_samp *ts, const uint64_t *uboa, const void *rec) {
     nvn_gpu_binding b[RP_PROG_ENT_MAX]; uint32_t n = 0;
     int has_tbuf = 0, npool = 0;
     // 沿用上一笔：只限图形两个阶段；存储缓冲（要同步镜像、登记 GPU 写）和贴图（视图会轮转）每笔照取
@@ -1403,7 +1401,8 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
         }
         nvn_gpu_binding *o = &b[n]; memset(o, 0, sizeof *o); o->ent = (uint16_t)i; o->cls = e->cls;
         nvn_gpu_slice sl;
-        if (keep && !(patch_ubo && e->src_kind == NVN_RB_CBUF) && e->src_kind != NVN_RB_SBUFP && e->src_kind != NVN_RB_TEX && e->src_kind != NVN_RB_TEXU && e->src_kind != NVN_RB_IMG && e->src_kind != NVN_RB_TBUF) { *o = g_lb[pi].b[n]; n++; continue; }
+        if (keep && !(patch_ubo && e->src_kind == NVN_RB_CBUF) && e->src_kind != NVN_RB_SBUFP && e->src_kind != NVN_RB_UBOA &&
+            e->src_kind != NVN_RB_TEX && e->src_kind != NVN_RB_TEXU && e->src_kind != NVN_RB_IMG && e->src_kind != NVN_RB_TBUF) { *o = g_lb[pi].b[n]; n++; continue; }
         switch (e->src_kind) {
             case NVN_RB_SBUFP: case NVN_RB_UBOP: {   // 存储缓冲：取地址、绑池镜像里的那一段；可写的登记一次 GPU 写（完成后回写游戏内存）。两种来源只差在哪张表给地址：
                 // SBUFP 按 NVN 存储缓冲槽（rp_S.ssbo）；UBOP 按计算阶段的用户 UBO 槽（rp_S.ubo；反射映射 NVK_STORAGE_UBO_PTR），段的范围就是这个 UBO 绑定的地址与大小
@@ -1439,20 +1438,14 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
                     else rp_post_gpu_write(sb->addr, bytes); }
                 o->u.b.buf = gb; o->u.b.off = go; o->u.b.len = wl; break; }
             case NVN_RB_UBOA: {   // 计算存储缓冲来自「用户 UBO 槽 r 内 src_off 处的 8 字节 guest 裸指针」（map 3，NVK_STORAGE_UBO_ADDRESS）：
-                // 指针字节必须当前：先按写的来源解析那 8 字节（池镜像里 GPU 写过的部分不会被旧 guest 字节盖掉），
-                // 再从镜像的 CPU 映射读数；目标长度按所在池的余量，并夹到 SSBO 描述符范围上限。
-                const p_bind_buf *ub = e->src_reg < 16 ? &rp_S.ubo[st][e->src_reg] : NULL;
-                if (!ub || !ub->addr || !ub->size) return skip("uniform_buffer_unbound", rec);
-                if ((uint64_t)e->src_off + 8 > ub->size) return skip("uniform_buffer_indirect_offset_outside", rec);
-                if (e->access & NVN_GPU_ACC_W) return skip("compute_storage_indirect_writable_unknown", rec);   // 长度未知的可写绑定会把回写扩到相邻分配：准确拒绝
-                uint64_t paddr = ub->addr + e->src_off;
+                // 计算派发在写登记之前已取好指针。只有后续 GPU 命令可依赖 PRE / MAIN 镜像同步。
+                uint64_t target;
+                if (uboa) target = uboa[i];
+                else {
+                    const char *why = uboa_snapshot(e, st, &target);
+                    if (why) return skip(why, rec);
+                }
                 nvn_gpu_buf gb; uint64_t go;
-                if (!rp_buf_resolve(c, paddr, 8, &gb, &go)) return skip("uniform_buffer_unresolved", rec);
-                uint8_t *cpu = nvn_gpu_buf_cpu(gb);
-                if (!cpu) return skip("uniform_buffer_not_host_readable", rec);
-                uint64_t target = 0; memcpy(&target, cpu + go, 8);
-                target = nvn_ga2ca(target);
-                if (!target) return skip("compute_storage_indirect_null", rec);
                 const uint8_t *pmem = NULL; uint64_t psz = 0;
                 if (!rp_pool_find(target, 1, &pmem, &psz)) return skip("storage_buffer_outside_pools", rec);
                 uint64_t extent = psz - (target - (uint64_t)(uintptr_t)pmem);
@@ -1741,7 +1734,7 @@ static int vertex_decode_indices(nvn_gpu_cmd c, const p_draw_idx *di, uint32_t c
     const uint8_t *source;
     if (!decode_read_source(di->ibuf, bytes, 1, &source, rec)) return 0;
     if (!alloc_copy(c, (uint64_t)count * 4, NULL, indices)) return skip("arena_alloc_failed", rec);
-    if (!dbg_peek(source, indices->cpu, (size_t)bytes)) return skip("vertex_cpu_decode_index_unreadable", rec);
+    if (!rp_cpu_peek(source, indices->cpu, (size_t)bytes)) return skip("vertex_cpu_decode_index_unreadable", rec);
     range->first = UINT64_MAX;
     range->last = 0;
     // Vulkan 1.1 核心支持 U32；倒序原位扩宽，U8 无需依赖扩展或后端再次读 CPU。
@@ -1796,7 +1789,7 @@ static int vertex_decode(nvn_gpu_cmd c, struct rp_vertex_range vertices, uint32_
     if (!alloc_copy(c, expanded, NULL, out)) return skip("arena_alloc_failed", rec);
     uint8_t *snapshot = malloc((size_t)bytes);
     if (!snapshot) return skip("vertex_cpu_decode_snapshot_alloc", rec);
-    if (!dbg_peek(source, snapshot, (size_t)bytes)) {
+    if (!rp_cpu_peek(source, snapshot, (size_t)bytes)) {
         free(snapshot);
         return skip("vertex_cpu_decode_source_unreadable", rec);
     }
@@ -2387,7 +2380,7 @@ afbc_draw_rebind:;
             int id = h ? (int)(h & 0xFFFFF) : rp_S.tex_base;
             if (tt->serial) {
                 uint32_t pk[2] = {0, 0}; char pks[24];
-                if (!tt->mem || tt->L.size < 8 || dbg_peek(tt->mem, pk, sizeof pk)) snprintf(pks, sizeof pks, "%08x%08x", (unsigned)pk[0], (unsigned)pk[1]);
+                if (!tt->mem || tt->L.size < 8 || rp_cpu_peek(tt->mem, pk, sizeof pk)) snprintf(pks, sizeof pks, "%08x%08x", (unsigned)pk[0], (unsigned)pk[1]);
                 else snprintf(pks, sizeof pks, "读不到");   // 无读权限单独标出，别当成全 0
                 tn += (size_t)snprintf(tl + tn, sizeof tl - tn, " t%d.%u=#%llu(%#x %dx%d 态%x 存%s 标%#x 池%#x 包%d)", st, (unsigned)e->src_reg, (unsigned long long)tt->serial, (unsigned)tt->d.format, tt->d.width, tt->d.height, (unsigned)rp_tex_debug_state(tt->serial),
                                        pks, (unsigned)tt->d.flags, tt->pool ? (unsigned)tt->pool->flags : 0xffffu, (int)tt->has_layout);
@@ -2607,7 +2600,7 @@ afbc_draw_rebind:;
         { const p_bind_buf *ub = &rp_S.ubo[1][0];
           float uf[80];
           if (ub->addr && ub->size >= 320 && rp_pool_find(ub->addr, ub->size, NULL, NULL)) {
-            if (!dbg_peek((const void *)(uintptr_t)ub->addr, uf, sizeof uf)) { snprintf(b, sizeof b, "  片元常量 0（长 %llu）：读不到", (unsigned long long)ub->size); nvn_plat_log(NVN_PLAT_LOG_INFO, "draw", b); }
+            if (!rp_cpu_peek((const void *)(uintptr_t)ub->addr, uf, sizeof uf)) { snprintf(b, sizeof b, "  片元常量 0（长 %llu）：读不到", (unsigned long long)ub->size); nvn_plat_log(NVN_PLAT_LOG_INFO, "draw", b); }
             else for (int q = 0; q < 20; q += 5) { int o = snprintf(b, sizeof b, "  片元常量 0（长 %llu）第 %d 项起：", (unsigned long long)ub->size, q);
                 for (int k = q; k < q + 5; k++) o += snprintf(b + o, sizeof b - (size_t)o, "[%.3g %.3g %.3g %.3g]", (double)uf[k * 4], (double)uf[k * 4 + 1], (double)uf[k * 4 + 2], (double)uf[k * 4 + 3]);
                 nvn_plat_log(NVN_PLAT_LOG_INFO, "draw", b); } }
@@ -2841,6 +2834,7 @@ void rp_dispatch(nvn_gpu_cmd c, const p_dispatch *dp, const void *rec) {
     static nvn_gpu_view tv[RP_PROG_ENT_MAX]; static nvn_gpu_samp ts[RP_PROG_ENT_MAX];
     static tex_t img_snap[RP_PROG_ENT_MAX];   // 存储图像的登记快照（调用方持有；登记表会扩容换地址）
     const tex_t *images[RP_PROG_ENT_MAX];
+    uint64_t uboa[RP_PROG_ENT_MAX];
     int lib_retry = 0;   // 出库版绑定核对失败只回退现编一次：现编版再失败照旧具名跳过
 cs_rebind:
     g_ntwb = 0;
@@ -2849,6 +2843,14 @@ cs_rebind:
     struct timespec tr0; clock_gettime(CLOCK_MONOTONIC, &tr0); uint64_t r0 = (uint64_t)tr0.tv_sec * 1000000000ull + (uint64_t)tr0.tv_nsec;
     rp_perf_add(RP_PERF_DISP_ENTS, pg->nent[0]);
     rp_view_pin_begin();
+    // SSBO / imageBuffer 会为本笔尚未执行的 GPU 写预先登记。立即消费的 UBO 指针先取快照，
+    // 即使它所在的 UBO 同时是本笔的可写绑定，也只会因更早的 GPU 写而拒绝。
+    for (uint32_t i = 0; i < pg->nent[0]; i++) {
+        const nvn_gpu_layout_ent *e = &pg->ent[0][i];
+        if (e->src_kind != NVN_RB_UBOA) continue;
+        const char *why = uboa_snapshot(e, NVN_GPU_SH_CS, &uboa[i]);
+        if (why) { skip(why, rec); goto done; }
+    }
     for (uint32_t i = 0; i < pg->nent[0]; i++) { const nvn_gpu_layout_ent *e = &pg->ent[0][i];
         if (e->src_kind == NVN_RB_TBUF) {
             rp_pass_flush(c);
@@ -2991,7 +2993,7 @@ cs_rebind:
     g_pipe = NULL; g_pipe_cmd = NULL; g_pipe_seg = 0; rp_dirty_all();   // 后端的当前管线换成了计算管线：下一笔绘制全部重发
     g_disp_dim[0] = dp->ind ? 0 : (uint32_t)dp->x; g_disp_dim[1] = dp->ind ? 0 : (uint32_t)dp->y; g_disp_dim[2] = dp->ind ? 0 : (uint32_t)dp->z;
     g_ndispatch_access = 0;
-    if (!bind_stage_at(c, pg, 0, 5, 0, tv, ts, rec)) goto done;
+    if (!bind_stage_at(c, pg, 0, 5, 0, tv, ts, uboa, rec)) goto done;
     for (uint32_t i = 0; i < pg->nent[0]; i++) if (images[i] && (pg->ent[0][i].access & NVN_GPU_ACC_W)) rp_tex_mark_gpu_written(images[i]);
     // 游戏屏障（#978）：派发在通道外，等不到下一个通道开头，这里取走待发位交给后端；间接参数的那道合在同一次里
     uint32_t bar = rp_pass_take_barrier() | (g_disp_ind ? NVN_BARRIER_ORDER_INDIRECT_DATA_BIT | NVN_BARRIER_INVALIDATE_SHADER_BIT : 0);

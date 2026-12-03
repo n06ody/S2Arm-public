@@ -1,0 +1,9 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Source { uint value; } src;
+layout(set = 0, binding = 1, std430) writeonly buffer Output { uint value; } dst;
+layout(set = 0, binding = 2, std430) buffer PointerStorage { uint words[2]; } pointer;
+void main() {
+    dst.value = src.value * 2u;
+    pointer.words[0] = 0x51515151u;
+}
