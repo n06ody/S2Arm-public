@@ -9,6 +9,9 @@ mkdir -p "$out"
 : "${S2A_LAVAPIPE_ICD:?lavapipe required}"
 : "${S2A_VK_LAYER_DIR:?validation required}"
 [ -f "$repo/build/c883-ndk/vulkan/vulkan_core.h" ]
+for shader in tri3.vert mirror_fetch.vert solid_green.frag; do
+    "${GLSLC:-glslc}" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/$shader" -o "$out/$shader.spv"
+done
 inc=(-I "$repo/build/c883-ndk")
 for d in android/tests/vkhost android/tests/vk graphics/nvn graphics/nvn/replay graphics/nvn/gfx/nvn graphics/nvn/gfx/nvn/include graphics/nvn/gfx/tex android/native android/native/nvn android/native/direct runtime/include; do
     inc+=(-I "$repo/$d")
@@ -19,16 +22,27 @@ for f in graphics/nvn/replay/rp_draw.c graphics/nvn/replay/rp_buf.c graphics/nvn
 done
 build_test() {
     cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
-    -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" \
+    -ffunction-sections -fdata-sections -DS2A_LAND_READBACK_TEST -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" \
     -Wl,--gc-sections -Wl,--wrap=vkQueueSubmit,--wrap=vkGetDeviceProcAddr -lvulkan -lpthread -lm -o "$out/test"
 }
 build_test
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+failed=0
+run_arm() {
+    local log=$1
+    shift
+    S2A_REPLAY_DB_DQ="$dq" timeout 60 "$out/test" "$@" > "$out/$log.log" 2>&1 || failed=1
+    cat "$out/$log.log"
+    if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/$log.log"; then failed=1; fi
+}
 for dq in 0 1; do
-    rc=0
-    S2A_REPLAY_DB_DQ="$dq" timeout 60 "$out/test" > "$out/dq$dq.log" 2>&1 || rc=$?
-    cat "$out/dq$dq.log"
-    if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/dq$dq.log"; then exit 1; fi
-    if [ "$rc" != 0 ]; then exit "$rc"; fi
+    run_arm "dq$dq"
+    run_arm "vertex-dq$dq" vertex "$out/tri3.vert.spv" "$out/solid_green.frag.spv"
+    run_arm "indexed-dq$dq" indexed "$out/tri3.vert.spv" "$out/solid_green.frag.spv"
+    run_arm "instance-dq$dq" instance "$out/mirror_fetch.vert.spv" "$out/solid_green.frag.spv"
+    run_arm "zero-dq$dq" zero "$out/mirror_fetch.vert.spv" "$out/solid_green.frag.spv"
+    run_arm "indirect-dq$dq" indirect "$out/tri3.vert.spv" "$out/solid_green.frag.spv"
+    run_arm "land-dq$dq" land
 done
+exit "$failed"

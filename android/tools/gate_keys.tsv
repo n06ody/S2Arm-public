@@ -85,8 +85,6 @@ rule	runtime-host	android/tests/nvn_vk_format_test.c
 rule	runtime-host	$out/nvn-vk-format-test
 rule	runtime-host	android/tests/ts_queue_test.c
 rule	runtime-host	$out/ts-queue-test
-rule	runtime-host	android/tests/nvk_land_auto_test.c
-rule	runtime-host	$out/land-auto-test
 rule	runtime-host	android/tests/report_ts_test.c
 rule	runtime-host	$out/report-ts-test
 rule	runtime-host	android/tests/gs_path_test.c

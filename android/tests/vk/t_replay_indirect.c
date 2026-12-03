@@ -30,7 +30,13 @@ int nvn_plat_window_size(void *w,uint32_t *x,uint32_t *y){(void)w;(void)x;(void)
 void nvn_plat_safepoint(void){}
 static int hz_flag=2;
 static int land_noresync_flag=-1;
-int nvn_plat_flag(const char *n,int d){if(!strcmp(n,"nvk_land_noresync"))return land_noresync_flag<0?d:land_noresync_flag;if(!strcmp(n,"nvk_binst_hoist"))return hz_flag;return !strcmp(n,"nvk_dq")?!!getenv("S2A_REPLAY_INDIRECT_DQ"):d;}
+static int mirror_owner_off;
+int nvn_plat_flag(const char *n,int d){
+ if(!strcmp(n,"nvk_land_noresync") && land_noresync_flag>=0)return land_noresync_flag;
+ if(!strcmp(n,"nvk_buf_range_owner") && mirror_owner_off)return 0;
+ if(!strcmp(n,"nvk_binst_hoist"))return hz_flag;
+ return !strcmp(n,"nvk_dq")?!!getenv("S2A_REPLAY_INDIRECT_DQ"):d;
+}
 void nvn_plat_log(int l,const char *c,const char *s){(void)l;fprintf(stderr,"[%s] %s\n",c?c:"",s?s:"");}
 static void done(void *u,const nvn_gpu_done *d){(void)u;(void)d;}
 static void retirement(void *u){(void)u;atomic_fetch_add(&retired,1);}
@@ -300,7 +306,8 @@ static void run_hoist(struct s2a_vk_device *d,const char *dir,int mode){
 }
 // The GPU supplies an entire tracked page before draw. A new CPU generation
 // makes the page look stale, but the retained GPU registration owns every byte.
-static void run_land_noresync(struct s2a_vk_device *d, const char *dir, int enabled) {
+static void run_land_noresync(struct s2a_vk_device *d, const char *dir, int owner, int enabled) {
+ mirror_owner_off=!owner;
  nvn_gpu_open_desc od={0}; od.host_device=d; od.app_label="real-replay-land-noresync"; GPU(nvn_gpu_open(&od,&err));
  memset(&prog,0,sizeof prog);
  prog.sh[0]=shader(dir,"quad.vert",NVN_GPU_SH_VS,NULL);
@@ -347,12 +354,16 @@ static void run_land_noresync(struct s2a_vk_device *d, const char *dir, int enab
  for (unsigned i=0;i<4096;i++) if (out[4*i]!=255 || out[4*i+1] || out[4*i+2] || out[4*i+3]!=255) bad++;
  rp_buf_gpu_write_land(key,id,1);
  const int landed=!memcmp(guest,gpu_page,sizeof gpu_page);
- printf("land-noresync Vulkan enabled=%d cuts=%u expected=%d wrong-pixels=%u landed=%d\n",enabled,cuts,!enabled,bad,landed);
- if (bad || cuts!=(unsigned)!enabled || !landed || nvn_unimpl_kinds()) failures++;
+ // 范围所有者在上传前扣掉 GPU 在途登记；整页被登记覆盖时没有 CPU 字节需要上传。
+ const unsigned expected_cuts = !owner && !enabled;
+ printf("land-noresync Vulkan owner=%d enabled=%d cuts=%u expected=%u wrong-pixels=%u landed=%d\n",
+        owner,enabled,cuts,expected_cuts,bad,landed);
+ if (bad || cuts!=expected_cuts || !landed || nvn_unimpl_kinds()) failures++;
  g_track=0; land_noresync_flag=-1; rp_draw_reset(); rp_buf_reset();
  nvn_gpu_shader_release(prog.sh[0]); nvn_gpu_shader_release(prog.sh[1]);
  nvn_gpu_view_release(target_view); nvn_gpu_tex_release(tex); nvn_gpu_buf_release(rb,NULL,NULL);
  GPU(nvn_gpu_close(5000000000ull,&err));
+ mirror_owner_off=0;
 }
 #include "mirror_blit_test.h"
 int main(int argc,char **argv) {
@@ -365,7 +376,8 @@ int main(int argc,char **argv) {
  if(hoist_only){for(int m=0;m<5;m++)run_hoist(&d,argv[1],m);REQUIRE(!s2a_vk_device_destroy(&d,1));printf("binst-hoist only: pixel-failures%u\n",failures);return failures?1:0;}
  if(mirror_only){run_color_mirror(&d);REQUIRE(!s2a_vk_device_destroy(&d,1));return 0;}
  if(!depth_only){
-  for(int enabled=0;enabled<2;enabled++)run_land_noresync(&d,argv[1],enabled);
+  for(int owner=0;owner<2;owner++)
+   for(int enabled=0;enabled<2;enabled++)run_land_noresync(&d,argv[1],owner,enabled);
   for(int m=0;m<5;m++)run_hoist(&d,argv[1],m);   // 通道级批量拷（rp_draw.c nvk_binst_hoist）
   for(int index=0;index<3;index++){run_case(&d,argv[1],index,0);run_case(&d,argv[1],index,2);run_case(&d,argv[1],index,4);run_case(&d,argv[1],index,3);}
   for(int index=0;index<3;index++)for(int mode=10;mode<=22;mode++){if(!index&&((mode>=13&&mode<=15)||mode>=20))continue;run_case(&d,argv[1],index,mode);}

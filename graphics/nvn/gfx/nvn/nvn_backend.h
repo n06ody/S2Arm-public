@@ -39,7 +39,7 @@
 extern "C" {
 #endif
 
-#define NVN_GPU_CONTRACT_VERSION 30   // 改任何签名或语义 +1；两个后端与核心同批改，t_nvn_backend.c 的签名表同批改
+#define NVN_GPU_CONTRACT_VERSION 31   // 改任何签名或语义 +1；两个后端与核心同批改，t_nvn_backend.c 的签名表同批改
 /* 定稿 #1（调用形式）：链接期直接调用 nvn_gpu_*。每个平台构建只链一个后端，Metal 3 / 4 的选择留在 Metal 后端内部。
    理由：零间接、可内联；同进程 A/B 对照没有真实消费者，不为它新增注册实体（vickwv 同意）。 */
 
@@ -492,6 +492,9 @@ typedef struct {
     nvn_gpu_buf ind; uint64_t ind_off;
     nvn_gpu_buf cnt; uint64_t cnt_off;   // 要 CAP_INDIRECT_COUNT
     uint32_t max_draws, stride;
+    // 只随实际提交的不可变索引快照给出，已加 base_vertex，含首尾；未知时 vertex_range_known = 0。
+    uint32_t vertex_min, vertex_max;
+    uint8_t vertex_range_known;
 } nvn_gpu_draw_args;
 void nvn_gpu_draw(nvn_gpu_cmd c, const nvn_gpu_draw_args *a);   // 线程：[提交]，通道内且已 set_pipe。出错：粘滞 ORDER / ARG / UNSUPPORTED
 void nvn_gpu_dispatch(nvn_gpu_cmd c, nvn_gpu_pipe cp, uint32_t x, uint32_t y, uint32_t z, nvn_gpu_buf ind, uint64_t ind_off);   // 通道外
@@ -532,7 +535,7 @@ static inline int nvn_gpu_readback_next(const nvn_gpu_readback_mask *mask, uint6
     return 1;
 }
 int nvn_gpu_readback_enabled(void);
-// 本段是否需要候选范围；auto 在 R0 同样观察负载，实际模式在开段时锁存。
+// 本段是否需要候选范围；暂存可用或已取得位图记录时为真。
 int nvn_gpu_readback_cmd_enabled(nvn_gpu_cmd c);
 uint64_t nvn_gpu_readback_record(nvn_gpu_cmd c, nvn_gpu_readback_span *spans, uint32_t count);
 // 中切仅交录制，不做客体回写。将位图账本移给同一客体提交的下一段，NULL 接收段表示放弃。

@@ -184,7 +184,7 @@ static void run_snapshot(const char *dir, int uboa, int pending, int native, int
     const uint32_t input = 37;
     memcpy(guest, vertices, sizeof vertices);
     memcpy(guest + 2 * PAGE, &input, sizeof input);
-    nvn_gpu_buf mirror, rb;
+    nvn_gpu_buf mirror, rb, old_index = NULL;
     GPU(nvn_gpu_cmd_begin(NULL, &active, &err));
     REQUIRE(rp_buf_resolve(active, base, sizeof guest, &mirror, NULL));
     GPU(nvn_gpu_cmd_commit(active, 1, done, NULL, &err));
@@ -220,6 +220,11 @@ static void run_snapshot(const char *dir, int uboa, int pending, int native, int
     nvn_gpu_pipe pipe;
     GPU(nvn_gpu_pipe_get(&pd, NVN_GPU_PIPE_SYNC, &pipe, &err));
     draw_triangle(pipe, view, mirror, 0);
+    // 让 B 真正与本段的较早读重叠。用例不依赖顶点所有者是否把 B 当作尾段。
+    if (!owner_off) {
+        GPU(nvn_gpu_buf_create(16, NVN_GPU_MEM_SHARED, NULL, &old_index, &err));
+        nvn_gpu_copy_buf(active, mirror, PAGE, old_index, 0, 16);
+    }
     nvn_gpu_buf same;
     REQUIRE(rp_buf_resolve(active, base + PAGE, uboa ? 8 : 3, &same, NULL) && same == mirror);
     REQUIRE(main_writes == (owner_off ? 0u : 1u));
@@ -272,6 +277,7 @@ static void run_snapshot(const char *dir, int uboa, int pending, int native, int
         rp_buf_reset();
         nvn_gpu_view_release(view);
         nvn_gpu_tex_release(tex);
+        if (old_index) nvn_gpu_buf_release(old_index, NULL, NULL);
         nvn_gpu_shader_release(vs);
         nvn_gpu_shader_release(fs);
         printf("RESULT: PASS（u8 %s时拒绝 CPU 展开，失败栅栏未发布成功）\n",
@@ -282,6 +288,11 @@ static void run_snapshot(const char *dir, int uboa, int pending, int native, int
     nvn_gpu_copy_tex_buf(active, tex, 0, 0, NULL, rb, 0, 16, 64);
     GPU(nvn_gpu_cmd_commit(active, 2, done, NULL, &err));
     GPU(nvn_gpu_fence_wait(2, S2A_TEST_FENCE_NS, &err));
+    if (old_index) {
+        const uint8_t *old = nvn_gpu_buf_cpu(old_index);
+        for (unsigned i = 0; i < 16; i++) REQUIRE(old[i] == 0);
+        nvn_gpu_buf_release(old_index, NULL, NULL);
+    }
     if (uboa) {
         uint32_t result;
         memcpy(&result, nvn_gpu_buf_cpu(mirror) + OUT, sizeof result);

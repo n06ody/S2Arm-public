@@ -2045,6 +2045,7 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     struct rp_vertex_decode decoded;
     decoded.mask = 0;
     nvn_gpu_slice index_snapshot = {0};
+    struct rp_vertex_range vertices = {0};
     // #977：着色器读了但游戏没设格式的属性（属性表外 / 格式 0）不取它的流；由核心补一条 RGBA32F、步长 0、内容全 0 的属性
     // （编译端把这种输入按 Float 声明；同 iOS ZERO_ATTR、Ryujinx IsZero → 零缓冲），绑到一条没被有格式属性占用的流上。
     uint32_t zattr = 0, zused = 0; int zstream = -1;
@@ -2070,7 +2071,6 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
             skip("vertex_cpu_decode_range", rec);
             return;
         }
-        struct rp_vertex_range vertices = {0};
         if (di) {
             if (di->itype < 0 || di->itype > 2) { skip("index_type_invalid", rec); return; }
             const uint32_t mask = UINT32_MAX >> (32 - (8u << di->itype));
@@ -2223,6 +2223,12 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
         if (!rp_buf_resolve(c, di->ibuf, (uint64_t)count * isz, &a.ibuf, &a.ioff)) { skip("index_buffer_unresolved", rec); return; }
         a.itype = (uint32_t)di->itype; a.base_vertex = di->base_vertex; index_bytes = (uint64_t)count * isz;
     } else a.first = (uint32_t)dr->first;
+    if (index_snapshot.cpu && a.ibuf) {
+        // 快照及从它展开的图元都只会使用这批原始索引；未给普通镜像索引做宿主猜测。
+        a.vertex_min = (uint32_t)vertices.first;
+        a.vertex_max = (uint32_t)vertices.last;
+        a.vertex_range_known = 1;
+    }
     if (ind || g_hz_mask) {
         // 要拷的阶段：用驱动段、编译器没证明不读 c0 + 0x644
         uint8_t need = 0;

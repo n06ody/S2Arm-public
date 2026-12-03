@@ -51,8 +51,9 @@ static alignas(4096) unsigned char guest[8192];
 static struct rp_prog prog;static p_set_rt target;static tex_t target_tex;
 static nvn_gpu_view target_view;static nvn_gpu_cmd active;
 static uint64_t serial=1;static unsigned emitted;static int pass_open,expect_no_draw;
+static nvn_gpu_draw_args last_draw;
 void __real_nvn_gpu_draw(nvn_gpu_cmd c,const nvn_gpu_draw_args *a);
-void __wrap_nvn_gpu_draw(nvn_gpu_cmd c,const nvn_gpu_draw_args *a){REQUIRE(!expect_no_draw);emitted++;__real_nvn_gpu_draw(c,a);}
+void __wrap_nvn_gpu_draw(nvn_gpu_cmd c,const nvn_gpu_draw_args *a){REQUIRE(!expect_no_draw);emitted++;last_draw=*a;__real_nvn_gpu_draw(c,a);}
 uint64_t nvn_ga2ca(uint64_t a){return a;}
 int nvn_dpool_base(const void *p,int t){(void)p;(void)t;return 0;}
 const prog_t *nvn_prog_snap_get(uint64_t s,uint8_t k[6][8],uint8_t *o,uint8_t t[6]){(void)s;(void)k;(void)o;(void)t;return NULL;}
@@ -140,6 +141,7 @@ static const struct ui2f_case ui2f_cases[] = {
     {"instanced-ui2f-divisor-2", -1, 0, 0, 2, NVN_FORMAT_R32_UI2F, 0, NULL},
     {"instanced-i2f-divisor-1", -1, 0, 0, 1, NVN_FORMAT_R32_I2F, 0, NULL},
     {"u16-indexed-instanced-two-decoded-streams", 1, 2, 0, 2, NVN_FORMAT_R32_UI2F, 0, NULL},
+    {"u16-indexed-instanced-mirror-snapshot", 1, -2, 0, 2, NVN_FORMAT_R32_UI2F, 0, NULL},
     {"gpu-written-index", 1, 2, 0xffff, 0, NVN_FORMAT_RG32_I2F, UI2F_INDEX, "vertex_cpu_decode_index_gpu_pending"},
     {"gpu-written-index-alias", 1, 2, 0xffff, 0, NVN_FORMAT_RG32_I2F, UI2F_ALIAS_INDEX, "vertex_cpu_decode_index_gpu_pending"},
     {"split-index-alias", 1, 2, 0xffff, 0, NVN_FORMAT_RG32_I2F, UI2F_SPLIT_INDEX, "vertex_cpu_decode_index_range"},
@@ -155,6 +157,7 @@ static void run_ui2f_case(struct s2a_vk_device *dev, const char *dir, const stru
     const int indexed = tc->index_type >= 0;
     const int instanced = tc->divisor != 0;
     const int direct = !indexed && !instanced;
+    const int mixed = indexed && instanced && tc->base_vertex < 0;
     const size_t isz = indexed ? (size_t)1 << tc->index_type : 0;
     const int forbidden_page = tc->negative == UI2F_INDEX_UNREADABLE || tc->negative == UI2F_VERTEX_UNREADABLE;
     uint8_t *indices = guest + (tc->negative == UI2F_INDEX_UNREADABLE ? 4096 : 512);
@@ -184,7 +187,7 @@ static void run_ui2f_case(struct s2a_vk_device *dev, const char *dir, const stru
     nvn_unimpl_reset();
     rp_S.nattr = 4;
     rp_S.nstream = 2;
-    rp_S.attr[0].fmt = indexed || direct ? NVN_FORMAT_RG32_I2F : NVN_FORMAT_RG32F;
+    rp_S.attr[0].fmt = direct || (indexed && !mixed) ? NVN_FORMAT_RG32_I2F : NVN_FORMAT_RG32F;
     rp_S.attr[3].fmt = instanced ? tc->format : NVN_FORMAT_R32F;
     rp_S.attr[3].stream = 1;
     rp_S.stream[0].stride = 8;
@@ -204,9 +207,13 @@ static void run_ui2f_case(struct s2a_vk_device *dev, const char *dir, const stru
         static const int32_t strips[8][2] = {
             {-2,-2}, {-2,2}, {-1,-2}, {-1,2}, {1,-2}, {1,2}, {2,-2}, {2,2}
         };
-        static const int32_t quad[4][2] = {{-1,-1}, {-1,1}, {1,-1}, {1,1}};
-        if (instanced) memcpy(positions + 3 * 8, quad, sizeof quad);
-        else memcpy(positions + 3 * 8, strips, sizeof strips);
+        if (mixed) {
+            static const float quad[4][2] = {{-1,-1}, {-1,1}, {1,-1}, {1,1}};
+            memcpy(positions + 3 * 8, quad, sizeof quad);
+        } else if (instanced) {
+            static const int32_t quad[4][2] = {{-1,-1}, {-1,1}, {1,-1}, {1,1}};
+            memcpy(positions + 3 * 8, quad, sizeof quad);
+        } else memcpy(positions + 3 * 8, strips, sizeof strips);
         for (unsigned i = 0; i < 9; i++) {
             const uint32_t raw = i == 4 ? tc->restart : 3 + i - (i > 4) - (tc->base_vertex < -2 ? -2 : tc->base_vertex);
             memcpy(indices + i * isz, &raw, isz);
@@ -245,6 +252,10 @@ static void run_ui2f_case(struct s2a_vk_device *dev, const char *dir, const stru
         nvn_gpu_fill_buf(active, mirror, offset, 4, 0);
         REQUIRE(rp_buf_gpu_write_note(write_addr, 4, &key));
     }
+    nvn_gpu_buf snapshot_mirror = NULL;
+    uint64_t mirror_offset = 0;
+    if (mixed) REQUIRE(rp_buf_resolve(active, (uintptr_t)positions, rp_S.vbuf[0].size,
+                                      &snapshot_mirror, &mirror_offset));
     pass(active, 1);
     rp_pass_flush(active);
     if (forbidden_page) REQUIRE(mprotect(guest + 4096, 4096, PROT_NONE) == 0);
@@ -255,7 +266,24 @@ static void run_ui2f_case(struct s2a_vk_device *dev, const char *dir, const stru
                           .base_vertex = tc->base_vertex,
                           .ibuf = (uintptr_t)(tc->negative == UI2F_INDEX_RANGE ? guest + sizeof guest - isz :
                                               alias ? guest + 1024 : indices)};
+    memset(&last_draw, 0, sizeof last_draw);
     rp_draw(active, indexed ? NULL : &dr, indexed ? &di : NULL, NULL);
+    int snapshot_reach = 1;
+    if (snapshot_mirror) {
+        // The CPU-decoded instance stream forces an index snapshot. The ordinary position
+        // stream must retain vertices 3..6 and allow a same-page write to vertex 2.
+        const uint8_t poison[8] = {0x53};
+        uint64_t bytes = sizeof poison;
+        const nvn_gpu_upload_route gap =
+            nvn_gpu_buf_mirror_upload(snapshot_mirror, mirror_offset + 16, poison, &bytes, 0);
+        snapshot_reach = gap == NVN_GPU_UPLOAD_DIRECT && bytes == sizeof poison &&
+                         nvn_gpu_buf_cpu(snapshot_mirror)[mirror_offset + 16] == 0x53;
+        bytes = sizeof poison;
+        const nvn_gpu_upload_route hit =
+            nvn_gpu_buf_mirror_upload(snapshot_mirror, mirror_offset + 24, poison, &bytes, 0);
+        snapshot_reach = snapshot_reach && hit == NVN_GPU_UPLOAD_MAIN && bytes == sizeof poison &&
+                         !memcmp(nvn_gpu_buf_cpu(snapshot_mirror) + mirror_offset + 24, positions + 24, 8);
+    }
     if (forbidden_page) REQUIRE(mprotect(guest + 4096, 4096, PROT_READ | PROT_WRITE) == 0);
     rp_pass_flush(active);
     nvn_gpu_copy_tex_buf(active, tex, 0, 0, NULL, rb, 0, 64 * 4, 64 * 64 * 4);
@@ -276,6 +304,14 @@ static void run_ui2f_case(struct s2a_vk_device *dev, const char *dir, const stru
     const uint64_t named = tc->reason ? nvn_unimpl_count("draw", tc->reason) : 0;
     printf("UI2F dq=%d %s draws=%llu skips=%llu named=%llu bad_pixels=%u/4096\n",
            dq, tc->name, (unsigned long long)draws, (unsigned long long)skips, (unsigned long long)named, bad);
+    if (indexed && !tc->reason) {
+        REQUIRE(last_draw.ibuf && last_draw.itype == 2 && last_draw.vertex_range_known &&
+                last_draw.vertex_min == 3 && last_draw.vertex_max == (instanced ? 6u : 10u));
+        if (mixed) {
+            REQUIRE(last_draw.ibuf != snapshot_mirror && snapshot_reach && !bad);
+            printf("UI2F dq=%d snapshot vertices=3..6 disjoint=DIRECT overlap=MAIN pixels=4096\n", dq);
+        }
+    } else REQUIRE(!last_draw.vertex_range_known);
     failures += bad || draws != (tc->reason == NULL) || skips != (tc->reason != NULL) ||
                 named != (tc->reason != NULL) || nvn_unimpl_kinds() != (tc->reason != NULL);
 

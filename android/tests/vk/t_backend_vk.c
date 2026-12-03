@@ -11244,8 +11244,6 @@ static void gpu_deswizzle_matrix(void) {
 #include "t_clear_capacity.inc"
 
 #ifdef S2A_LAND_READBACK_TEST
-void nvn_gpu_vk_test_land_mode(int on);
-uint64_t nvn_gpu_vk_test_land_eligible_bytes(nvn_gpu_cmd c);
 void nvn_gpu_vk_test_land_gate(VkResult (*gate)(uint64_t));
 static atomic_int land_gate_release;
 static int land_force_failure;
@@ -11272,11 +11270,11 @@ static void land_done(void *user, const nvn_gpu_done *done) {
     atomic_store(&result->called, 1);
 }
 
-static void test_land_readback(int fail_invalidate, int automatic) {
+static void test_land_readback(int fail_invalidate, int use_default) {
     memset(&g_desc, 0, sizeof g_desc);
     g_desc.host_device = &g_dev;
     g_desc.app_label = "land-readback";
-    g_land_test_on = automatic ? -1 : 1;
+    g_land_test_on = use_default ? -1 : 1;
     if (!open_backend()) {
         g_land_test_on = -1;
         return;
@@ -11284,26 +11282,7 @@ static void test_land_readback(int fail_invalidate, int automatic) {
     nvn_gpu_err err = {0};
     nvn_gpu_buf mirror = make_buf(128, NVN_GPU_MEM_SHARED, NULL);
     struct land_result a_result = {0}, b_result = {0};
-    int enabled = nvn_gpu_readback_enabled();
-    if (automatic) {
-        CHECK(!enabled, "auto starts with forced path disabled");
-        // Force an eligible candidate even on a software ICD with only cached mappings.
-        nvn_gpu_vk_test_land_gate(land_wait_for_later_gpu);
-        nvn_gpu_cmd r0 = begin_cmd();
-        nvn_gpu_readback_span probe = {.src = mirror, .offset = 5, .bytes = 19, .readback_offset = UINT64_MAX};
-        CHECK(nvn_gpu_readback_cmd_enabled(r0), "auto R0 must collect candidate ranges");
-        CHECK(nvn_gpu_readback_record(r0, &probe, 1) == 0 &&
-              nvn_gpu_vk_test_land_eligible_bytes(r0) == 19,
-              "auto R0 must observe 19 eligible bytes without recording a copy");
-        nvn_gpu_vk_test_land_mode(1);
-        probe.bytes = 37;
-        CHECK(nvn_gpu_readback_record(r0, &probe, 1) == 0 &&
-              nvn_gpu_vk_test_land_eligible_bytes(r0) == 37,
-              "open R0 must still observe 37 eligible bytes without staging after a switch to R1");
-        nvn_gpu_cmd_abort(r0);
-        nvn_gpu_vk_test_land_gate(NULL);
-        enabled=1;
-    }
+    const int enabled = nvn_gpu_readback_enabled();
     CHECK(enabled, "land: no cached readback capability on test ICD");
     if (mirror && enabled) {
         CHECK(OK(nvn_gpu_cmd_commit(begin_cmd(), 1, on_done, NULL, &err)), "land: F-1 submit %s", err.why);
@@ -11317,14 +11296,12 @@ static void test_land_readback(int fail_invalidate, int automatic) {
         land_force_failure = fail_invalidate;
         atomic_store(&land_gate_release, 0);
         nvn_gpu_vk_test_land_gate(land_wait_for_later_gpu);
-        if (automatic) nvn_gpu_vk_test_land_mode(0);
         CHECK(nvn_gpu_readback_record(a, spans, 2) == 56 &&
               spans[0].readback_offset == 0 && spans[1].readback_offset == 37,
               "land: packed copy plan must preserve both source ranges");
         CHECK(OK(nvn_gpu_cmd_commit(a, 2, land_done, &a_result, &err)), "land: A submit %s", err.why);
 
         nvn_gpu_cmd b = begin_cmd();
-        if (automatic) CHECK(!nvn_gpu_readback_record(b, spans, 2), "new R0 segment must use mirror");
         nvn_gpu_fill_buf(b, mirror, 0, 128, 0x22222222u);
         CHECK(OK(nvn_gpu_cmd_commit(b, 3, land_done, &b_result, &err)), "land: B submit %s", err.why);
         // A 的 CPU 完成线程仍堵在 gate。直接排队一个 Vulkan 栅栏，证明 B 的真实 GPU 工作已经结束。
@@ -11368,19 +11345,85 @@ static void test_land_readback(int fail_invalidate, int automatic) {
     g_land_test_on = -1;
 }
 
-static void test_land_explicit_off(void) {
+enum { LAND_PAGE = 4096, LAND_BITMAP_BYTES = 256 * 1024 };
+struct land_direct_result {
+    const uint8_t *mirror;
+    int sparse;
+    uint32_t guest[2 * LAND_PAGE / sizeof(uint32_t)];
+};
+
+static void land_direct_done(void *user, const nvn_gpu_done *done) {
+    struct land_direct_result *r = user;
+    if (done->status != NVN_GPU_DONE_OK || done->readback || done->readback_bytes ||
+        done->nreadback_masks != 1 || !done->readback_masks[0].bits) return;
+    const nvn_gpu_readback_mask *mask = &done->readback_masks[0];
+    uint64_t cursor = 0, start, end;
+    if (!nvn_gpu_readback_next(mask, LAND_BITMAP_BYTES, &cursor, &start, &end) ||
+        start != 0 || end != LAND_PAGE) return;
+    memcpy(r->guest, r->mirror, LAND_PAGE);
+    r->sparse = !nvn_gpu_readback_next(mask, LAND_BITMAP_BYTES, &cursor, &start, &end);
+}
+
+static void test_land_explicit_off(const char *dir) {
     memset(&g_desc, 0, sizeof g_desc);
     g_desc.host_device = &g_dev;
     g_desc.app_label = "land-explicit-off";
     g_land_test_on = 0;
     if (open_backend()) {
+        // A cached/coherent software mapping would otherwise bypass staging even in mode 1.
+        nvn_gpu_vk_test_land_gate(land_wait_for_later_gpu);
+        nvn_gpu_err err = {0};
         nvn_gpu_cmd c = begin_cmd();
         CHECK(!nvn_gpu_readback_enabled() && !nvn_gpu_readback_cmd_enabled(c),
-              "land: explicit 0 must disable forced and auto readback");
-        nvn_gpu_cmd_abort(c);
-        nvn_gpu_err err = {0};
+              "land: explicit 0 disables staging; an empty segment needs no readback plan");
+        char path[512];
+        snprintf(path, sizeof path, "%s/comp.comp.spv", dir);
+        size_t size = 0;
+        void *blob = read_file(path, &size);
+        const nvn_gpu_layout_ent entry = {.cls = NVN_GPU_RES_SSBO, .access = NVN_GPU_ACC_W,
+                                          .count = 1, .stages = 1u << NVN_GPU_SH_CS};
+        const nvn_gpu_layout layout = {.ent = &entry, .nent = 1};
+        const nvn_gpu_shader_src src = {.stage = NVN_GPU_SH_CS, .kind = NVN_GPU_BLOB_SPIRV, .entry = "main",
+                                        .blob = blob, .bytes = size, .layout = &layout};
+        nvn_gpu_shader shader = NULL;
+        CHECK(blob && OK(nvn_gpu_shader_load(&src, &shader, &err)), "land: direct bitmap shader %s", err.why);
+        free(blob);
+        nvn_gpu_pipe pipe = NULL;
+        const nvn_gpu_stage_desc stage = {.sh = shader};
+        CHECK(shader && OK(nvn_gpu_cpipe_get(&stage, NVN_GPU_PIPE_SYNC, &pipe, &err)), "land: direct bitmap pipeline %s", err.why);
+        nvn_gpu_buf mirror = make_buf(LAND_BITMAP_BYTES, NVN_GPU_MEM_SHARED, NULL);
+        CHECK(mirror && nvn_gpu_buf_mirror_track(mirror, NULL, NULL), "land: track the direct bitmap mirror");
+        struct land_direct_result result = {0};
+        if (pipe && mirror) {
+            uint8_t *mapped = buf_cpu(mirror);
+            memset(mapped, 0x11, LAND_BITMAP_BYTES);
+            result.mirror = mapped;
+            memset(result.guest, 0x53, sizeof result.guest);
+            const nvn_gpu_binding binding = {.cls = NVN_GPU_RES_SSBO,
+                .u.b = {.buf = mirror, .len = LAND_BITMAP_BYTES, .land_bytes = LAND_BITMAP_BYTES}};
+            nvn_gpu_set_pipe(c, pipe);
+            nvn_gpu_bind(c, NVN_GPU_SH_CS, &binding, 1);
+            nvn_gpu_dispatch(c, pipe, 4, 1, 1, NULL, 0);
+            CHECK(nvn_gpu_readback_cmd_enabled(c), "land: explicit 0 must still plan a complete bitmap");
+            nvn_gpu_readback_span span = {.src = mirror, .bytes = LAND_BITMAP_BYTES,
+                                          .readback_offset = UINT64_MAX, .compute_writes_only = 1};
+            CHECK(nvn_gpu_readback_record(c, &span, 1) == 0 && span.readback_offset == UINT64_MAX,
+                  "land: bitmap under explicit 0 must read from the source mirror");
+            CHECK(OK(nvn_gpu_cmd_commit(c, 1, land_direct_done, &result, &err)), "land: direct bitmap submit %s", err.why);
+            CHECK(OK(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &err)), "land: direct bitmap wait %s", err.why);
+            uint32_t expected[sizeof result.guest / sizeof(uint32_t)];
+            memset(expected, 0x53, sizeof expected);
+            memset(expected, 0x11, LAND_PAGE);
+            for (unsigned i = 0; i < 64; i++) expected[i] = i + 1;
+            const int matched = result.sparse && !memcmp(result.guest, expected, sizeof expected);
+            CHECK(matched, "land: bitmap must land exactly one source page and preserve clean guest bytes");
+            if (matched) puts("LAND_READBACK explicit 0: one dirty page landed, clean guest page preserved, no staging");
+        } else nvn_gpu_cmd_abort(c);
+        if (mirror) nvn_gpu_buf_release(mirror, NULL, NULL);
+        if (shader) nvn_gpu_shader_release(shader);
         CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "land: explicit 0 close %s", err.why);
     }
+    nvn_gpu_vk_test_land_gate(NULL);
     g_land_test_on = -1;
 }
 #endif
@@ -11443,7 +11486,7 @@ int main(int argc, char **argv) {
         test_land_readback(1,0);
         test_land_readback(0,1);
         test_land_readback(1,1);
-        test_land_explicit_off();
+        test_land_explicit_off(argv[1]);
         printf("LAND_READBACK valid and invalidated paths: failures=%d\n", g_fail);
         s2a_vk_device_destroy(&g_dev, 1);
         return g_fail ? 1 : 0;
@@ -12078,7 +12121,7 @@ int main(int argc, char **argv) {
     test_land_readback(1,0);
     test_land_readback(0,1);
     test_land_readback(1,1);
-    test_land_explicit_off();
+    test_land_explicit_off(argv[1]);
 #endif
     // C201：整套用例都在 nvk_fbdrop=2（自检档）下跑，视图销毁走快路之后每次再全表扫一遍；反查表漏记过的帧缓冲会在这里留下残留计数。
     CHECK(nvn_vk_dbg_view_stat(3) == 0, "C201 整套用例在自检档下跑完：视图销毁后帧缓冲缓存里扫到的残留期望 0 → %llu", (unsigned long long)nvn_vk_dbg_view_stat(3));

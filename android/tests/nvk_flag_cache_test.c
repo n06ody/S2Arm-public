@@ -31,6 +31,9 @@ int main(void) {
           fc_value("nvk_buf_range_owner", "1") == 1 &&
           fc_value("nvk_buf_range_owner", "00") == 1 &&
           fc_value("nvk_buf_range_owner", "invalid") == 1, "mirror owner only accepts literal 0 as off");
+    CHECK(fc_value("nvk_land_readback", "0") == 0 &&
+          fc_value("nvk_land_readback", "1") == 1 &&
+          fc_value("nvk_land_readback", "auto") == 1, "readback only selects a fixed mode");
     const char *adaptive[] = {"nvk_tex_byte_equal", "nvk_pass_area"};
     for (unsigned i = 0; i < sizeof adaptive / sizeof adaptive[0]; i++) {
         const char *name = adaptive[i];

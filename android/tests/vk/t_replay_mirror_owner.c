@@ -66,11 +66,201 @@ static void failed_done(void *user, const nvn_gpu_done *d) {
 }
 
 extern void nvn_gpu_vk_test_set_fault(int mode);
+extern void nvn_gpu_vk_test_land_gate(VkResult (*gate)(uint64_t));
 
-int main(void) {
+static nvn_gpu_shader load_graphics_shader(const char *path, nvn_gpu_stage stage) {
+    FILE *f = fopen(path, "rb");
+    REQUIRE(f && !fseek(f, 0, SEEK_END));
+    const long bytes = ftell(f);
+    REQUIRE(bytes > 0);
+    rewind(f);
+    void *blob = malloc((size_t)bytes);
+    REQUIRE(blob && fread(blob, 1, (size_t)bytes, f) == (size_t)bytes);
+    fclose(f);
+    const nvn_gpu_layout layout = {0};
+    const nvn_gpu_shader_src desc = {.kind = NVN_GPU_BLOB_SPIRV, .stage = stage, .entry = "main",
+                                    .blob = blob, .bytes = (size_t)bytes, .layout = &layout};
+    nvn_gpu_shader shader = NULL;
+    GPU(nvn_gpu_shader_load(&desc, &shader, &err));
+    free(blob);
+    return shader;
+}
+
+enum fetch_arm { FETCH_DIRECT, FETCH_INDEXED, FETCH_INSTANCE, FETCH_ZERO, FETCH_INDIRECT };
+static void run_vertex_fetch(const struct s2a_vk_device *dev, const char *vert, const char *frag, enum fetch_arm arm) {
+    const nvn_gpu_open_desc open = {.host_device = (void *)dev};
+    GPU(nvn_gpu_open(&open, &err));
+    const int indexed = arm == FETCH_INDEXED, shifted = arm == FETCH_INSTANCE || arm == FETCH_ZERO;
+    const float vertices[8][4] = {
+        [4] = {-1, -1, 0, 1}, [5] = {3, -1, 0, 1}, [6] = {-1, 3, 0, 1},
+    };
+    uint8_t contents[sizeof vertices];
+    memcpy(contents, vertices, sizeof contents);
+    if (indexed) {
+        const uint16_t indices[] = {7, 8, 9};
+        memcpy(contents + 112, indices, sizeof indices);
+    }
+    if (shifted) {
+        float shifts[8][4] = {{0}};
+        const unsigned first = arm == FETCH_ZERO ? 0 : 3, last = arm == FETCH_ZERO ? 0 : 4;
+        for (unsigned i = 0; i < 8; ++i) if (i < first || i > last) shifts[i][0] = 100.0f;
+        memcpy(contents, shifts, sizeof shifts);
+    }
+    nvn_gpu_buf mirror, rb, positions = NULL, indirect = NULL;
+    GPU(nvn_gpu_buf_create(sizeof contents, NVN_GPU_MEM_SHARED, contents, &mirror, &err));
+    REQUIRE(nvn_gpu_buf_mirror_track(mirror, NULL, NULL));
+    if (shifted) GPU(nvn_gpu_buf_create(sizeof vertices, NVN_GPU_MEM_SHARED, vertices, &positions, &err));
+    if (arm == FETCH_ZERO || arm == FETCH_INDIRECT) {
+        const VkDrawIndirectCommand cmd = {.vertexCount = 3, .instanceCount = 1, .firstVertex = 4};
+        GPU(nvn_gpu_buf_create(sizeof cmd, NVN_GPU_MEM_SHARED, &cmd, &indirect, &err));
+    }
+    GPU(nvn_gpu_buf_create(64, NVN_GPU_MEM_SHARED, NULL, &rb, &err));
+    const nvn_gpu_tex_desc image = {.d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8,
+                                        .width = 4, .height = 4, .depth = 1, .levels = 1},
+                                   .usage = NVN_GPU_TEX_RENDER};
+    nvn_gpu_tex tex;
+    nvn_gpu_view view;
+    GPU(nvn_gpu_tex_create(&image, &tex, &err));
+    GPU(nvn_gpu_view_create(tex, NULL, &view, &err));
+    nvn_gpu_shader vs = load_graphics_shader(vert, NVN_GPU_SH_VS);
+    nvn_gpu_shader fs = load_graphics_shader(frag, NVN_GPU_SH_FS);
+    nvn_gpu_pipe_desc pipe_desc = {.cfmt = {NVN_FORMAT_RGBA8}, .samples = 1,
+                                  .prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .origin_ll = 1};
+    pipe_desc.st[NVN_GPU_SH_VS].sh = vs;
+    pipe_desc.st[NVN_GPU_SH_FS].sh = fs;
+    pipe_desc.attr[0].fmt = NVN_FORMAT_RGBA32F;
+    pipe_desc.stream[0].stride = sizeof vertices[0];
+    if (shifted) {
+        if (arm == FETCH_INSTANCE) REQUIRE(dev->vertex_divisor_enabled);
+        pipe_desc.attr[1].fmt = NVN_FORMAT_RGBA32F;
+        pipe_desc.attr[1].stream = 1;
+        pipe_desc.stream[1].stride = arm == FETCH_ZERO ? 0 : sizeof vertices[0];
+        pipe_desc.stream[1].divisor = arm == FETCH_ZERO ? 1 : 2;
+    }
+    pipe_desc.chmask.mask = 0xf;
+    pipe_desc.poly.mode = NVN_POLYGON_MODE_FILL;
+    pipe_desc.color.logic_op = 3;
+    nvn_gpu_pipe pipe;
+    GPU(nvn_gpu_pipe_get(&pipe_desc, NVN_GPU_PIPE_SYNC, &pipe, &err));
+    nvn_gpu_cmd c;
+    GPU(nvn_gpu_cmd_begin(NULL, &c, &err));
+    nvn_gpu_set_vbuf(c, 1, mirror, 0);  // inactive in the direct and indexed arms
+    const nvn_gpu_pass_desc pass = {.ncolor = 1, .w = 4, .h = 4, .layers = 1,
+                                   .color = {{.view = view, .load = NVN_GPU_LOAD_CLEAR,
+                                              .store = NVN_GPU_STORE_STORE}}};
+    const nvn_gpu_dyn dyn = {.origin_ll = 1, .nvp = 1, .has_sc = 1,
+                             .vp = {{0, 0, 4, 4, 0, 1}}, .sc = {0, 0, 4, 4}};
+    const nvn_gpu_draw_args draw = {
+        .prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .first = indexed || indirect ? 0 : 4, .count = 3,
+        .instances = arm == FETCH_INSTANCE ? 3 : 1, .base_instance = arm == FETCH_INSTANCE ? 3 : 0,
+        .ibuf = indexed ? mirror : NULL, .ioff = 112, .itype = 1, .base_vertex = -3,
+        .vertex_min = 4, .vertex_max = 6, .vertex_range_known = (uint8_t)indexed,
+        .ind = indirect,
+    };
+    nvn_gpu_pass_begin(c, &pass);
+    nvn_gpu_set_pipe(c, pipe);
+    nvn_gpu_set_dyn(c, &dyn);
+    nvn_gpu_set_vbuf(c, 0, positions ? positions : mirror, 0);
+    nvn_gpu_draw(c, &draw);
+    nvn_gpu_pass_end(c);
+    nvn_gpu_copy_tex_buf(c, tex, 0, 0, NULL, rb, 0, 16, 64);
+    const uint8_t poison[16] = {0x53};
+    const unsigned live = arm == FETCH_INSTANCE ? 48 : arm == FETCH_ZERO ? 0 : 64;
+    const unsigned gap = arm == FETCH_ZERO ? 16 : live - 16;
+    uint64_t bytes = sizeof poison;
+    const nvn_gpu_upload_route disjoint = nvn_gpu_buf_mirror_upload(mirror, gap, poison, &bytes, 0);
+    REQUIRE(bytes == sizeof poison);
+    const uint8_t outside = nvn_gpu_buf_cpu(mirror)[gap];
+    bytes = sizeof poison;
+    REQUIRE(nvn_gpu_buf_mirror_upload(mirror, live, poison, &bytes, 0) == NVN_GPU_UPLOAD_MAIN);
+    REQUIRE(bytes == sizeof poison && !memcmp(nvn_gpu_buf_cpu(mirror) + live, contents + live, sizeof poison));
+    if (indexed) {
+        bytes = 2;
+        REQUIRE(nvn_gpu_buf_mirror_upload(mirror, 116, poison, &bytes, 0) == NVN_GPU_UPLOAD_MAIN);
+        REQUIRE(nvn_gpu_buf_cpu(mirror)[116] == contents[116]);
+        bytes = 2;
+        REQUIRE(nvn_gpu_buf_mirror_upload(mirror, 118, poison, &bytes, 0) == NVN_GPU_UPLOAD_DIRECT);
+    }
+    GPU(nvn_gpu_cmd_commit(c, 1, done, NULL, &err));
+    GPU(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &err));
+    const uint8_t green[4] = {0, 255, 0, 255};
+    const uint8_t *pixels = nvn_gpu_buf_cpu(rb);
+    for (unsigned i = 0; i < 16; ++i) REQUIRE(!memcmp(pixels + 4 * i, green, sizeof green));
+    if (arm == FETCH_DIRECT) {
+        // 预热配方的五位流号可以编码 16。合法上界仍应建成管线。
+        pipe_desc.attr[0].stream = 15;
+        pipe_desc.stream[15].stride = sizeof vertices[0];
+        GPU(nvn_gpu_pipe_get(&pipe_desc, NVN_GPU_PIPE_SYNC, &pipe, &err));
+        REQUIRE(pipe);
+        pipe_desc.attr[0].stream = 16;
+        REQUIRE(nvn_gpu_pipe_get(&pipe_desc, NVN_GPU_PIPE_SYNC, &pipe, &err).code == NVN_GPU_E_ARG &&
+                !pipe && strstr(err.why, "顶点流 16 越界"));
+        puts("RESULT: PASS（五位流号 16 返回 E_ARG，流 15 正常建管线）");
+    }
+    if (arm == FETCH_INDIRECT) {
+        REQUIRE(disjoint == NVN_GPU_UPLOAD_MAIN && outside == contents[gap] &&
+                "unknown indirect vertex fetches must protect the backing");
+    } else {
+        REQUIRE(disjoint == NVN_GPU_UPLOAD_DIRECT && outside == 0x53 &&
+                "draw must only protect active vertex fetches");
+    }
+    nvn_gpu_buf_release(mirror, NULL, NULL);
+    nvn_gpu_buf_release(rb, NULL, NULL);
+    nvn_gpu_buf_release(positions, NULL, NULL);
+    nvn_gpu_buf_release(indirect, NULL, NULL);
+    nvn_gpu_view_release(view);
+    nvn_gpu_tex_release(tex);
+    nvn_gpu_shader_release(vs);
+    nvn_gpu_shader_release(fs);
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
+    static const char *const names[] = {
+        "直接顶点", "负 baseVertex 索引", "实例除数与非零 firstInstance", "间接零步长", "间接范围未知",
+    };
+    printf("RESULT: PASS（%s实际绘制 16 个绿像素，保住消费区间内的字节）\n", names[arm]);
+}
+
+static VkResult allow_staging(uint64_t signal) { return VK_SUCCESS; }
+
+static void readback_done(void *user, const nvn_gpu_done *d) {
+    const uint64_t off = *(const uint64_t *)user;
+    REQUIRE(d->status == NVN_GPU_DONE_OK && d->readback && d->readback_bytes == 16 && off == 0);
+    for (unsigned i = 0; i < 16; ++i) REQUIRE(d->readback[off + i] == 0x67);
+}
+
+static void run_land_policy(const struct s2a_vk_device *dev) {
+    const nvn_gpu_open_desc open = {.host_device = (void *)dev};
+    GPU(nvn_gpu_open(&open, &err));
+    nvn_gpu_vk_test_land_gate(allow_staging);  // lavapipe may expose only cached visible mappings
+    nvn_gpu_buf mirror;
+    GPU(nvn_gpu_buf_create(64, NVN_GPU_MEM_SHARED, NULL, &mirror, &err));
+    nvn_gpu_cmd c;
+    GPU(nvn_gpu_cmd_begin(NULL, &c, &err));
+    nvn_gpu_fill_buf(c, mirror, 8, 16, UINT32_C(0x67676767));
+    nvn_gpu_readback_span span = {.src = mirror, .offset = 8, .bytes = 16, .readback_offset = UINT64_MAX};
+    REQUIRE(nvn_gpu_readback_record(c, &span, 1) == 16 &&
+            "the first eligible segment must record readback without a frame-window trial");
+    GPU(nvn_gpu_cmd_commit(c, 1, readback_done, &span.readback_offset, &err));
+    GPU(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &err));
+    nvn_gpu_buf_release(mirror, NULL, NULL);
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
+    printf("RESULT: PASS（首段即暂存，栅栏完成前回调见到 16 个正确字节）\n");
+}
+
+int main(int argc, char **argv) {
     struct s2a_vk_device dev;
     char why[256];
     REQUIRE(!s2a_vk_device_create(&dev, why, sizeof why));
+    if (argc > 1) {
+        if (argc == 4 && !strcmp(argv[1], "vertex")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_DIRECT);
+        else if (argc == 4 && !strcmp(argv[1], "indexed")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_INDEXED);
+        else if (argc == 4 && !strcmp(argv[1], "instance")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_INSTANCE);
+        else if (argc == 4 && !strcmp(argv[1], "zero")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_ZERO);
+        else if (argc == 4 && !strcmp(argv[1], "indirect")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_INDIRECT);
+        else if (argc == 2 && !strcmp(argv[1], "land")) run_land_policy(&dev);
+        else REQUIRE(!"unknown test arm");
+        REQUIRE(!s2a_vk_device_destroy(&dev, 1));
+        return 0;
+    }
     REQUIRE(dev.timeline_semaphore_enabled);
     const PFN_vkSignalSemaphoreKHR signal_semaphore =
         (PFN_vkSignalSemaphoreKHR)vkGetDeviceProcAddr(dev.device, "vkSignalSemaphoreKHR");

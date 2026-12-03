@@ -14,12 +14,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-// The three adaptive switches accept the named auto mode.
+// These adaptive switches accept the named auto mode.
 static inline int fc_value(const char *name, const char *value) {
     if (!strcmp(name, "nvk_buf_range_owner")) return strcmp(value, "0") != 0;
-    if (!strcmp(value, "auto") && (!strcmp(name, "nvk_land_readback") ||
-        !strcmp(name, "nvk_tex_byte_equal") || !strcmp(name, "nvk_pass_area"))) return 2;
-    if (!strcmp(name, "nvk_land_readback")) return atoi(value) == 1;
+    if (!strcmp(value, "auto") && (!strcmp(name, "nvk_tex_byte_equal") || !strcmp(name, "nvk_pass_area"))) return 2;
+    if (!strcmp(name, "nvk_land_readback")) return strcmp(value, "0") != 0;
     return atoi(value);
 }
 
