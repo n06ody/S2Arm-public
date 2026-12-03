@@ -502,6 +502,15 @@ int rp_pipe_fail_class(unsigned c, const char **reason, uint64_t *fails, uint64_
     return 1;
 }
 
+static struct rp_gfx_pipe_wait_activity g_pipe_wait[RP_GFX_PIPE_WAIT_RESULTS];
+
+void rp_gfx_pipe_wait_activity(struct rp_gfx_pipe_wait_activity out[RP_GFX_PIPE_WAIT_RESULTS]) {
+    for (unsigned i = 0; i < RP_GFX_PIPE_WAIT_RESULTS; i++) {
+        out[i].calls = __atomic_load_n(&g_pipe_wait[i].calls, __ATOMIC_ACQUIRE);
+        out[i].wall_ns = __atomic_load_n(&g_pipe_wait[i].wall_ns, __ATOMIC_RELAXED);
+    }
+}
+
 // 首用取管线：kick→PENDING 时按 iOS pso_pend_take 的判定限时等/跳；可安全丢才跳，否则按 unsafe 上限等一次后标 stuck。
 // 返回 rc；*skip 非 0 = 本笔要跳过（此时 *out 为 NULL）。NONE/FAILED/ABSENT 都回退现场 SYNC 建。
 static nvn_gpu_rc rp_draw_pipe_async(const nvn_gpu_pipe_desc *pd, const p_set_rt *rt, nvn_gpu_pipe *out, nvn_gpu_err *err, int *skip) {
@@ -534,6 +543,10 @@ static nvn_gpu_rc rp_draw_pipe_async(const nvn_gpu_pipe_desc *pd, const p_set_rt
         uint64_t t0 = rp_fu_now();
         w = nvn_vk_pipe_demand_wait(pd, ident, slice, out, err ? err->why : NULL, err ? sizeof err->why : 0);
         uint64_t waited = rp_fu_now() - t0;
+        if ((unsigned)w < RP_GFX_PIPE_WAIT_RESULTS) {
+            __atomic_fetch_add(&g_pipe_wait[w].wall_ns, waited, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_pipe_wait[w].calls, 1, __ATOMIC_RELEASE);
+        }
         if (may_skip) s2a_fu_budget_spend(&g_fu_budget, frame, waited);
     } while (w == 1 && !v.wait_ms);
     if (w == 0) return rp_fu_ok();

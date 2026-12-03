@@ -18,6 +18,7 @@
 #include "nvn_backend.h"
 #include "nvn_plat.h"
 #include "nvn_vk_pipe_demand.h"
+#include "nvn_vk_pipe_warm.h"
 #include "rp_shader.h"
 #include "vk_device.h"
 
@@ -576,6 +577,14 @@ int main(int argc, char **argv) {
     REQUIRE(check_solid(img1, 0, 255, 0, 255) == 0);
 
     const unsigned s1_probes = g_probe_calls, s1_misses = g_probe_misses, s1_hits = g_probe_hits;
+    struct nvk_gfx_pipe_activity activity[NVK_GFX_PIPE_SOURCES];
+    nvn_vk_gfx_pipe_activity(activity);
+    if (expect_probe_active) {
+        const struct nvk_gfx_pipe_activity *probe = &activity[NVK_GFX_PIPE_PROBE];
+        REQUIRE(probe->calls == 1 && probe->compile_required == 1 && probe->errors == 0 && probe->wall_ns > 0);
+        REQUIRE(probe->last_flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT);
+        REQUIRE(probe->last_vk_result == VK_PIPELINE_COMPILE_REQUIRED);
+    }
     nvn_vk_pipe_demand_stop();
     nvn_gpu_shader_release(vs1);
     nvn_gpu_shader_release(fs1);

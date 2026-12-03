@@ -186,7 +186,13 @@ static void c_first_frame_waits(void) {
     CASE_BEGIN(); session_begin();
     const int k = bg_entered(); gate_hold(k);
     struct rel r = {k, 60}; pthread_t t = release_after(&r);
+    struct rp_gfx_pipe_wait_activity before[RP_GFX_PIPE_WAIT_RESULTS], after[RP_GFX_PIPE_WAIT_RESULTS];
+    rp_gfx_pipe_wait_activity(before);
     const double ms = run_frame(1, F_CLEAR, TRI, 1);
+    rp_gfx_pipe_wait_activity(after);
+    CHECK(after[RP_GFX_PIPE_WAIT_READY].calls == before[RP_GFX_PIPE_WAIT_READY].calls + 1);
+    CHECK(after[RP_GFX_PIPE_WAIT_READY].wall_ns > before[RP_GFX_PIPE_WAIT_READY].wall_ns);
+    CHECK(after[RP_GFX_PIPE_WAIT_TIMEOUT].calls == before[RP_GFX_PIPE_WAIT_TIMEOUT].calls);
     pthread_join(t, NULL);
     CHECK(g_gdraws == 1 && g_bad_draw == 0);
     CHECK(ms >= 55);
