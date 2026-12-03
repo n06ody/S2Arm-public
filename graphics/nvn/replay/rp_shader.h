@@ -29,6 +29,17 @@ struct rp_tess_layout {
     nvn_gpu_layout_ent ent[RP_PROG_ENT_MAX];
     uint8_t dtt[RP_PROG_ENT_MAX], dcls[RP_PROG_ENT_MAX], difmt[RP_PROG_ENT_MAX];
 };
+enum rp_draw_layout_kind {
+    RP_DRAW_LAYOUT_MIRROR,
+    RP_DRAW_LAYOUT_CBUF,
+    RP_DRAW_LAYOUT_VIEW,
+    RP_DRAW_LAYOUT_KINDS
+};
+struct rp_draw_ent_mask { uint64_t word[2]; };
+_Static_assert(RP_PROG_ENT_MAX == 128, "draw layout mask covers exactly one stage");
+struct rp_draw_layout {
+    struct rp_draw_ent_mask stage[RP_PROG_STAGES][RP_DRAW_LAYOUT_KINDS];
+};
 struct rp_prog {
     nvn_gpu_shader sh[RP_PROG_STAGES];                        // 0 顶点 1 片元 2 几何 3 细分控制 4 细分求值
     nvn_gpu_layout_ent ent[RP_PROG_INLINE_STAGES][RP_PROG_ENT_MAX];  // 与交给后端装载的布局同一份：核心按 src_kind / src_reg 逐项绑定
@@ -37,14 +48,16 @@ struct rp_prog {
     uint8_t difmt[RP_PROG_INLINE_STAGES][RP_PROG_ENT_MAX];           // 存储图像声明的 SPIR-V Image Format（0 = Unknown；计算阶段与图形阶段的 imageBuffer 填，见 nvk_shader.c sampled_decl）
     uint8_t sampler_unused[RP_PROG_INLINE_STAGES][RP_PROG_ENT_MAX];   // 已从 SPIR-V 证明该组合描述符不读取采样器
     struct rp_tess_layout *tess;   // 仅有 TCS/TES 的程序持有两阶段的绑定表
+    const struct rp_draw_layout *draw_layout;   // 与程序同寿命；NULL 表示来源仅提供绑定表
     uint32_t nent[RP_PROG_STAGES];
     uint32_t support_bytes;                                   // NVN_RB_SUPPORT 那一项的缓冲长度
     uint32_t attr_mask;                                       // 顶点着色器实际读的属性位
     uint32_t color_out_mask;                                  // 片元着色器写了哪些输出分量：每个颜色目标 4 位（RGBA）。没有片元阶段 / 不知道 = 全 1
-    const uint8_t *c1[RP_PROG_STAGES]; uint32_t c1_len[RP_PROG_STAGES]; uint8_t c1_ok;   // NVN_RB_C1：着色器自带的常量段，整段（位 i = 阶段 i 有；长度至少 0x100，
-                                                              //   着色器按 vec4 下标可读到整段末尾——八方旅人调色 LUT 读到 2304 字节；iOS nvn_mtl.m c1_store 同样整段，专用缓冲 64 KB）
-                                                              //   存储至少有 c1_len 向上补齐到 16 字节那么长（补齐部分为 0），绑定按补齐后的长度
-    uint32_t spill_bytes;                                     // 计算：共享内存溢出缓冲每个线程组的字节数（NVN_RB_SPILL 项）；0 = 没有
+    const uint8_t *c1[RP_PROG_STAGES];                         // NVN_RB_C1：着色器自带的整段常量，着色器可读到末尾（同 iOS c1_store）
+    uint32_t c1_len[RP_PROG_STAGES];                           // 源长度至少 0x100，存储与绑定长度向上补齐到 16 字节，填充为 0
+    uint32_t spill_bytes;                                    // 计算：每个线程组的共享内存溢出长度（NVN_RB_SPILL），0 = 没有
+    uint32_t nusrc;                                          // usrc 中有效的句柄来源数
+    uint8_t c1_ok;                                           // 位 i = 阶段 i 有自带常量
     // 最终模块的存储副作用。两位均未设置表示未证明。
     uint8_t fu_readonly_stages, fu_storage_stages;
     uint8_t is_compute;                                       // 计算程序：只有 sh[0] / ent[0]，绑定取 NVN 阶段 5 的状态
@@ -54,7 +67,7 @@ struct rp_prog {
     uint8_t lib_bad;                                          // 这份程序身份已按绑定核对拒收：解析路径（含事实复用 / 结果合并）绕过它，下次取现编版
     uint8_t adv_blend;                                        // 片元自算颜色目标 0 的高级混合（布局里有 NVN_RB_FBC 目标快照）：管线对目标 0 不再混合（rp_draw.c）
     uint8_t layer_out;                                        // 顶点 / 几何阶段写渲染目标层号（BuiltIn Layer）：这笔按分层通道画，图元按层号落到附件对应层（iOS nvn_mtl.m layer_out → renderTargetArrayLength）
-    struct rp_usrc usrc[RP_PROG_USRC_MAX]; uint32_t nusrc;    // NVN_RB_TEXU / TBUFU 项的句柄来源（布局项 src_reg2 指向这里）
+    struct rp_usrc usrc[RP_PROG_USRC_MAX];    // NVN_RB_TEXU / TBUFU 项的句柄来源（布局项 src_reg2 指向这里）
     // 内容身份：S2AI1 v3 规范输入的 SHA-256，也就是来源缓存（g_progs）的键。管线配方与跨会话预热清单
     // 用它跨会话定位「同一份程序」；全 0 = 没有身份（失败项 / 还没算出来），这种程序不进任何清单。
     uint8_t identity[32];
@@ -74,6 +87,42 @@ static inline const uint8_t *rp_prog_dcls(const struct rp_prog *p, unsigned st) 
 }
 static inline const uint8_t *rp_prog_difmt(const struct rp_prog *p, unsigned st) {
     return st < RP_PROG_INLINE_STAGES ? p->difmt[st] : p->tess[st - RP_PROG_INLINE_STAGES].difmt;
+}
+// Compute the index before a program can be borrowed by the replay thread.
+static inline void rp_prog_index_draw_layout(struct rp_prog *p, struct rp_draw_layout *layout) {
+    *layout = (struct rp_draw_layout){0};
+    for (unsigned st = 0; st < RP_PROG_STAGES; st++) {
+        for (unsigned i = 0; i < p->nent[st] && i < RP_PROG_ENT_MAX; i++) {
+            enum rp_draw_layout_kind kind;
+            switch (rp_prog_ent(p, st)[i].src_kind) {
+                case NVN_RB_SBUFP: case NVN_RB_UBOP:
+                    kind = RP_DRAW_LAYOUT_MIRROR; break;
+                case NVN_RB_CBUF:
+                    kind = RP_DRAW_LAYOUT_CBUF; break;
+                case NVN_RB_TBUF: case NVN_RB_FBC: case NVN_RB_TEXU:
+                case NVN_RB_TEXP: case NVN_RB_SAMPP: case NVN_RB_IMG: case NVN_RB_TEX:
+                    kind = RP_DRAW_LAYOUT_VIEW; break;
+                default: continue;
+            }
+            layout->stage[st][kind].word[i / 64] |= UINT64_C(1) << (i % 64);
+        }
+    }
+    p->draw_layout = layout;
+}
+static inline struct rp_draw_ent_mask rp_prog_draw_mask(const struct rp_prog *p, unsigned st,
+                                                       enum rp_draw_layout_kind kind) {
+    if (p->draw_layout) return p->draw_layout->stage[st][kind];
+    // Legacy providers and isolated fixtures can still supply only the ordered binding table.
+    unsigned n = p->nent[st];
+    uint64_t lo = n >= 64 ? UINT64_MAX : (UINT64_C(1) << n) - 1;
+    uint64_t hi = n >= 128 ? UINT64_MAX : n > 64 ? (UINT64_C(1) << (n - 64)) - 1 : 0;
+    return (struct rp_draw_ent_mask){{lo, hi}};
+}
+static inline unsigned rp_draw_ent_pop(struct rp_draw_ent_mask *mask) {
+    unsigned w = !mask->word[0];
+    uint64_t bits = mask->word[w];
+    mask->word[w] = bits & (bits - 1);
+    return w * 64 + (unsigned)__builtin_ctzll(bits);
 }
 struct rp_shader_req {
     uint32_t prim;              // NVNdrawPrimitive
