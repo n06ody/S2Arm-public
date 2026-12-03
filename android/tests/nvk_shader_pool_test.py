@@ -127,7 +127,7 @@ def main():
             rc |= result.returncode
         return rc
 
-    live_modes = ('--tess-request', '--live-compile-default', '--live-compile-thread',
+    live_modes = ('--fixed-facts', '--tess-request', '--live-compile-default', '--live-compile-thread',
                   '--cs-libpack', '--lp-gate', '--lp-numeric')
     if len(sys.argv) == 2 and sys.argv[1] in live_modes:
         result = run(sys.argv[1][2:], original, args=(sys.argv[1],))
@@ -675,7 +675,7 @@ def main():
              'MIX(0xC5C5C5C5C5C5C5C5ull); (void)s2a_source_epoch();', 1, 'CS source poison advances the epoch'),
             ('cs-source-key-omitted', '{ uint64_t k; memcpy(&k, rp_S.skey[5], 8); MIX(k); }',
              '{ (void)rp_S.skey[5]; }', 1, 'changed CS source key recompiles'),
-            ('cs-ubo-use-omitted', '{ uint32_t m = 0; for (int i = 0; i < 16; i++) if (rp_S.ubo[5][i].size) m |= 1u << i; MIX(m); }',
+            ('cs-ubo-use-omitted', 'MIX(rp_S.ubo_slots[5]);',
              '{ (void)rp_S.ubo[5]; }', 1, 'changed CS constant-buffer use recompiles'),
             ('cs-unaligned-omitted', 'rp_S.ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un);',
              'rp_S.ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un & 0);', 1, 'unaligned CS storage address recompiles'),

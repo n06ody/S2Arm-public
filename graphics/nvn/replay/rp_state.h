@@ -15,6 +15,8 @@ struct rp_state {
     va_st attr[16]; int nattr; vs_st stream[16]; int nstream;
     NVNbufferRange vbuf[16];
     p_bind_buf ubo[6][16], ssbo[6][16];
+    uint16_t ubo_slots[6];     // 位 i 表示该阶段用户 UBO 槽 i 的大小非零。
+    uint8_t dual_blend_slots;  // 位 i 表示颜色槽 i 的任一混合因子使用第二源。
     uint64_t tex[6][RP_NTEX], samp[6][128], img[6][32];
     uint8_t samp_bound[6][128]; // 显式绑定过，句柄 0 本身也是合法池项
     uint32_t st_vmask[2], st_wmask[2], st_ref[2];
