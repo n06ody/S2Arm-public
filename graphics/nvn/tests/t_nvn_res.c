@@ -1088,7 +1088,146 @@ static void t_linear_in_render_pool(void) {
     pass_fresh();
 }
 
+#if defined(S2A_TEST_GUEST_ZERO)
+static uint8_t *g_guest_inject_src;
+static size_t g_guest_inject_size, g_guest_inject_page;
+static unsigned g_guest_inject_mode, g_guest_injections;
+extern __typeof__(mincore) __real_mincore, __wrap_mincore;
+extern __typeof__(pread) __real_pread, __wrap_pread;
+extern int rp_buf_alias_set(uint64_t at, uint64_t len, uint64_t phys);
+
+int __wrap_mincore(void *src, size_t size, unsigned char *vec) {
+    const int rc = __real_mincore(src, size, vec);
+    if (!rc && g_guest_inject_mode == 4 && src == g_guest_inject_src && size == g_guest_inject_size)
+        memset(vec, 0, size / g_guest_inject_page);   // A swapped page can be absent from RAM.
+    return rc;
+}
+
+ssize_t __wrap_pread(int fd, void *dst, size_t size, off_t off) {
+    const ssize_t got = __real_pread(fd, dst, size, off);
+    if (!g_guest_inject_mode || got != (ssize_t)size || g_guest_injections) return got;
+    const uintptr_t last = (uintptr_t)g_guest_inject_src + g_guest_inject_size - 1;
+    const uint64_t entry = last / g_guest_inject_page * sizeof(uint64_t);
+    if (off < 0 || entry < (uint64_t)off || entry + sizeof(uint64_t) > (uint64_t)off + size) return got;
+    g_guest_injections++;
+    if (g_guest_inject_mode == 4) {
+        const uint64_t swapped = UINT64_C(1) << 62;
+        memcpy((uint8_t *)dst + entry - (uint64_t)off, &swapped, sizeof swapped);
+    } else {
+        // The read of pagemap just finished. Publish a tracked write and then
+        // change the real mapping contents before the proof can finish.
+        g_block_gen[g_guest_inject_size / PG - 1] = g_dirty_written = ++g_dirty_now;
+        CHECK(mprotect(g_guest_inject_src, g_guest_inject_size, PROT_READ | PROT_WRITE) == 0);
+        g_guest_inject_src[g_guest_inject_size - 1] = 0x79;
+        CHECK(mprotect(g_guest_inject_src, g_guest_inject_size, PROT_READ) == 0);
+    }
+    return got;
+}
+
+static size_t guest_resident(void *mem, size_t bytes, size_t pg) {
+    unsigned char vec[64];
+    const size_t pages = bytes / pg;
+    if (pages > sizeof vec || mincore(mem, bytes, vec)) return SIZE_MAX;
+    size_t resident = 0;
+    for (size_t i = 0; i < pages; i++) resident += vec[i] & 1;
+    return resident;
+}
+
+static void t_guest_zero(void) {
+    const size_t pg = (size_t)getpagesize(), bytes = pg * 64;
+    // The replay dirty fixture has 256 4-KiB entries, enough even at 16 KiB.
+    CHECK(bytes <= sizeof g_block_gen / sizeof g_block_gen[0] * PG);
+    if (bytes > sizeof g_block_gen / sizeof g_block_gen[0] * PG) return;
+    uint8_t *dst = malloc(bytes + 2);
+    CHECK(dst != NULL);
+    if (!dst) return;
+    // Untouched private, written private, written shared, untouched shared,
+    // swapped PTE, a write since sampling the PTE, and a replay alias.
+    for (unsigned mode = 0; mode < 7; mode++) {
+        const int flags = (mode == 2 || mode == 3 ? MAP_SHARED : MAP_PRIVATE) | MAP_ANONYMOUS;
+        uint8_t *src = mmap(NULL, bytes, PROT_READ | PROT_WRITE, flags, -1, 0);
+        CHECK(src != MAP_FAILED);
+        if (src == MAP_FAILED) continue;
+        const int initialized = mode == 1 || mode == 2 || mode == 4;
+        if (initialized) src[bytes - 1] = 0x79;
+        CHECK(mprotect(src, bytes, PROT_READ) == 0);
+        CHECK(guest_resident(src, bytes, pg) == (size_t)initialized);
+        g_tex_host_page = pg;
+        g_block_mem = src;
+        g_span_len = bytes;
+        g_dirty_map++;
+        g_buf_cpu_fake = dst + 1;
+        memset(dst, 0xa5, bytes + 2);
+        nvn_be_pool_add(src, bytes);
+        void *alias = MAP_FAILED;
+        if (mode == 6) {
+            alias = mmap(NULL, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            CHECK(alias != MAP_FAILED && rp_buf_alias_set((uintptr_t)alias, bytes, (uintptr_t)src));
+        }
+        nvn_be_sub_begin();
+        nvn_gpu_buf mirror = NULL;
+        g_guest_injections = 0;
+        g_guest_inject_src = src;
+        g_guest_inject_size = bytes;
+        g_guest_inject_page = pg;
+        g_guest_inject_mode = mode == 4 || mode == 5 ? mode : 0;
+        CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)src, bytes, &mirror, NULL) && mirror);
+        g_guest_inject_mode = 0;
+        if (mode == 4 || mode == 5) CHECK(g_guest_injections == 1);
+        const size_t resident = guest_resident(src, bytes, pg);
+        printf("GUEST_ZERO mirror mode=%u resident=%zu first=%02x last=%02x\n",
+               mode, resident, dst[1], dst[bytes]);
+        if (!mode) CHECK(resident == 0);
+        else CHECK(resident > 0 && resident <= bytes / pg);
+        const int nonzero = initialized || mode == 5;
+        CHECK(dst[1] == 0 && dst[bytes] == (nonzero ? 0x79 : 0));
+        int cleared = 1;
+        for (size_t i = 1; i < bytes; i++) cleared &= dst[i] == 0;
+        CHECK(cleared && dst[0] == 0xa5 && dst[bytes + 1] == 0xa5);
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        if (!mode) {
+            CHECK(madvise(src, bytes, MADV_DONTNEED) == 0);
+            pool_t pool = {.mem = src, .size = bytes, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+            tex_t t = mk_tex(9372, 0, NVN_FORMAT_RGBA8, 256, 256, 1, 0);
+            t.pool = &pool;
+            t.mem = src;
+            CHECK(t.L.size == 256 * 1024 && t.L.size <= bytes);
+            nvn_be_sub_begin();
+            uint64_t key = 0;
+            const uint64_t pending = rp_buf_gpu_write_note((uintptr_t)src, pg, &key);
+            CHECK(pending && !rp_buf_guest_zero(src, bytes, src));
+            if (pending) rp_buf_gpu_write_land(key, pending, 0);
+            const int old_uploads = g_nup;
+            CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL && g_nup == old_uploads + 1 && g_up[old_uploads].first[0] == 0);
+            const size_t scan_resident = guest_resident(src, bytes, pg);
+            printf("GUEST_ZERO texture resident=%zu zero_fill=%d\n", scan_resident, g_nup - old_uploads);
+            CHECK(scan_resident == 0);
+            nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+            nvn_be_tex_release(&t);
+        }
+        if (alias != MAP_FAILED) {
+            CHECK(rp_buf_alias_set((uintptr_t)alias, bytes, 0));
+            CHECK(munmap(alias, bytes) == 0);
+        }
+        nvn_be_pool_del(src);
+        g_buf_cpu_fake = NULL;
+        g_block_mem = NULL;
+        CHECK(munmap(src, bytes) == 0);
+    }
+    g_tex_host_page = PG;
+    g_span_len = BLOCK_TEST_PAGES * PG;
+    free(dst);
+}
+#endif
+
 int main(int argc, char **argv) {
+#if defined(S2A_TEST_GUEST_ZERO)
+    if (argc > 1 && !strcmp(argv[1], "--guest-zero")) {
+        t_guest_zero();
+        printf("Guest zero: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail ? 1 : 0;
+    }
+#endif
 #ifdef S2A_TEST_TEX_BYTES
     if (argc > 1 && !strcmp(argv[1], "--tex-pages")) {
         t_res_tex_pages();

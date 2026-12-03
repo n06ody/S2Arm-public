@@ -263,6 +263,7 @@ static void pages_invalidate_locked(struct shadow *s, uint64_t off, uint64_t len
     }
 }
 #include "rp_buf_alias.inc"
+#include "rp_guest_zero.inc"
 
 // 回放在 CPU 上改了游戏内存 [addr, addr + n)（rp_write_note 调）：落在不受写跟踪的池里就作废镜像里的对应页。
 // 受跟踪的池靠写跟踪发现这些写，不需要；没有任何不受跟踪的池时（原子读）一步都不走。
@@ -319,7 +320,16 @@ static void sync_write(nvn_gpu_cmd xc, uint8_t *direct, struct shadow *s, struct
             else if (g0 > a && g0 < stop) stop = g0; }
         if (inside) { a = skip_to; continue; }
         const uint64_t begin = a;
-        if (direct) memcpy(direct + a, s->mem + a, (size_t)(stop - a));
+        if (direct) {
+            const size_t bytes = stop - a;
+#if defined(__linux__)
+            struct guest_zero_span zero;
+            if (!s->ngw && !s->landing && guest_zero_candidate(s->mem + a, bytes, &zero) &&
+                guest_zero_proven(s->mem + a, bytes, &zero)) memset(direct + a, 0, bytes);
+            else
+#endif
+                memcpy(direct + a, s->mem + a, bytes);
+        }
         else nvn_gpu_buf_write(xc, m->buf, a, s->mem + a, stop - a);
         a = stop;
         if (direct && nvn_vk_cold_mirror_host_write) nvn_vk_cold_mirror_host_write(m->buf, begin, stop - begin);
@@ -403,6 +413,23 @@ static int gpu_write_hit(const struct shadow *s, uint64_t lo, uint64_t hi) {
     for (int i = 0; i < s->ngw; i++)
         if (s->gw[i].off < hi && lo < s->gw[i].off + s->gw[i].len) return 1;
     return 0;
+}
+
+int rp_buf_guest_zero(const void *src, size_t size, const void *pool) {
+#if defined(__linux__)
+    struct guest_zero_span zero;
+    if (!guest_zero_candidate(src, size, &zero)) return 0;
+    const uint64_t key = (uintptr_t)pool, lo = (uintptr_t)src - key, hi = lo + size;
+    pthread_mutex_lock(&g_bmu);
+    const struct shadow *s = nvn_hm_get(&g_shadow, &key);
+    const int proved = (!s || (!gpu_write_hit(s, lo, hi) && !landing_hit(s, lo, hi))) &&
+                       guest_zero_proven(src, size, &zero);
+    pthread_mutex_unlock(&g_bmu);
+    return proved;
+#else
+    (void)src; (void)size; (void)pool;
+    return 0;
+#endif
 }
 
 int rp_buf_gpu_write_pending(uint64_t addr, uint64_t len) {
