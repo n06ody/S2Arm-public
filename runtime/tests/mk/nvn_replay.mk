@@ -39,7 +39,7 @@ TEST_TARGETS += native-test-nvn_replay
 .PHONY: native-test-nvn_res
 native-test-nvn_res:
 	@mkdir -p $(BUILD)/tests
-	$(CC) $(CFLAGS) -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	$(CC) $(CFLAGS) -DS2A_TEST_TEX_BYTES -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
 	  -o $(BUILD)/tests/t_nvn_res graphics/nvn/tests/t_nvn_res.c graphics/nvn/tests/nvn_clear_view_unused.c graphics/nvn/tests/count_buf_lookups.c graphics/nvn/tests/count_resource_locks.c $(filter-out $(NVN_REPLAY_DIR)/rp_buf.c $(NVN_REPLAY_DIR)/rp_res.c,$(NVN_REPLAY_CORE)) $(NVN_REPLAY_WEAK) -lm
 	timeout 30 $(BUILD)/tests/t_nvn_res
 	timeout 30 $(BUILD)/tests/t_nvn_res --dirtylog-off   # 开关 nvk_buf_dirtylog 关：贴图核对走整张逐页比（同修前）
