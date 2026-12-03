@@ -265,6 +265,8 @@ int rp_buf_gpu_write_pending(uint64_t addr, uint64_t len);
 // CPU 快照来源：0 可读地址待调用方验证，1 有在途 GPU 写，-1 越界或别名不能证明连续。
 int rp_buf_guest_zero(const void *src, size_t size, const void *pool);   // 真值可证明时才允许省略客体读取
 int rp_buf_cpu_read_source(uint64_t addr, uint64_t len, const uint8_t **source);
+int rp_buf_cpu_read_source_version(uint64_t addr, uint64_t len, const uint8_t **source, uint64_t *version);
+int rp_readback_u64(nvn_gpu_cmd *cmd, const nvn_gpu_readback_span *reads, uint32_t count, uint64_t *values);
 uint64_t rp_buf_gpu_write_note(uint64_t addr, uint64_t len, uint64_t *pool_key); void rp_buf_gpu_write_land(uint64_t pool_key, uint64_t id, int ok);
 struct rp_gpu_write_ref { uint64_t pool_key, id; uint32_t index; };
 void rp_buf_gpu_write_snapshot(const struct rp_gpu_write_ref *refs, uint32_t count, nvn_gpu_readback_span *spans);

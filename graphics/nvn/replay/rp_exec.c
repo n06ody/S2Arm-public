@@ -509,6 +509,25 @@ static void seg_cut(int next_occ) {
     rp_dirty_all();
 }
 
+// The producer and the CPU read are ordered by the existing segment fence.
+// Keep public completion and GPU writeback on the logical submission's tail.
+int rp_readback_u64(nvn_gpu_cmd *cmd, const nvn_gpu_readback_span *reads, uint32_t count, uint64_t *values) {
+    if (!*cmd || *cmd != g_cmd || !g_sub || g_mid >= SUB_STEP - 2) return 0;
+    rp_pass_flush(g_cmd);
+    const uint32_t before = g_mid;
+    seg_cut(g_occ_seg);
+    *cmd = g_cmd;
+    if (!g_cmd || g_mid == before ||
+        !nvn_gpu_ok(nvn_gpu_fence_wait(g_fence + g_mid, 5000000000ull, NULL))) return 0;
+    // rp_buf_hold_begin keeps these mirror references alive across the cut.
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *mapped = nvn_gpu_buf_cpu(reads[i].src);
+        if (!mapped) return 0;
+        memcpy(&values[i], mapped + reads[i].offset, sizeof values[i]);
+    }
+    return 1;
+}
+
 static uint64_t sub_commit_body(void);
 uint64_t nvn_be_sub_commit(void) {
     const uint64_t f = sub_commit_body();
