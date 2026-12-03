@@ -20,9 +20,14 @@ src=("$repo/android/tests/vk/t_feedback.c" "$repo/graphics/nvn/replay/nvn_unimpl
 for f in android/native/nvn/backend_vulkan.c android/native/nvn/nvn_pipe_flight.c android/native/nvn/nvn_vk_pipe_once.c android/native/direct/vk_device.c android/native/direct/gs_path.c android/native/capprobe/capprobe_host.c android/native/nvn/nvn_vk_format.c graphics/nvn/gfx/nvn/nvn_fmt_expand.c android/native/nvn/nvn_vk_bcdec.c android/native/nvn/nvn_vk_driver_cache.c android/native/direct/sha256.c; do src+=("$repo/$f"); done
 wrap=()
 for fn in vkCreateImageView vkCreateFramebuffer vkCmdBeginRenderPass vkUpdateDescriptorSets vkCmdBindDescriptorSets vkCmdDraw vkCmdCopyImage vkGetDeviceProcAddr vkDestroyImageView vkWaitForFences; do wrap+=(-Wl,--wrap="$fn"); done
-cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
-    -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 \
-    -DS2A_NVK_POOL_HOST_TEST=1 "${inc[@]}" "${src[@]}" "${wrap[@]}" -Wl,--gc-sections -lvulkan -lpthread -lm -o "$out/test"
+build_feedback() {
+    local exe=$1
+    shift
+    cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+        -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 \
+        -DS2A_NVK_POOL_HOST_TEST=1 "${inc[@]}" "$@" "${wrap[@]}" -Wl,--gc-sections -lvulkan -lpthread -lm -o "$exe"
+}
+build_feedback "$out/test" "${src[@]}"
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 # run.sh 在调用此独立入口之后才开同步校验，不能依赖父进程或本地包装器。
 # 同计算写入负控一样同时打开 shader 访问启发式；仅加载 validation 层不够。
@@ -52,6 +57,34 @@ hazard_check() {
         END { for (c in hit) printf "hazard-whitelist case=%s hits=%d\n", c, hit[c]; exit bad ? 1 : 0 }
     ' "$1"
 }
+# 诊断开启时，把引起反馈重开的绘制归到真实执行的续遍。
+profile_log="$out/sync-profile.log"
+timeout 120 "$out/test" "$out/shaders" 0 1 --sync-profile >"$profile_log" 2>&1
+grep -Eq 'sync-profile-seg.*fence=17.*fence_seen_ns=[1-9][0-9]*.*publish_ns=[1-9][0-9]*' "$profile_log"
+profile_expected='sync-profile-pass-buckets.*fence=17.*missing=0.*zero=3/[0-9]+ one=1/[0-9]+'
+grep -Eq "$profile_expected" "$profile_log"
+grep -Eq 'sync-profile-pass.*fence=17.*continuation=8.*target=4x4 area=0,0,4,4 draws=1 internal=0.*vs=[0-9a-f]{16} fs=[0-9a-f]{16}.*att0=' "$profile_log"
+if grep -Eq 'sync-profile-pass.*draws=1.*(vs|fs)=0{16}( |$)' "$profile_log"; then
+    echo 'sync profile feedback: shader digest missing on the actual draw' >&2
+    exit 1
+fi
+if ! rep=$(hazard_check "$profile_log"); then printf '%s\n' "$rep"; exit 1; fi
+echo 'sync profile feedback: 3 zero draws, 1 draw on the continuation; validation clean'
+# Only omit the diagnostic draw attribution. The real draws and the pixel
+# check must still succeed, so this cannot pass as a compile or render failure.
+backend="$repo/android/native/nvn/backend_vulkan.c"
+mutant="$out/sync-profile-mutant.c"
+anchor='    if (c->sync_passes && dm != 1) sync_pass_draw'
+[ "$(grep -cF "$anchor" "$backend")" -eq 1 ]
+awk -v anchor="$anchor" 'index($0,anchor)!=1' "$backend" > "$mutant"
+build_feedback "$out/sync-profile-mutant" "${src[@]/$backend/$mutant}"
+mut_log="$out/sync-profile-mutant.log"
+timeout 120 "$out/sync-profile-mutant" "$out/shaders" 0 1 --sync-profile >"$mut_log" 2>&1
+if grep -Eq "$profile_expected" "$mut_log"; then echo 'sync profile feedback: missing draw attribution went undetected' >&2; exit 1; fi
+grep -Eq 'sync-profile-pass-buckets.*fence=17.*missing=0.*zero=4/[0-9]+ one=0/0' "$mut_log"
+if ! rep=$(hazard_check "$mut_log"); then printf '%s\n' "$rep"; exit 1; fi
+echo 'sync profile feedback negative: missing draw attribution produced 4 zero draws / 0 one draw'
+
 # 21 个案例均按 GENERAL 布局录制，保留两档录制队列。
 for dq in 0 1; do
     log="$out/dq$dq.log"

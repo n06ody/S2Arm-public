@@ -41,6 +41,7 @@
 #include "backend_vulkan_bc1_astc_spv.h"
 #include "nvn_unimpl.h"
 #include "nvn_vk_report_ts.h"
+#include "nvn_sync_profile.h"
 #include "nvn_vk_land_auto.h"
 #include <unistd.h>
 #include "nvn_plat.h"   // 调试开关与一行日志（上屏段的调试色、GPU 时间读数）
@@ -387,6 +388,15 @@ struct feedback_copy {
     uint8_t borrowed;  // 1 = 这一条借用更早一笔的快照（view / snap 属于那一条，段收尾不销毁）
 };
 
+struct vk_sync_attachment { uint32_t format, samples, load, store, stencil_load, stencil_store; };
+struct vk_sync_pass {
+    VkRect2D area;
+    uint64_t vs, fs;
+    uint32_t logical, draws, internal_draws, indirect_count;
+    unsigned continuation, opening, ending, natt;
+    struct vk_sync_attachment att[9];
+};
+
 enum { LOSS_PROGRAMS_PER_SEGMENT = 16 };
 
 struct nvn_gpu_cmd_s {
@@ -454,6 +464,8 @@ struct nvn_gpu_cmd_s {
     VkQueryPool tsq;                         // 调试读数 nvk_gputime：段首尾各一个 GPU 时间戳，后面每个通道首尾各一个（没开就是空）
     struct { uint16_t w, h, draws; uint8_t ncol, ds; } tsp[TS_PASS_MAX];
     uint32_t ntsp;
+    struct vk_sync_pass *sync_passes;
+    unsigned sync_logical, sync_continuation, sync_lost_passes;
     VkQueryPool gtq;                         // 逐帧 GPU 时间（#48 P8）：段首尾各一个时间戳（设备支持时间戳时每段都有；开着 nvk_gputime 时改用 tsq 的 0 / 1 两槽，不另建）
     uint64_t gt_commit_ns, gt_ns;            // 交给队列前的主机时刻；完成后算出的本段 GPU 独占时长（纳秒，gpu_time_take）
     uint64_t adpf_session, adpf_seq;        // 开段时记录，完成时用原会话和帧号
@@ -600,6 +612,7 @@ struct nvn_gpu_vk {
     uint64_t report_corr_dev;    // 自校修正附带的不确定度（探针窗口半宽）
     uint32_t gt_bits;            // 逐帧 GPU 时间（gpu_time_open）：图形队列时间戳有效位；0 = 不打时间戳，完成回调报 NVN_GPU_TIME_NONE
     float gt_period;             // 每个计数多少纳秒（limits.timestampPeriod）
+    unsigned sync_profile, sync_profile_w, sync_profile_h, legacy_gputime;
     uint64_t gt_prev_end;        // [worker] 上一段的 GPU 结束计数（gt_have_prev = 1 时有效）：本段与它重叠的部分不算，见 gpu_time_take
     int gt_have_prev;
     uint64_t adpf_prev_epoch, adpf_prev_end;  // [worker] ADPF 另计呈现段，按会话扣除重叠
@@ -2019,7 +2032,9 @@ static uint32_t occl_read(VkQueryPool pool, uint32_t first, uint32_t n, uint64_t
     return miss;
 }
 
-static void segment_done(struct vk_segment *s, int status, int code, const char *why) {
+#include "backend_vulkan_sync_profile.inc"
+
+static void segment_done(struct vk_segment *s, int status, int code, const char *why, struct vk_sync_sample *profile) {
     if (!s->done) return;
     nvn_gpu_done d;
     memset(&d, 0, sizeof d);
@@ -2071,8 +2086,16 @@ static void segment_done(struct vk_segment *s, int status, int code, const char 
         uint64_t calibration[2], deviation;
         // 换算拿不到的原因读数（报告时间戳 → 回放的 timestamp result_unavailable）：首次与 2 的幂次各打一行，带全部输入
         static _Atomic uint64_t ts_fail_n;
-        if (report_calibration(calibration, &deviation)) {
+        const uint64_t cal_start = profile ? now_ns() : 0;
+        const int calibrated = report_calibration(calibration, &deviation);
+        const uint64_t cal_end = profile ? now_ns() : 0;
+        if (profile) profile->calibration_ns = cal_end - cal_start;
+        if (calibrated) {
             uint64_t end = now_ns();
+            if (profile) {
+                memcpy(profile->calibration, calibration, sizeof calibration);
+                profile->deviation = deviation;
+            }
             for (uint32_t i = 0; i < c->report_count; i++) {
                 uint64_t result[2] = {0, 0};
                 if (!(c->report_used & (UINT64_C(1) << i))) continue;
@@ -2098,12 +2121,21 @@ static void segment_done(struct vk_segment *s, int status, int code, const char 
             const uint64_t n = atomic_fetch_add(&ts_fail_n, 1) + 1;
             if (!(n & (n - 1))) { char line[120]; snprintf(line, sizeof line, "report_ts 换算拿不到（第 %llu 次）：校准时间戳调用失败", (unsigned long long)n); nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line); }
         }
+        if (profile && calibrated) profile->query_ns = now_ns() - cal_end;
         d.timestamps = timestamps;
         d.ntimestamps = c->report_count;
+    }
+    if (profile) {
+        g_sync_land_callback = &profile->land;
+        g_sync_land_signal = s->signal;
     }
     g_in_callback++;
     s->done(s->user, &d);
     g_in_callback--;
+    if (profile) {
+        g_sync_land_callback = NULL;
+        g_sync_land_signal = 0;
+    }
     free(occ);
 }
 
@@ -2212,6 +2244,7 @@ static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
     seg_give_cmd(c->pool, c->cb, c->init_cb);
     free(c->refs);
     free(c->refseen);
+    free(c->sync_passes);
     free(c->staging);
     free(c);
 }
@@ -2329,6 +2362,11 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
     int failed = s->failed;
     nvn_gpu_rc code = s->rc;
     const char *why = s->why[0] ? s->why : "段未执行";
+    struct vk_sync_sample trace;
+    struct vk_sync_sample *profile = vk->sync_profile && !s->internal && s->cmd &&
+                                     nvn_sync_profile_sample(s->signal) ? &trace : NULL;
+    if (profile) memset(profile, 0, sizeof *profile);
+
 
     if (!failed) {
         pthread_mutex_lock(&g_mu);
@@ -2364,6 +2402,7 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
             code = rc(r == VK_ERROR_DEVICE_LOST ? NVN_GPU_E_DEVICE : NVN_GPU_E_FAILED);
             why = r == VK_ERROR_DEVICE_LOST ? "设备丢失" : "等待栅栏失败";
         } else {
+            if (profile) profile->wait_fence_ns = now_ns();
             if (adpf && s->internal) adpf_complete_ns = now_ns();
             // 栅栏完成后立即移出嫌疑范围。回调和时间戳读数可以稍后完成。
             pthread_mutex_lock(&g_mu);
@@ -2372,7 +2411,7 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
             pthread_mutex_unlock(&g_mu);
             bc_time_finish(s->cmd, 1);
             adpf_measured = gpu_time_take(s, adpf, &adpf_ns);
-            if (s->cmd && s->cmd->tsq && !s->internal) {   // 调试读数：这一段在 GPU 上首尾相隔多久；相邻两段之间 GPU 空了多久
+            if (vk->legacy_gputime && s->cmd && s->cmd->tsq && !s->internal) {   // 调试读数：这一段在 GPU 上首尾相隔多久；相邻两段之间 GPU 空了多久
                 static double period; static uint64_t n, sum, mx, last_end, gap, t_first;
                 if (period == 0) { VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(g.phys, &pp); period = pp.limits.timestampPeriod > 0 ? pp.limits.timestampPeriod : 1; }
                 uint64_t ts[2] = {0, 0};
@@ -2419,7 +2458,9 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
 
     char land_failure[112];
     if (!s->internal && !failed) {
+        const uint64_t t_invalidate = profile && s->cmd->land_slot ? now_ns() : 0;
         const VkResult r = land_readback_invalidate(vk, s->cmd, s->signal);
+        if (t_invalidate) profile->invalidate_ns = now_ns() - t_invalidate;
         if (r != VK_SUCCESS) {
             snprintf(land_failure, sizeof land_failure, "回写暂存失效操作失败（VkResult %d）", (int)r);
             pthread_mutex_lock(&g_mu);
@@ -2447,14 +2488,14 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
         pthread_cond_broadcast(&g_cv);
         pthread_mutex_unlock(&g_mu);
     } else if (failed) {
-        segment_done(s, NVN_GPU_DONE_FAILED, code.code, why);
+        segment_done(s, NVN_GPU_DONE_FAILED, code.code, why, NULL);
         pthread_mutex_lock(&g_mu);
         vk->stats[STAT_DONE_FAILED]++;
         pthread_cond_broadcast(&g_cv);
         pthread_mutex_unlock(&g_mu);
     } else {
         // 发布顺序：先 done（核心回写），done 返回后才推进已完成值。
-        segment_done(s, NVN_GPU_DONE_OK, NVN_GPU_OK, NULL);
+        segment_done(s, NVN_GPU_DONE_OK, NVN_GPU_OK, NULL, profile);
         pthread_mutex_lock(&g_mu);
         // Count work only after invalidate and the successful landing callback.
         if (s->cmd && s->cmd->land_observe && !vk->land_trial.reason &&
@@ -2473,8 +2514,10 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
         if (s->signal > 0 && s->signal > vk->completed) vk->completed = s->signal;
         submitted_compact_locked(vk);
         vk->stats[STAT_DONE_OK]++;
+        if (profile) profile->publish_ns = now_ns();
         pthread_cond_broadcast(&g_cv);
         pthread_mutex_unlock(&g_mu);
+        if (profile) sync_emit_segment(s, profile);
     }
     if (s->fence) vkDestroyFence(vk->d, s->fence, NULL);
     int embedded = s->embedded;
@@ -2844,6 +2887,14 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     pipe_creation_open(dev);
     float_nan_src_stats_reset();
     g.float_blend_nan_guard = nvn_plat_flag("nvk_float_blend_nan_guard", 1) != 0;
+    g.sync_profile = nvn_plat_flag("nvk_sync_profile", 0) != 0;
+    g.legacy_gputime = nvn_plat_flag("nvk_gputime", 0) != 0;
+    if (g.sync_profile) {
+        const int w = nvn_plat_flag("nvk_sync_profile_width", 0);
+        const int h = nvn_plat_flag("nvk_sync_profile_height", 0);
+        g.sync_profile_w = w > 0 ? (unsigned)w : 0;
+        g.sync_profile_h = h > 0 ? (unsigned)h : 0;
+    }
     const int land_setting = nvn_plat_flag("nvk_land_readback", 2);
     g.land_auto = land_setting == 2;
     if (land_setting == 1 || g.land_auto) {
@@ -6742,8 +6793,10 @@ static int pass_reopen(struct nvn_gpu_cmd_s *c) {
     for (uint32_t i = 0; i < d.ncolor && i < 8; i++) if (d.color[i].view) { d.color[i].load = NVN_GPU_LOAD_LOAD; d.color[i].store = NVN_GPU_STORE_STORE; }
     if (d.depth.view) { d.depth.load = NVN_GPU_LOAD_LOAD; d.depth.store = NVN_GPU_STORE_STORE; }
     if (d.stencil.view) { d.stencil.load = NVN_GPU_LOAD_LOAD; d.stencil.store = NVN_GPU_STORE_STORE; }
-    if (c->tsq && c->ntsp < TS_PASS_MAX) { vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, 3 + 2 * c->ntsp); c->ntsp++; }
+    nvn_gpu_sync_pass_note(c, NVN_SYNC_PASS_AREA, 0);
+    if (!c->sync_passes && c->tsq && c->ntsp < TS_PASS_MAX) { vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, 3 + 2 * c->ntsp); c->ntsp++; }
     vkCmdEndRenderPass(c->cb);
+    if (c->sync_passes && c->ntsp < TS_PASS_MAX) { vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, 3 + 2 * c->ntsp); c->ntsp++; }
     c->in_pass = 0;
     c->pass_occl = 0;
     pass_read_sync(c);
@@ -6783,6 +6836,7 @@ static int pass_reopen(struct nvn_gpu_cmd_s *c) {
         c->tsp[c->ntsp].ncol = (uint8_t)(has_depth ? natt - 1 : natt); c->tsp[c->ntsp].ds = (uint8_t)has_depth;
         vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, 2 + 2 * c->ntsp);
     }
+    if (c->sync_passes) sync_pass_begin(c, bi.renderArea, att, natt, NVN_SYNC_PASS_AREA);
     pd_pass_begin(c, d.occlusion);   // 通道外：此前还没对顶点阶段可见的写（见 pass_deps、nvn_vk_pass_dep.h）
     vkCmdBeginRenderPass(c->cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
     c->in_pass = 1;   // 通道的其它状态（尺寸 / 格式 / 颜色槽 / 层数）与原来一致，不重设
@@ -6926,6 +6980,10 @@ void nvn_gpu_pass_begin(nvn_gpu_cmd ch, const nvn_gpu_pass_desc *d) {
     if (c->tsq && c->ntsp < TS_PASS_MAX) {
         c->tsp[c->ntsp].w = (uint16_t)d->w; c->tsp[c->ntsp].h = (uint16_t)d->h; c->tsp[c->ntsp].draws = 0; c->tsp[c->ntsp].ncol = (uint8_t)(has_depth ? natt - 1 : natt); c->tsp[c->ntsp].ds = (uint8_t)has_depth;
         vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, 2 + 2 * c->ntsp);
+    }
+    if (c->sync_passes) {
+        sync_pass_begin(c, bi.renderArea, att, natt, c->sync_continuation);
+        c->sync_continuation = 0;
     }
     pd_pass_begin(c, d->occlusion);   // 通道外：此前还没对顶点阶段可见的写（见 pass_deps、nvn_vk_pass_dep.h）
     vkCmdBeginRenderPass(c->cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
@@ -8047,6 +8105,7 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
     } else {
         DIAG_DRAW(vkCmdDraw(c->cb, a->count, inst, a->first, a->base_instance));
     }
+    if (c->sync_passes && dm != 1) sync_pass_draw(c, p, a->ind && !a->cnt ? draws : 1, a->cnt != NULL);
     if (dm != 1 && (a->ind ? !a->cnt || a->max_draws : a->count)) loss_note_program(c, p);
     if (dtm) { const uint64_t dt3 = now_ns(); __atomic_fetch_add(&g_draw_ns[0], dt1 - dt0, __ATOMIC_RELAXED); __atomic_fetch_add(&g_draw_ns[1], dt2 - dt1, __ATOMIC_RELAXED); __atomic_fetch_add(&g_draw_ns[2], dt3 - dt2, __ATOMIC_RELAXED);
         // 每 5 秒一次：把后端逐笔的三段（描述符 / 状态 / 顶点索引与绘制调用）摊到每笔上打印，
@@ -10276,7 +10335,7 @@ nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gp
         }
     }
     {   // 调试读数（debug 开关 nvk_gputime）：段首尾各写一个 GPU 时间戳，完成时算这一段在 GPU 上从开始到结束用了多久
-        static int on = -1; if (on < 0) on = nvn_plat_flag("nvk_gputime", 0);
+        const int on = g.legacy_gputime || (g.sync_profile && g.gt_bits);
         VkQueryPoolCreateInfo qi; memset(&qi, 0, sizeof qi);
         qi.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO; qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = 2 + 2 * TS_PASS_MAX;
         if (on && vkCreateQueryPool(g.d, &qi, NULL, &c->tsq) == VK_SUCCESS) {
@@ -10330,6 +10389,7 @@ nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gp
             g.land_live_count++;
         }
     } else c->land_mode = g.land_readback;
+    if (g.sync_profile && c->tsq) c->sync_passes = calloc(TS_PASS_MAX, sizeof *c->sync_passes);
     c->live_next = g.live;
     g.live = c;
     pthread_mutex_unlock(&g_mu);

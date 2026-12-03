@@ -28,6 +28,22 @@ static inline int s2a_report_ts_convert(uint64_t raw, uint64_t gpu, uint64_t hos
     return s2a_report_ts_convert_why(raw, gpu, host, bits, period, begin, end, deviation, out) == 0;
 }
 
+// The calibration pair can be sampled after the worker observes the fence.
+// Check the resulting GPU timestamps against the submission and the earlier
+// fence observation, without requiring the calibration anchor to predate it.
+static inline int s2a_report_ts_segment(uint64_t raw_start, uint64_t raw_end, uint64_t gpu, uint64_t host,
+        uint32_t bits, double period, uint64_t submit, uint64_t fence_seen, uint64_t sampled_until,
+        uint64_t deviation, uint64_t *start, uint64_t *end) {
+    uint64_t a, b;
+    if (fence_seen < submit || sampled_until < fence_seen) return 0;
+    if (!s2a_report_ts_convert(raw_start, gpu, host, bits, period, submit, sampled_until, deviation, &a) ||
+        !s2a_report_ts_convert(raw_end, gpu, host, bits, period, submit, sampled_until, deviation, &b) ||
+        b < a || (b > fence_seen && b - fence_seen > deviation)) return 0;
+    *start = a;
+    *end = b;
+    return 1;
+}
+
 // Self-calibration against the driver's calibrated pair. Some drivers (Adreno 830, driver 0x80320049) return a
 // DEVICE-domain value from vkGetCalibratedTimestamps whose zero differs from vkCmdWriteTimestamp's by a constant
 // (measured 73.18 M ticks = 3.81 s), so every converted sample lands outside its recording window. A probe submit

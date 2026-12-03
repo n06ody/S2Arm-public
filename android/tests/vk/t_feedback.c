@@ -12,7 +12,7 @@ extern uint64_t nvn_gpu_vk_test_pool_sets(int which);   // 整池组读数（只
 extern uint64_t nvn_gpu_vk_test_prs(int which);          // 回收：0 现存组 1 其中空闲
 #endif
 static nvn_gpu_err err;
-static int dq_mode,copy_mode=1;
+static int dq_mode,copy_mode=1,sync_profile;
 static unsigned failures,begins,ncases;
 #define REQUIRE(x) do { if(!(x)){fprintf(stderr,"fixture failed line %d: %s rc=%d why=%s\n",__LINE__,#x,err.rc.code,err.why);exit(2);} } while(0)
 #define GPU(x) REQUIRE(nvn_gpu_ok(x))
@@ -23,7 +23,7 @@ VkResult nvn_plat_vk_surface_create(VkInstance i,void *w,VkSurfaceKHR *s){(void)
 int nvn_plat_window_size(void *w,uint32_t *x,uint32_t *y){(void)w;(void)x;(void)y;return 0;}
 void nvn_plat_safepoint(void){}
 // 本夹具核对快照的重拍与回收，原位只读由 t_feedback_read 单独验证。
-int nvn_plat_flag(const char *n,int d){if(!strcmp(n,"nvk_fb_read"))return 0;if(!strcmp(n,"nvk_dq"))return dq_mode;if(!strcmp(n,"nvk_fb_copy"))return copy_mode;return d;}
+int nvn_plat_flag(const char *n,int d){if(!strcmp(n,"nvk_fb_read"))return 0;if(!strcmp(n,"nvk_dq"))return dq_mode;if(!strcmp(n,"nvk_fb_copy"))return copy_mode;if(!strcmp(n,"nvk_sync_profile"))return sync_profile;return d;}
 static unsigned skip_logs;   // 「整池数组免拷快照」逐条日志的条数（限流：每个（管线、图）首次一行；不含「已记满」那一句）
 void nvn_plat_log(int l,const char *c,const char *s){(void)l;fprintf(stderr,"[%s] %s\n",c?c:"",s?s:"");if(s&&strstr(s,"整池数组免拷快照（"))__atomic_fetch_add(&skip_logs,1u,__ATOMIC_RELAXED);}
 static void done(void *u,const nvn_gpu_done *d){(void)u;REQUIRE(d->status==NVN_GPU_DONE_OK);}
@@ -119,7 +119,8 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
         failures+=copy_bad+overlap_bad+begins_bad+logs_bad;
         nvn_gpu_buf_release(rb,NULL,NULL);nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(5000000000ull,&err));return;
     }
-    GPU(nvn_gpu_cmd_commit(cmd,1,done,NULL,&err));GPU(nvn_gpu_fence_wait(1,5000000000ull,&err));
+    const uint64_t fence = sync_profile ? 17 : 1;
+    GPU(nvn_gpu_cmd_commit(cmd,fence,done,NULL,&err));GPU(nvn_gpu_fence_wait(fence,5000000000ull,&err));
     REQUIRE(nvn_gpu_fence_failed()==0);   // 时间线没进失败终态（done 回调里另有「状态 OK」断言：没有粘滞错误）
     REQUIRE(observed_draws==draws);unsigned pixels_bad=0;const unsigned char *bytes=nvn_gpu_buf_cpu(rb);
     // 整池数组里登记着本通道正在写的附件：缺省不拷快照、不拆通道——着色器读不读它由表里的索引决定，
@@ -237,13 +238,19 @@ static void run_rec_restore(struct s2a_vk_device *device,const char *dir) {
 }
 #endif
 int main(int argc,char **argv) {
-    if(argc!=4)return 2;
+    if(argc==5 && !strcmp(argv[4],"--sync-profile")) sync_profile=1;
+    else if(argc!=4)return 2;
     setvbuf(stdout,NULL,_IOLBF,0);   // 行缓冲：校验层的报错和 begin / 结果行按真实先后进同一份日志（脚本按 begin 行把报错归到案例）
     dq_mode=atoi(argv[2]);REQUIRE(dq_mode==0||dq_mode==1);
     copy_mode=atoi(argv[3]);REQUIRE(copy_mode==0||copy_mode==1);
     observed_on_begin=on_begin;
     struct s2a_vk_device device;char why[256];
     if(s2a_vk_device_create(&device,why,sizeof why)){fprintf(stderr,"%s\n",why);return 2;}
+    if(sync_profile) {
+        run_case(&device,argv[1],1);   // 本笔采样当前附件，先结束零绘制的物理遍，再在续遍实际绘制一笔
+        REQUIRE(!s2a_vk_device_destroy(&device,1));
+        return failures ? 1 : 0;
+    }
     // 守卫探针先跑（只录制不提交）：免拷的前提（GENERAL 档）被撤掉时，在后面真执行的案例把驱动跑崩之前就按读数变红。
     run_case(&device,argv[1],18);
     if(failures&&copy_mode){printf("feedback cases=%u failures=%u\n",ncases,failures);return 1;}   // 快照整条路径关掉的负控（copy_mode=0）要继续跑到真执行的案例，不在这里收
