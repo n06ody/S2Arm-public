@@ -97,6 +97,7 @@ int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why
         pthread_mutex_unlock(&g_mu);
         return -1;
     }
+    nvn_be_begin_session();
     nvn_unimpl_reset();
     // 写跟踪的保护分块：64 页（256 KB）。3D 那款场景里（同一手机，11-11 量，每帧约 2000 笔）：
     //   逐 4 KB 页  每帧缺页 3240 次、改保护 145 毫秒、回放 83 毫秒，7.7 帧

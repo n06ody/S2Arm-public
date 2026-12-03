@@ -24,6 +24,13 @@ int nvn_dirty_log_open(const void *span, uint64_t *ident, uint64_t *cursor);
 // 把游标之后的事件逐条交给 fn（可能重复，调用方按幂等处理），游标前移。返回 0 = 不可用或丢过事件（环绕）：
 // 调用方必须按逐页代号重建自己的状态，再 nvn_dirty_log_open 重新起游标（先起游标、后读代号）。
 int nvn_dirty_log_read(const void *span, uint64_t ident, uint64_t *cursor, void (*fn)(void *user, uintptr_t a, uintptr_t b), void *user);
+// As above, but visit only events intersecting [lo, hi), in their original order, without clipping
+// the event. All range readers serialize with one another (the texture resolver holds its registry
+// lock). Raw readers and the fault path do not share the reader cache.
+struct nvn_dirty_log_work { unsigned slots, cached_events, blocks; };
+int nvn_dirty_log_read_range(const void *span, uint64_t ident, uint64_t *cursor, uintptr_t lo, uintptr_t hi,
+                             void (*fn)(void *user, uintptr_t a, uintptr_t b), void *user,
+                             struct nvn_dirty_log_work *work);
 // addr 所在页此刻只读（之后的写必然缺页、必然进日志）：1 = 是。加保护被并发的解保护挡住时为 0，调用方不能当已同步。
 int nvn_dirty_page_armed(const void *span, const void *addr);
 void nvn_dirty_set_chunk_pages(uint32_t pages);

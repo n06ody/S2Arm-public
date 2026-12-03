@@ -71,6 +71,10 @@ int nvk_prog_warm_seed_dir(char *out, size_t n);
 // 预热带游标：1 = 取到一条（游标推进）；0 = 没有更多。
 int nvk_prog_warm_take(struct nvk_prog_rec *out);
 int nvk_prog_warm_pending(void);
+// Worker only. Select one complete, previously validated recipe by its registered
+// stage keys. The returned program still belongs exclusively to its full identity.
+int nvk_prog_warm_take_registered(const uint8_t (*keys)[8], int n, struct nvk_prog_rec *out);
+void nvk_shader_prefetch_stage(const uint8_t key[8]);
 
 // 准备一条并发布（返回前结果已对真实 draw 可见，要么已发布要么失败）：
 //   0 = 已发布到 g_progs（同身份早已发布也算 0）

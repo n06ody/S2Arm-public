@@ -88,7 +88,7 @@ static int feedback_add(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *v, uint3
         *read_mask |= attached;
         return 1;
     }
-    c->desc_dirty |= 1u << set;
+    c->desc[0].dirty |= 1u << set;
     for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next)
         if (f->source == v) return 1;
     struct feedback_copy *f = calloc(1, sizeof *f);
@@ -293,12 +293,15 @@ static int feedback_restart(struct nvn_gpu_cmd_s *c, uint16_t read_mask, int cop
     }
     if (d.depth.view) d.depth.load = NVN_GPU_LOAD_LOAD;
     if (d.stencil.view) d.stencil.load = NVN_GPU_LOAD_LOAD;
+    if (c->sync_passes) nvn_gpu_sync_pass_note(c, NVN_SYNC_PASS_FEEDBACK, 0);
     nvn_gpu_pass_end(c); // CLEAR / 前面几笔写已落地；只读的新物理通道从 LOAD 开始（活动的遮挡查询在这里结束）
     if (cont_ok) occl_spare_reset(c, &cont);   // 通道外：新要的续段块整块重置（重置只能在通道外）
     if (copy) for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next)
         if (!feedback_make(c, f)) return 0;
     c->feedback_read_mask = read_mask;
+    if (c->sync_passes) c->sync_continuation = NVN_SYNC_PASS_FEEDBACK;
     nvn_gpu_pass_begin(c, &d);
+    if (c->sync_passes) c->sync_continuation = 0;
     if (copy) {   // 本笔新拍的快照记下通道序号（读数）
         int n = 0;
         for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next) { f->pass_serial = c->fb_pass_serial; n++; }
@@ -322,7 +325,7 @@ static int feedback_image_overlap(struct nvn_gpu_cmd_s *c) {
 }
 static int feedback_prepare(struct nvn_gpu_cmd_s *c, int compute) {
     // 退出反馈或进入计算时，恢复原视图描述符。原绑定表永不被快照改写。
-    if (c->feedback != c->feedback_stop) c->desc_dirty = 0xfu;
+    if (c->feedback != c->feedback_stop) c->desc[0].dirty = 0xfu;
     c->feedback_stop = c->feedback;
     if (compute || !c->feedback_on || !c->in_pass) return 1;
     // 图形阶段的存储图像与附件重叠：具名跳过这一笔并计数（同 graphics_image_unresolved 一类），不设粘性错误——粘性错误会让整段提交失败、

@@ -197,8 +197,9 @@ void nvn_gpu_draw_tex(nvn_gpu_cmd ch, const nvn_gpu_draw_tex_desc *d) {
     vkCmdSetScissor(c->cb, 0, 1, &sc);
     vkCmdSetBlendConstants(c->cb, d->blend_color);
     vkCmdPushConstants(c->cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 16, d->uv);
+    if (c->sync_passes) sync_pass_draw(c, NULL, 1, 0);
     vkCmdDraw(c->cb, 4, 1, 0, 0);
-    c->desc_layout = VK_NULL_HANDLE; c->desc_dirty = 0xfu;   // 改绑了描述符组：下一笔全部重建（同 clear_rect）
+    desc_invalidate(c, 0);   // 改绑了描述符组：下一笔全部重建（同 clear_rect）
 }
 
 // VkImage blit 不应用视图的通道补偿。经采样读取打包源的 NVN 分量，仍按目标的原生格式写入。

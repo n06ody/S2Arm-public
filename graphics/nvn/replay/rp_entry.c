@@ -2,6 +2,8 @@
 // 有真实语义而新层还没接的入口，一律经 nvn_unimpl("be", 名字) 记账后返回「没有 / 没做」，不返回假成功；
 // 只是 Metal 侧诊断读数的入口返回 0。接上一个就把对应的 nvn_unimpl 换成实现，并在单测里加用例。
 #include "rp_exec.h"
+#include "rp_longframe.h"
+#include <inttypes.h>
 #include "rp_shader.h"
 #include "rp_state.h"
 #include "rp_res.h"
@@ -305,7 +307,7 @@ void nvn_be_read_texels(const tex_t *t, unsigned level, unsigned layer0, const N
 // ---------- 程序（描述符池登记、贴图内容归属在 rp_res.c）----------
 void nvn_be_prog_release(prog_t *p) { (void)p; }               // 还没有按程序的管线缓存：没有东西要释放
 void nvn_be_shader_prefetch(const uint8_t key[8]) { (void)key; }   // 预取是提速手段，不影响正确性；着色器链接上后再接
-void nvn_be_pair_prefetch(const uint8_t (*keys)[8], int n) { (void)keys; (void)n; }   // 同上：提速手段
+__attribute__((weak)) void nvn_be_pair_prefetch(const uint8_t (*keys)[8], int n) { (void)keys; (void)n; }   // 独立回放夹具可省略预热线程；安卓实现由 nvn_warm.c 提供
 // 1 = 超过 1,024 条的间接计数多绘整段录一条 OP_MULTI_DRAW（rp_multi_draw 一次交后端）；设备没开 drawIndirectCount 时仍逐条录（rp_draw 报名跳过）
 int nvn_be_multi_draw_range(void) { nvn_gpu_caps caps; nvn_gpu_caps_get(&caps); return (caps.caps & NVN_GPU_CAP_INDIRECT_COUNT) != 0; }
 int nvn_be_buf_extent_consumer(void) { return 0; }             // 新回放按绑定范围和池镜像解析，未查询前端的活缓冲表
@@ -344,7 +346,42 @@ int nvn_be_link_wait_tick(int vsyncs, uint64_t timeout_ns) { (void)vsyncs; (void
 void nvn_be_ub_present(double iv_ms) { (void)iv_ms; }
 
 // ---------- 会话 ----------
-void nvn_be_begin_session(void) {}
+#if defined(__ANDROID__) || defined(__OHOS__)
+struct rp_lf_book rp_lf;
+_Thread_local int rp_lf_foreground;
+#endif
+void nvn_be_begin_session(void) {
+    rp_lf.enabled = nvn_plat_flag("nvk_longframe_detail", 0) == 1;
+    memset(&rp_lf.pending, 0, sizeof rp_lf.pending);
+    atomic_store_explicit(&rp_lf.upload_ns, 0, memory_order_relaxed);
+}
+int rp_lf_cut(uint64_t interval_ns, struct rp_lf_frame *out) {
+    if (!rp_lf.enabled) return 0;
+    int emit = interval_ns > 100000000ull;
+    if (emit) *out = rp_lf.pending;
+    memset(&rp_lf.pending, 0, sizeof rp_lf.pending);
+    return emit;
+}
+void rp_lf_format(char *out, size_t size, uint64_t frame, const struct rp_lf_frame *snap,
+                  uint64_t mp_calls, uint64_t mp_ns) {
+    static const char *const names[LF_KINDS] = {"probe_hit", "probe_required", "probe_error",
+        "demand_wait", "sync_build", "library", "translate", "first", "reupload",
+        "staging_lock", "texture_alloc", "buffer_alloc"};
+    // Per bucket: count / exclusive microseconds / longest inclusive microseconds.
+    int len = snprintf(out, size, "detail frame=%" PRIu64 " n/self_us/max_us", frame);
+    for (int k = 0; k < LF_KINDS && len >= 0 && (size_t)len < size; k++) {
+        const struct rp_lf_stat *s = &snap->stat[k];
+        int n = snprintf(out + len, size - (size_t)len, " %s=%" PRIu64 "/%" PRIu64 "/%" PRIu64,
+                         names[k], s->n, s->exclusive_ns / 1000, s->max_wall_ns / 1000);
+        if (n < 0) return;
+        len += n;
+    }
+    if (len >= 0 && (size_t)len < size)
+        snprintf(out + len, size - (size_t)len, " first_B=%" PRIu64 " reupload_B=%" PRIu64
+                 " staging_slot_wait=NA process_mprotect_n/us=%" PRIu64 "/%" PRIu64,
+                 snap->stat[LF_FIRST_UPLOAD].bytes, snap->stat[LF_REUPLOAD].bytes,
+                 mp_calls, mp_ns / 1000);
+}
 int nvn_be_request_stop(void) { return 0; }
 int nvn_be_drain_session(void) { nvn_be_finish(); return 0; }
 void rp_exec_reset(void);
@@ -369,14 +406,14 @@ uint64_t nvn_be_ds_omit(void) { return 0; }
 uint64_t nvn_be_drawable_ns_take(void) { return 0; }
 void nvn_be_bw(uint64_t *load, uint64_t *store, uint64_t *full) { if (load) *load = 0; if (store) *store = 0; if (full) *full = 0; }
 uint64_t nvn_be_udc_saved_bytes(void) { return 0; }
-uint64_t nvn_be_upload_ns_take(void) { return 0; }
+uint64_t nvn_be_upload_ns_take(void) { return rp_lf.enabled ? atomic_exchange_explicit(&rp_lf.upload_ns, 0, memory_order_relaxed) : 0; }
 uint64_t nvn_be_upload_gpu_ns_take(void) { return 0; }
 void nvn_be_vbuf_stats(uint64_t *resolve, uint64_t *reuse, uint64_t *set, uint64_t *skip) { if (resolve) *resolve = 0; if (reuse) *reuse = 0; if (set) *set = 0; if (skip) *skip = 0; }
 void mtl_res_counts(uint32_t tick, const char *why) { (void)tick; (void)why; }
 void mtl_res_snapshot(mtl_res_count *out) { if (out) memset(out, 0, sizeof *out); }
 void bf_want_note(const char *key) { (void)key; }
-uint64_t nvn_be_upload_bytes(void) { return 0; }
-void nvn_be_create_ns(uint64_t *lib_ns, uint64_t *pso_ns) { if (lib_ns) *lib_ns = 0; if (pso_ns) *pso_ns = 0; }
+uint64_t nvn_be_upload_bytes(void) { return atomic_load_explicit(&rp_lf.upload_bytes, memory_order_relaxed); }
+void nvn_be_create_ns(uint64_t *lib_ns, uint64_t *pso_ns) { if (lib_ns) *lib_ns = atomic_load_explicit(&rp_lf.lib_ns, memory_order_relaxed); if (pso_ns) *pso_ns = atomic_load_explicit(&rp_lf.pso_ns, memory_order_relaxed); }
 // 前端每 300 帧交来一次常驻内存读数（hle_nvn.c dump_frame；宿主构建里编进这一段的才会调到）：打一行，别的不做
 void nvn_be_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
     char b[96]; snprintf(b, sizeof b, "第 %llu 帧：常驻内存 %llu MB", frame, rss_mb); nvn_plat_log(NVN_PLAT_LOG_INFO, "mem", b);

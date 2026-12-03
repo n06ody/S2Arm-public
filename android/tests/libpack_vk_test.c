@@ -430,12 +430,21 @@ int main(void) {
     {
         uint8_t *b = NULL; size_t n = 0; char w[192] = "";
         uint8_t k[8] = { 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef };
+        s2a_libpack_prefetch_stage(lp, k);
+        char shard[640], held[640];
+        snprintf(shard, sizeof shard, "%s/lib.000.pak", g_dir);
+        snprintf(held, sizeof held, "%s/held.pak", g_dir);
+        CHECK(rename(shard, held) == 0, "withdraw shard after stage registration");
         CHECK(s2a_libpack_get(lp, k, 1, &b, &n, w, sizeof w) == 0 && n == strlen(VS_JSON) && !memcmp(b, VS_JSON, n),
               "get kind1 → bytes identical");
         free(b); b = NULL;
         CHECK(s2a_libpack_get(lp, k, 52, &b, &n, w, sizeof w) == 0 && n == sizeof libpack_vert_spv && !memcmp(b, libpack_vert_spv, n),
               "get kind52 → spv bytes identical");
         free(b); b = NULL;
+        s2a_libpack_clear_prefetched(lp);
+        CHECK(s2a_libpack_get(lp, k, 52, &b, &n, w, sizeof w) == S2A_LIBPACK_REJECT && !b,
+              "a new session cannot use the previous session's prefetched bytes");
+        CHECK(rename(held, shard) == 0, "restore fixture shard");
         CHECK(s2a_libpack_get(lp, k, 0, &b, &n, w, sizeof w) == 1 && !b, "absent kind → MISS");
         uint8_t ka[8] = { 0xde, 0xad, 0xbe, 0xef, 0x00, 0x11, 0x22, 0x33 };
         CHECK(s2a_libpack_get(lp, ka, 1, &b, &n, w, sizeof w) == 1, "absent key → MISS");

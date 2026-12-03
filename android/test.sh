@@ -349,6 +349,7 @@ s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --cs-libpack-mu
 #   存储缓冲「非对齐」只看程序真用到的槽（用到的槽集合 / 逐阶段 / 逐槽 / 说不准退回旧口径 / 开关 / 快路摘要 / 三个读数）各改坏一处，同样必红
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --lp-gate-mutants
 # 计算程序预热（清单记账 / 阶段 / 从缓存建 / 开关）与现场编译诊断事件（图形 / 计算）的负对照：各撤一处，对应断言必红
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --registration-prefetch
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --compute-warm-mutants
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --diag-mutants
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --link-refused-file

@@ -305,11 +305,14 @@ int main(void) {
     // 后台失败
     pthread_mutex_lock(&g_mu); g_fail_next = 1; g_has_inst = 0; pthread_mutex_unlock(&g_mu);
     nvn_gpu_pipe_desc b; memset(&b, 0, sizeof b); b.st[0].sh = g_prog.sh[0]; b.prim = 4;
-    k = nvn_vk_pipe_demand_kick(&b, idB, &cached);
-    CHECK(k == NVK_DEMAND_PENDING, "fail-recipe kick PENDING");
+    int added = 0;
+    k = nvn_vk_pipe_demand_prefetch(&b, idB, &added);
+    CHECK(k == NVK_DEMAND_PENDING && added == 1, "fail-recipe prefetch PENDING");
     w = nvn_vk_pipe_demand_wait(&b, idB, 2000, &out, why, sizeof why);
     CHECK(w == 2 && out == NULL, "wait FAILED with why");
     CHECK(why[0] != 0, "failure carries why text");
+    CHECK(nvn_vk_pipe_demand_kick(&b, idB, &cached) == NVK_DEMAND_FAILED && !cached,
+          "failed prefetch follows the original demand failure path");
 
     nvn_vk_pipe_demand_stop();
     CHECK(nvn_vk_pipe_demand_quiescent(), "completed worker is reaped after stop");
@@ -336,11 +339,25 @@ int main(void) {
     nvn_gpu_pipe_desc queued; memset(&queued, 0, sizeof queued);
     queued.st[0].sh = (nvn_gpu_shader)(uintptr_t)0x32; queued.prim = 9;
     uint8_t idQueued[32]; set_ident(idQueued, 0xD5);
-    CHECK(nvn_vk_pipe_demand_kick(&queued, idQueued, &cached) == NVK_DEMAND_PENDING, "second gated job queues behind active build");
+    for (uint32_t i = 0; i < 8; i++) {
+        nvn_gpu_pipe_desc candidate = queued;
+        candidate.prim += i;
+        CHECK(nvn_vk_pipe_demand_prefetch(&candidate, idQueued, &added) == NVK_DEMAND_PENDING && added == 1,
+              "prefetch queues behind the active build while there is room");
+    }
+    CHECK(nvn_vk_pipe_demand_prefetch(&queued, idQueued, &added) == NVK_DEMAND_PENDING && added == 0,
+          "joining an in-flight prefetch uses no queue slot");
+    nvn_gpu_pipe_desc overflow = queued;
+    overflow.prim += 8;
+    CHECK(nvn_vk_pipe_demand_prefetch(&overflow, idQueued, &added) == NVK_DEMAND_NONE && added == 0,
+          "prefetch cap reserves room for real demand");
+    CHECK(nvn_vk_pipe_demand_kick(&overflow, idQueued, &cached) == NVK_DEMAND_PENDING,
+          "real demand can still enter while prefetch is capped");
 
     struct nvn_pipe_demand_stats before, after;
     nvn_vk_pipe_demand_stats(&before);
     CHECK(before.published == 0, "held generation has no published result before stop");
+    CHECK(before.kicked == 10 && before.full == 1, "one current, eight prefetched, one real demand");
     int lifecycle_lock = nvn_vk_pipe_demand_test_lock_lifecycle();
     CHECK(lifecycle_lock == 0, "test holds lifecycle serialization for busy-stop case");
     const uint64_t busy_before = nvn_vk_pipe_demand_test_stop_busy_returns();
@@ -360,6 +377,8 @@ int main(void) {
     if (busy_started) pthread_join(busy_thread, NULL);
     CHECK(nvn_vk_pipe_demand_test_stop_busy_returns() == busy_before + 1, "stop publishes without waiting when lifecycle serialization is busy");
     CHECK(nvn_vk_pipe_demand_kick(&queued, idQueued, &cached) == NVK_DEMAND_NONE, "busy-lifecycle stop closes queue admission");
+    CHECK(nvn_vk_pipe_demand_prefetch(&queued, idQueued, &added) == NVK_DEMAND_NONE && added == 0,
+          "stop also closes prefetch admission");
 
     const uint64_t timeouts0 = nvn_vk_pipe_demand_test_stop_timeouts();
     struct stop_thread_arg stop_arg = {0};

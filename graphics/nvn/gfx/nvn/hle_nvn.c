@@ -1654,7 +1654,11 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
     for (int i = 0; i < npin; i++) prog_pin_add(o->serial, o, &pinrefs[i]);
     prog_pin_release(old_serial, o);   // 新阶段已经 pin 好：旧阶段不再被当前 program 引用，源快照可淘汰
 #endif
-#if !defined(__ANDROID__) && !defined(__OHOS__)
+#if defined(__ANDROID__)
+    for (int i = 0; i < n; i++)
+        if (!(k->ok & (1u << i))) memset(pre_keys[i], 0, sizeof pre_keys[i]);
+#endif
+#if !defined(__OHOS__)
     nvn_be_pair_prefetch((const uint8_t (*)[8])pre_keys, n);   // 这对顶点 / 片元的随包拉取基础管线先在后台取（nvn_mtl.m），首遇直接用拉取管线画
 #endif
     OLOG("ProgramSetShaders %p n=%d data0=%#llx", (void *)p, n, n ? (unsigned long long)sd[0].data : 0ull);
@@ -4347,6 +4351,9 @@ static void fstep_tick(const win_t *o) {
 }
 // 首遇现编 / 首传贴图的帧（档位梯子不把这类一次性卡顿算慢帧，runtime/src/qladder_host.c）：有就记成 2、每次取减 1——
 //   梯子在上屏回调里取，现编可能落在这次上屏之前或之后一帧，记两次上屏覆盖这一前一后
+#if defined(__ANDROID__)
+#include "../../replay/rp_longframe.h"
+#endif
 static _Atomic int g_frame_hitch;
 int s2a_frame_hitch_take(void) { int v = atomic_load(&g_frame_hitch); while (v > 0 && !atomic_compare_exchange_weak(&g_frame_hitch, &v, v - 1)) {} return v > 0; }
 NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
@@ -4387,6 +4394,10 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     }
     gfx_enter();
     uint64_t t0 = now_ns();
+#if defined(__ANDROID__)
+    struct rp_lf_frame detail;
+    int emit_detail = 0;
+#endif
     int crop[4]; dm_vi_layer_crop(crop); if (!crop[2] || !crop[3]) memcpy(crop, o->crop, sizeof crop);   // 上屏区域 = 系统窗口裁切：游戏最后设的显示层裁切，没设就是窗口自己的
     if (idx >= 0 && idx < o->ntex && idx < 4) {
         pthread_mutex_lock(&g_sub_mu);
@@ -4394,8 +4405,20 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         if (q && dev_ok(((queue_t *)q)->dev) && atomic_load(&g_cur_dev) != ((queue_t *)q)->dev) dev_follow(((queue_t *)q)->dev);
         nvn_be_present_prepare(CTX(o->tex[idx]));
         if (nvn_frec_on()) nvn_frec_present(CTX(o->tex[idx]), present_period(o) / 1e9, crop);   // 帧录：持提交锁落盘，这一帧之后的提交等它
+#if defined(__ANDROID__)
+        if (rp_lf.enabled)
+            emit_detail = rp_lf_cut(prev_in && g_frame ? t0 - prev_in : 0, &detail);
+#endif
         pthread_mutex_unlock(&g_sub_mu);
     }
+#if defined(__ANDROID__)
+    else if (rp_lf.enabled) {
+        // Keep the diagnostic interval aligned even when a present has no drawable.
+        pthread_mutex_lock(&g_sub_mu);
+        emit_detail = rp_lf_cut(prev_in && g_frame ? t0 - prev_in : 0, &detail);
+        pthread_mutex_unlock(&g_sub_mu);
+    }
+#endif
     nvn_be_present_target(o->interval, atomic_load(&g_itv_set_ns));   // 游戏此刻申请的交换间隔（只给「分时」分段记账，不改上屏节拍）
     if (idx >= 0 && idx < o->ntex && idx < 4) o->ticket[idx] = nvn_be_present(CTX(o->tex[idx]), present_period(o) / 1e9, crop);   // enqueue only, return immediately
     if (idx >= 0 && idx < o->ntex) __atomic_store_n(&o->shown, idx + 1, __ATOMIC_RELAXED);   // 屏上换成这张：上一张归还（AcquireTexture 的 #141 报红看它）
@@ -4456,6 +4479,13 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         static uint64_t pfa, pre_; uint64_t fa_, pr_, up_, re_; nvn_dirty_stats(&fa_, &pr_); nvn_be_pkg_stats(&up_, &re_);
         trow(f, "@faults", (double)(fa_ - pfa)); trow(f, "@reuploads", (double)(re_ - pre_)); pfa = fa_; pre_ = re_;
         static uint64_t pmc, pmp, pmn; uint64_t mc_, mpg_, mn_; nvn_dirty_mp_stats(&mc_, &mpg_, &mn_);
+#if defined(__ANDROID__)
+        if (emit_detail) {
+            char line[1280];
+            rp_lf_format(line, sizeof line, f, &detail, mc_ - pmc, mn_ - pmn);
+            dm_longframe_note(line);
+        }
+#endif
         trow(f, "@mprotect_calls", (double)(mc_ - pmc)); trow(f, "@mprotect_pages", (double)(mpg_ - pmp)); trow(f, "@mprotect_ms", (mn_ - pmn) / 1e6); pmc = mc_; pmp = mpg_; pmn = mn_;
         double up_ms = nvn_be_upload_ns_take() / 1e6; trow(f, "@upload_ms", up_ms);
         trow(f, "@upload_gpu_ms", nvn_be_upload_gpu_ns_take() / 1e6);

@@ -154,6 +154,17 @@ struct nvk_pipe_creation_stats {
 // 会话累计快照，可在预热/停局取读；有创建在途时各字段可能来自相邻时刻。p95 为桶上界，valid=0 时无样本。
 enum nvk_pipe_feedback_mode nvn_vk_pipe_creation_stats(struct nvk_pipe_creation_stats out[NVK_PIPE_CREATION_BUCKETS]);
 
+enum nvk_gfx_pipe_source {
+    NVK_GFX_PIPE_PROBE, NVK_GFX_PIPE_SYNC, NVK_GFX_PIPE_DEMAND, NVK_GFX_PIPE_WARM, NVK_GFX_PIPE_SOURCES
+};
+struct nvk_gfx_pipe_activity {
+    uint64_t calls, wall_ns, compile_required, errors;
+    uint32_t last_flags;
+    int32_t last_vk_result;
+};
+// 进程累计，含正常冷探测与真实错误。每个来源的最后一组 flags/result 成对读取，累计字段可来自相邻时刻。
+void nvn_vk_gfx_pipe_activity(struct nvk_gfx_pipe_activity out[NVK_GFX_PIPE_SOURCES]);
+
 // 清单标签：存在后端管线对象上的一个 64 位值（低 32 位 = 槽号 + 1，高 32 位 = 槽代号；0 = 没设过）。
 // 原子读写、不加锁；标签随管线对象一起销毁（后端局内不淘汰管线），所以不会指到别的管线。
 uint64_t nvn_gpu_pipe_warm_tag(nvn_gpu_pipe p);

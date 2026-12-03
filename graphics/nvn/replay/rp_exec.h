@@ -1,5 +1,6 @@
 // 回放核心内部接口（核心各文件之间用；前端只认 nvn_mtl.h / nvn_obj.h 里的 nvn_be_*）。
 #pragma once
+#include "rp_dispatch_profile.h"
 #include <stdint.h>
 #include "nvn_obj.h"
 #include "nvn_backend.h"
@@ -88,6 +89,7 @@ typedef struct rp_pass_read {
 void rp_pass_land_reads(nvn_gpu_cmd c, const rp_pass_read *reads, int n);
 int rp_pass_parked(void);   // 现在挂着几条待折清除（绘制路径的快路门：0 = 不必为读路径收集贴图）
 void rp_pass_end(nvn_gpu_cmd c);
+void rp_pass_end_reason(nvn_gpu_cmd c, unsigned reason);
 void rp_pass_flush(nvn_gpu_cmd c);    // 提交前 / 通道外操作前：落地待折清除并结束通道
 extern int rp_tex_clear_active;
 void rp_pass_prepare_tex_clear(nvn_gpu_cmd c, const tex_t *t, int can_park);
@@ -163,7 +165,8 @@ enum { RP_PERF_SUBMIT_NS, RP_PERF_COMMIT_NS, RP_PERF_SUBS, RP_PERF_WAIT_NS, RP_P
        RP_PERF_DISP_TOT_NS, RP_PERF_DISP_FLUSH_NS,    // 派发一次的总耗时、其中 rp_pass_flush（收通道 + 落地挂起清除）占多少
        RP_PERF_DISP_BIND_NS,                          // 派发里取管线 + 发绑定 + 交后端那一段（总耗时减去它和 flush 就是入口取资源循环）
        RP_PERF_DISP_RESOLVE_NS, RP_PERF_DISP_ENTS,    // 派发入口取资源循环的耗时与它扫过的布局项数（判每次 130 微秒花在哪）
-       RP_PERF_DISP_IND_NS, RP_PERF_DISP_SHADER_NS,   // 派发里间接携程缓冲解析 / 取计算程序各占多少
+       RP_PERF_DISP_PART_NS, RP_PERF_DISP_PART_COUNT = RP_PERF_DISP_PART_NS + RP_DP_PARTS,
+       RP_PERF_DISP_IND_NS = RP_PERF_DISP_PART_COUNT + RP_DP_PARTS, RP_PERF_DISP_SHADER_NS,   // 派发里间接携程缓冲解析 / 取计算程序各占多少
        RP_PERF_SETRT_N, RP_PERF_SETRT_END_NS,         // 换目标次数、其中收通道（rp_pass_end）用了多久
        RP_PERF_PASSEND_N,                             // 收通道次数（含换目标、通道中途的清除、提交收尾）
        RP_PERF_BIND_NS, RP_PERF_BIND_REBUILD_N,       // 发绑定总耗时、整组重建的次数（分 B1 快路与重建两块看）
@@ -182,6 +185,7 @@ enum { RP_PERF_SUBMIT_NS, RP_PERF_COMMIT_NS, RP_PERF_SUBS, RP_PERF_WAIT_NS, RP_P
        RP_PERF_SUB_PRE_NS, RP_PERF_SUB_EXEC_NS, RP_PERF_SUB_POST_NS, RP_PERF_WAIT_ALREADY_N, RP_PERF_GPU_BUSY_NS,   // 提交三段耗时 / 进等待时已完成 / GPU 忙区间
        RP_PERF_WAIT_FAKED_N,   // 实验开关 nvk_sync_lag 下「没真等」的等待次数（量重叠上限用，画面可能错）
        RP_PERF_TEX_LOG_N, RP_PERF_TEX_LOG_EV, RP_PERF_TEX_LOG_FALLBACK,   // CPU 贴图内容按脏页日志核对的次数 / 读到的事件数 / 日志不可用、退回整张逐页比的次数
+       RP_PERF_TEX_LOG_BLOCK,  // 贴图范围核对检查的日志块数（另计块内实际检查的事件）
        RP_PERF_TEX_UNARMED,    // CPU 贴图上传时有页加保护没落地（被并发的解保护挡住）：这次上传不算同步，下一次必重传
        RP_PERF_TEX_EPOCH_MISS, RP_PERF_TEX_CHECK_PAGES,   // CPU 贴图内容检查：本可按纪元跳过却没跳成的次数（已传过、没待重传、有跟踪句柄，但全局写代号 / 段号 / 映射代际变了）；逐页比对写代号的页数（每次调 nvn_dirty_since 记整个范围的页数，是上限：遇到脏页会提前停）
        RP_PERF_BINST_HZ, RP_PERF_BINST_ONE, RP_PERF_BINST_CUT, RP_PERF_BINST_SCAN, RP_PERF_BINST_WASTE,   // 间接绘制 base instance 拷贝：批量前移供上的笔数 / 逐笔拷的笔数 / 其中为它收了开着的通道 / 前移扫描次数 / 前移了没用上的笔数（rp_draw.c 通道级批量拷）
@@ -237,6 +241,12 @@ int rp_fr_perf_on(void);   // 开关（nvk_hitch_log，进程内缓存一次，�
 void rp_fr_perf_take(uint64_t out[RP_FR_N]);   // [上屏] 取走本帧分项并清零；每帧只调一次（与 rp_frame_take 同一个帧边界）
 int rp_hitch_line(char *b, size_t n, uint64_t gap_ns, uint64_t exec_ns, uint64_t draws, uint64_t subs, const uint64_t fr[RP_FR_N]);   // 长帧行（见 rp_exec.c）
 uint64_t rp_sub_serial(void);   // 第几次提交（一次提交内可复用的暂存内容按它判）
+enum rp_gfx_pipe_wait_result {
+    RP_GFX_PIPE_WAIT_READY, RP_GFX_PIPE_WAIT_TIMEOUT, RP_GFX_PIPE_WAIT_FAILED, RP_GFX_PIPE_WAIT_ABSENT, RP_GFX_PIPE_WAIT_RESULTS
+};
+struct rp_gfx_pipe_wait_activity { uint64_t calls, wall_ns; };
+// 进程累计，按 demand_wait 的返回结果分桶，未设时限时每个等待片各记一次。
+void rp_gfx_pipe_wait_activity(struct rp_gfx_pipe_wait_activity out[RP_GFX_PIPE_WAIT_RESULTS]);
 void rp_perf_take(uint64_t out[RP_PERF_N]);
 long rp_sub_tid(void);   // 最近一次提交所在线程（三条时间线：比对是不是上屏那条线程）
 void rp_draw_reset(void);
@@ -250,7 +260,10 @@ int rp_occl_want(void);                 // 开通道时：要不要声明遮挡�
 void rp_occl_pass_opened(int declared); void rp_occl_pass_closed(void);
 void rp_occl_pause(nvn_gpu_cmd c);      // 通道里按矩形清之前
 void rp_occl_draw(nvn_gpu_cmd c);       // 每笔绘制之前
+struct rp_dispatch_profile;
+void rp_dispatch_profiled(nvn_gpu_cmd c, const p_dispatch *dp, const void *rec, struct rp_dispatch_profile *profile);
 void rp_dispatch(nvn_gpu_cmd c, const p_dispatch *dp, const void *rec);   // 计算派发（rp_draw.c）
+int rp_post_gpu_write_typed(uint64_t addr, uint64_t len, unsigned writer);
 int rp_post_gpu_write(uint64_t addr, uint64_t len);                       // 登记单段；1 = 登记成功，段完成后回写
 int rp_post_gpu_write_rows(uint64_t addr, uint64_t row_bytes, uint64_t row_stride, uint64_t image_stride, uint32_t rows, uint32_t images);
 // [addr, addr + len) 有没有还没落地的 GPU 写（登记中或正在锁外拷回）：1 有、0 没有、-1 地址不在登记过的池里。线程：[提交]。
@@ -260,10 +273,12 @@ int rp_buf_cpu_read_source(uint64_t addr, uint64_t len, const uint8_t **source);
 uint64_t rp_buf_gpu_write_note(uint64_t addr, uint64_t len, uint64_t *pool_key); void rp_buf_gpu_write_land(uint64_t pool_key, uint64_t id, int ok);
 struct rp_gpu_write_ref { uint64_t pool_key, id; uint32_t index; };
 void rp_buf_gpu_write_snapshot(const struct rp_gpu_write_ref *refs, uint32_t count, nvn_gpu_readback_span *spans);
-void rp_buf_gpu_write_land_from(uint64_t pool_key, uint64_t id, int ok, const uint8_t *staged);
+struct nvn_sync_land;
+void rp_buf_gpu_write_land_from(uint64_t pool_key, uint64_t id, int ok, const uint8_t *staged, struct nvn_sync_land *profile);
 // 同段合并版登记（merged 非空才合并，开关 nvk_land_merge）：本次提交里相交 / 首尾相接的已有登记并成一条，*merged = 1、返回已有那条的登记号（不要再记新落地项）。
 // len owns the full mirror interval; copy_len only limits staging and guest materialization.
 uint64_t rp_buf_gpu_write_note_prefix(uint64_t addr, uint64_t len, uint64_t copy_len, uint64_t *pool_key, int *merged);
+uint64_t rp_buf_gpu_write_note_profile(uint64_t addr, uint64_t len, uint64_t copy_len, uint64_t *pool_key, int *merged, uint16_t writers);
 int rp_post_gpu_write_prefix(uint64_t addr, uint64_t len, uint64_t copy_len);
 uint64_t rp_buf_gpu_write_note2(uint64_t addr, uint64_t len, uint64_t *pool_key, int *merged);
 int rp_rc_skip(void);                   // 条件渲染判成不画的那一段里

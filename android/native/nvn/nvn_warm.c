@@ -3,6 +3,8 @@
 #include "nvn_vk_prog_warm.h"
 #include "nvn_vk_pipe_warm.h"
 #include "nvn_plat.h"
+#include "nvn_obj.h"
+#include "direct/compile_request.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -57,6 +59,56 @@ static _Atomic int g_retired;     // Stop 之后不再起线程
 //   g_save_mu 落盘归属：周期落盘与停局落盘都经 warm_persist，同一把锁串行（同一 owner 的两次 save 不交错）；
 //   g_saved  本次停局的清单已落盘。Stop 线程**只等这个标志**，自己绝不做文件 IO。
 static pthread_cond_t g_wake = PTHREAD_COND_INITIALIZER;
+// ProgramSetShaders supplies content keys by value. A stage key can warm raw
+// archive bytes; only the validated manifest can supply a complete program.
+struct registered_program {
+    uint64_t session, generation;
+    int n;
+    uint8_t keys[6][8];
+};
+enum { REGISTERED_MAX = 64 };
+static struct registered_program g_registered[REGISTERED_MAX], g_active_hint;
+static unsigned g_reg_read, g_reg_count;
+
+static int registered_equal(const struct registered_program *a, const struct registered_program *b) {
+    return a->session == b->session && a->generation == b->generation && a->n == b->n &&
+        !memcmp(a->keys, b->keys, (size_t)a->n * sizeof a->keys[0]);
+}
+
+void nvn_be_pair_prefetch(const uint8_t (*keys)[8], int n) {
+    if (!keys || n < 1 || n > 6) return;
+    struct registered_program hint = {.n = n};
+    memcpy(hint.keys, keys, (size_t)n * sizeof *keys);
+    if (!memcmp(hint.keys, (uint8_t[6][8]){{0}}, sizeof hint.keys)) return;
+    pthread_mutex_lock(&g_mu);
+    struct s2a_direct_compile_context pc = {0};
+    if (g_state != W_RUNNING || g_reg_count == REGISTERED_MAX ||
+        s2a_direct_provider_compile_context(&pc)) goto done;
+    hint.session = pc.session;
+    hint.generation = pc.generation;
+    if (registered_equal(&hint, &g_active_hint)) goto done;
+    for (unsigned j = 0; j < g_reg_count; j++)
+        if (registered_equal(&hint, &g_registered[(g_reg_read + j) % REGISTERED_MAX])) goto done;
+    g_registered[(g_reg_read + g_reg_count++) % REGISTERED_MAX] = hint;
+    pthread_cond_signal(&g_wake);
+done:
+    pthread_mutex_unlock(&g_mu);
+}
+
+static int registered_take(struct registered_program *hint) {
+    int have = 0;
+    pthread_mutex_lock(&g_mu);
+    g_active_hint.n = 0;
+    if (g_state == W_RUNNING && g_reg_count) {
+        *hint = g_active_hint = g_registered[g_reg_read];
+        g_reg_read = (g_reg_read + 1) % REGISTERED_MAX;
+        g_reg_count--;
+        have = 1;
+    }
+    pthread_mutex_unlock(&g_mu);
+    return have;
+}
+
 static pthread_mutex_t g_save_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int g_saved;
 static int g_thread_joinable;     // g_th 可以 join（detach 之后为 0）；受 g_mu
@@ -109,7 +161,7 @@ static int warm_sleep_or_stop(uint32_t ms) {
     dl.tv_nsec += (long)(ms % 1000) * 1000000L;
     if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
     pthread_mutex_lock(&g_mu);
-    while (g_state != W_STOPPING)
+    while (g_state != W_STOPPING && !(ms == WARM_IDLE_MS && g_reg_count))
         if (pthread_cond_timedwait(&g_wake, &g_mu, &dl) == ETIMEDOUT) break;
     int stop = g_state == W_STOPPING;
     pthread_mutex_unlock(&g_mu);
@@ -284,11 +336,24 @@ static void *warm_main(void *unused) {
         int did = 0;
         // 清单做完了不是「线程退休」：本局还在不断记录新的身份/配方，定期落盘要靠这条线程
         // （bench / 玩家直接杀进程时不会有 Stop，只有这里的周期性 save 能把记录留下来）。
+        struct registered_program hint;
+        int selected = 0;
+        if (registered_take(&hint)) {
+            struct s2a_direct_compile_context pc = {0};
+            if (!s2a_direct_provider_compile_context(&pc) && pc.session == hint.session &&
+                pc.generation == hint.generation) {
+                for (int st = 0; st < hint.n && !warm_stopping(); st++)
+                    if (memcmp(hint.keys[st], (uint8_t[8]){0}, 8)) nvk_shader_prefetch_stage(hint.keys[st]);
+                selected = prog_budget > 0 && !warm_stopping() &&
+                    nvk_prog_warm_take_registered(hint.keys, hint.n, &pr);
+            }
+            if (warm_stopping()) continue;
+        }
         if (drained) goto idle;
         // 第一遍：程序清单按记录顺序做（热点在前由清单自己保证）。
         if (!prog_done) {
             if (prog_budget <= 0) prog_done = 1;   // 本局预热集做完（本局新记录不再扩集）
-            else if (nvk_prog_warm_take(&pr)) {
+            else if (selected || nvk_prog_warm_take(&pr)) {
                 prog_budget--;
                 int rc = nvk_prog_warm_build(&pr);
                 did = 1;
@@ -402,6 +467,7 @@ int nvk_warm_stop(void) {
     if (g_stop_finished) { pthread_mutex_unlock(&g_mu); return 0; }   // 幂等：已经收干净
     const int first = !g_stop_requested;
     g_stop_requested = 1;
+    g_reg_count = 0;
     if (g_state == W_RUNNING) g_state = W_STOPPING;
     const int live = g_live;
     const pthread_t th = g_th;

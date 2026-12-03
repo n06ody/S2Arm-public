@@ -30,6 +30,14 @@ int main(void) {
     assert(!s2a_report_ts_convert(300, 300, 1000, 64, 2, 0, 1009, 10, &a)); // uncertain upper boundary
     assert(!s2a_report_ts_convert(100, 100, 100, 8, 1, 0, 120, 8, &a)); // uncertainty reaches half cycle
     assert(!s2a_report_ts_convert(100, 100, 100, 64, 1, 0, 120, UINT64_MAX, &a));
+    // Driver anchor 1200 is read after fence observation 1100. The results
+    // themselves fall at 1005 and 1090 and must still be admitted.
+    assert(s2a_report_ts_segment(505, 590, 700, 1200, 64, 1, 1000, 1100, 1205, 3, &a, &b));
+    assert(a == 1005 && b == 1090);
+    assert(!s2a_report_ts_segment(505, 620, 700, 1200, 64, 1, 1000, 1100, 1205, 3, &a, &b));
+    assert(!s2a_report_ts_segment(590, 505, 700, 1200, 64, 1, 1000, 1100, 1205, 3, &a, &b));
+    assert(!s2a_report_ts_segment(505, 590, 700, 1200, 64, 1, 1000, 1100, 1100, 3, &a, &b));
+    assert(a == 1005 && b == 1090);
     // Self-calibration (hand-computed, period 1): driver DEVICE value 5400 ticks ahead of the query counter.
     int64_t corr = 7; uint64_t extra = 7;
     assert(s2a_report_ts_self_offset(500, 500, 9000, 64, 1, 8990, 9010, 0, &corr, &extra) && corr == 0 && extra == 0); // driver right

@@ -105,6 +105,9 @@ static void vk_dq_drain(void) {
     if (!g_dq_ring) return;
     uint64_t w = atomic_load(&g_dq_pub);   // 到此刻已经写完的记录（原文在自旋锁里读写位置；这里读已发布的位置，免得开关关着时每个调用都过一次锁。别的线程正写到一半的那条不算，它那次调用还没返回）
     if (atomic_load_explicit(&g_dq_rd, memory_order_acquire) >= w) return;
+#ifdef NVK_DISPATCH_PROFILE
+    RP_DP_SCOPE(profile_drain, NVK_DISPATCH_PROFILE, RP_DP_DQ_DRAIN);
+#endif
     const uint64_t t0 = atomic_load_explicit(&g_dq_stat, memory_order_relaxed) ? dq_now_ns() : 0;
     __atomic_fetch_add(&g_dq_drains, 1, __ATOMIC_RELAXED); dq_wake();
     for (int i = 0; i < 2000 && atomic_load_explicit(&g_dq_rd, memory_order_acquire) < w; i++) sched_yield();   // the recorder is usually a few calls behind
@@ -122,6 +125,12 @@ done:
 static void *dq_rec_begin(uint32_t op, VkCommandBuffer cb, size_t n) {   // room for a record with n bytes after its header
     size_t need = (sizeof(dq_rec_hdr) + n + 15) & ~(size_t)15;   // 16-byte records: the ring's end always has room for a whole header
     if (need > dq_RING / 4) return NULL;   // (no call copies that much: such a call is made directly)
+#ifdef NVK_DISPATCH_PROFILE
+    if (NVK_DISPATCH_PROFILE) {
+        NVK_DISPATCH_PROFILE->count[RP_DP_DQ_PUSH]++;
+        NVK_DISPATCH_PROFILE->dq_parent = rp_dp_switch(NVK_DISPATCH_PROFILE, RP_DP_DQ_PUSH);
+    }
+#endif
     pthread_spin_lock(&g_dq_pl);   // released by dq_rec_end
     size_t off = (size_t)(g_dq_w % dq_RING);
     if (off + need > dq_RING) {   // the rest of the ring is skipped
@@ -144,6 +153,9 @@ static void dq_rec_end(void *payload) {
         const uint64_t wb = atomic_load_explicit(&g_dq_wake_bytes, memory_order_relaxed), rd = atomic_load_explicit(&g_dq_rd, memory_order_acquire);   // 睡着时 g_dq_rd 不动，读它不会和录制线程抢缓存行
         if (!wb || (w > rd && w - rd >= wb)) dq_wake();   // 按批叫（wb > 0）：积压不够就让它睡着，等定时醒 / 下一次过线 / 清空来叫（w <= rd：别的生产者发布了更靠后的记录、已被取走，这一条也做完了，积压为零）
     }
+#ifdef NVK_DISPATCH_PROFILE
+    if (NVK_DISPATCH_PROFILE) rp_dp_switch(NVK_DISPATCH_PROFILE, NVK_DISPATCH_PROFILE->dq_parent);
+#endif
 }
 // copying helpers: a record is a fixed struct followed by its arrays
 #define DQ_ARR(T, p, n) ((n) && (p) ? (size_t)(n) * sizeof(T) : 0)

@@ -1,4 +1,5 @@
 #include "rp_res.h"
+#include "rp_longframe.h"
 // 弱链接[replay]：nvn_gpu_pool_update
 // 弱链接[replay]：nvn_gpu_pool_texture_at
 #include "rp_auto_window.h"
@@ -604,6 +605,8 @@ static int tex_pages_armed(const struct rp_tex *x, const tex_t *t) {
 }
 #include "rp_tex_bytes.inc"
 
+// 弱链接[replay]：nvn_dirty_log_read_range
+#pragma weak nvn_dirty_log_read_range   // 仅提供原始日志的宿主替身仍可走老读面
 struct tex_log_q { uintptr_t a, b; uint64_t ev; int hit; struct tex_byte_runs *runs; };
 static void tex_log_event(void *u, uintptr_t a, uintptr_t b) {
     struct tex_log_q *q = u;
@@ -625,9 +628,17 @@ static int tex_content_dirty(struct rp_tex *x, const tex_t *t) {
             runs.overflow = 0;
             q.runs = &runs;
         }
-        if (x->log_span == x->span && nvn_dirty_log_read(x->log_span, x->log_id, &x->log_cur, tex_log_event, &q)) {
-            rp_perf_add(RP_PERF_TEX_LOG_N, 1); rp_perf_add(RP_PERF_TEX_LOG_EV, q.ev);
-            return q.hit && (!q.runs || !tex_bytes_unchanged(x, t, &runs));
+        if (x->log_span == x->span) {
+            struct nvn_dirty_log_work work = {0};
+            const int ok = nvn_dirty_log_read_range ?
+                nvn_dirty_log_read_range(x->log_span, x->log_id, &x->log_cur, q.a, q.b, tex_log_event, &q, &work) :
+                nvn_dirty_log_read(x->log_span, x->log_id, &x->log_cur, tex_log_event, &q);
+            if (ok) {
+                rp_perf_add(RP_PERF_TEX_LOG_N, 1);
+                rp_perf_add(RP_PERF_TEX_LOG_EV, nvn_dirty_log_read_range ? work.slots + work.cached_events : q.ev);
+                if (work.blocks) rp_perf_add(RP_PERF_TEX_LOG_BLOCK, work.blocks);
+                return q.hit && (!q.runs || !tex_bytes_unchanged(x, t, &runs));
+            }
         }
         rp_perf_add(RP_PERF_TEX_LOG_FALLBACK, 1);
         tex_log_arm(x, t);
@@ -690,6 +701,8 @@ void rp_res_xfer_aborted(uint64_t sub) {
 }
 
 static int upload_all(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c, int track) {
+    struct rp_lf_scope lf = rp_lf_start();
+    // Logical source bytes for a full upload (layout, including padding).
     tex_bytes_drop(x);
     rp_perf_add(RP_PERF_TEX_UP_N, 1); rp_perf_add(RP_PERF_TEX_UP_KB, t->L.size / 1024);
     { const char *why = NULL; int lc = x->sparse ? 0 : linear_class(t, &why, 1);   // 真要传：线性渲染目标也按线性逐行拷（见 linear_class）   // 线性：走下面 nvn_deswizzle 的逐行拷贝（源行距由公共布局解释）；虚拟池里的 SPARSE 标志不是线性族
@@ -785,7 +798,10 @@ done:
             x->byte_upload_epoch = byte_cache->failure_epoch;
         }
     }
-    if (!rc) note_tex_upload(x);
+    if (!rc) {
+        rp_lf_end(lf, x->ever_uploaded ? LF_REUPLOAD : LF_FIRST_UPLOAD, t->L.size);
+        note_tex_upload(x);
+    }
     if (!rc && track) { x->stamp = st; x->uploaded = 1; x->unarmed = !armed; if (!armed) rp_perf_add(RP_PERF_TEX_UNARMED, 1); g_uploads++; }   // 加保护没落地：下一次必重传（rp_tex_resolve）
     if (x->sparse && !rc) {
         x->vgen = vg; x->nruns = 0;   // 重传之后第一次检查整段走，按新的 vgen / stamp 重建物理段缓存
@@ -847,6 +863,7 @@ static int upload_linear_dirty(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c) 
     }
     free(bits);
     if ((uint64_t)dirty_rows * 2 > rows) { free(run); return -1; }
+    struct rp_lf_scope lf = nrun ? rp_lf_start() : (struct rp_lf_scope){0};
     uint8_t *tmp = NULL; size_t tcap = 0; int rc = 0;
     for (uint32_t i = 0; i < nrun; i++) {
         const uint32_t r0 = run[i][0], nr = run[i][1] - r0;
@@ -859,7 +876,10 @@ static int upload_linear_dirty(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c) 
     }
     free(tmp); free(run);
     if (rc) return 1;
-    if (nrun) note_tex_upload(x);   // 脏页核对后实际没有上传任何行时，只刷新同步代号
+    if (nrun) {
+        rp_lf_end(lf, LF_REUPLOAD, (uint64_t)dirty_rows * row_bytes);
+        note_tex_upload(x);
+    }   // 脏页核对后实际没有上传任何行时，只刷新同步代号
     rp_perf_add(RP_PERF_TEX_UP_PART, 1);
     x->stamp = st; x->unarmed = !armed; if (!armed) rp_perf_add(RP_PERF_TEX_UNARMED, 1); g_uploads++;
     return 0;
@@ -1784,16 +1804,20 @@ static nvn_gpu_samp samp_create(const samp_par *p, const void *site) {
     return out;
 }
 
-nvn_gpu_samp rp_samp_by_id(int id) {
+// Caller holds g_rmu while looking up or creating the registered sampler.
+static nvn_gpu_samp samp_by_id_locked(int id) {
 #ifdef S2A_TEST_TREG_SCRUB
     rp_test_scalar_lookup(1);
 #endif
+    if (id < 0 || id >= g_nsreg || !g_sreg[id].ok) return NULL;
+    sreg_t *r = &g_sreg[id];
+    if (!r->s) r->s = samp_create(&r->p, r);
+    return r->s;
+}
+
+nvn_gpu_samp rp_samp_by_id(int id) {
     pthread_mutex_lock(&g_rmu);
-    nvn_gpu_samp s = NULL;
-    if (id >= 0 && id < g_nsreg && g_sreg[id].ok) {
-        if (!g_sreg[id].s) g_sreg[id].s = samp_create(&g_sreg[id].p, &g_sreg[id]);
-        s = g_sreg[id].s;
-    }
+    nvn_gpu_samp s = samp_by_id_locked(id);
     pthread_mutex_unlock(&g_rmu);
     return s;
 }
@@ -1814,14 +1838,15 @@ static int samp_linear(const samp_par *p) {
 // 采样器配上这张贴图：贴图的有效格式不能线性过滤（G710 的 RGBA16 UNORM、Adreno 830 的 D32S8 等）而采样器要线性过滤 / 级间插值 / 各向异性时，
 // 照常绑是未定义行为。改用同参数的最近点采样器（级间也取最近、关各向异性），按格式具名记 tex / filter_unsupported_fmt_0x..。整数格式本来就走最近点，不管。
 nvn_gpu_samp rp_samp_for_tex(int sid, int tid) {
-    nvn_gpu_samp s = rp_samp_by_id(sid);
-    if (!s) return s;
-    uint32_t fmt = 0; samp_par p; int have = 0;
+    uint32_t fmt = 0;
     pthread_mutex_lock(&g_rmu);
-    if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok) fmt = (uint32_t)(g_treg[tid].has_v && g_treg[tid].v.set_format ? g_treg[tid].v.format : g_treg[tid].t.d.format);
-    if (sid >= 0 && sid < g_nsreg && g_sreg[sid].ok) { p = g_sreg[sid].p; have = 1; }
+    nvn_gpu_samp s = samp_by_id_locked(sid);
+    if (s && tid >= 0 && tid < g_ntreg && g_treg[tid].ok && samp_linear(&g_sreg[sid].p)) {
+        const treg_t *t = &g_treg[tid];
+        fmt = t->has_v && t->v.set_format ? t->v.format : (uint32_t)t->t.d.format;
+    }
     pthread_mutex_unlock(&g_rmu);
-    if (!fmt || !have || !samp_linear(&p)) return s;
+    if (!fmt) return s;
     nvn_fmt_info fi; if (nvn_fmt_info_of(fmt, &fi) && (fi.kind == NVN_FMT_UINT || fi.kind == NVN_FMT_SINT)) return s;
     if (rp_fmt_caps(fmt) & NVN_GPU_FMT_FILTER) return s;
     { char nm[40]; snprintf(nm, sizeof nm, "filter_unsupported_fmt_0x%x", (unsigned)fmt); nvn_unimpl("tex", nm, NULL); }
