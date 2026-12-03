@@ -56,9 +56,13 @@ int  nvk_pp_state(nvk_pp *t, const void *key, int (*eq)(const void *, const void
                   void **obj, int *code, char *why, size_t why_cap);
 
 // 有界等待离开 COMPILING。wait_ms = 0：只查一次不等（SKIP 预算耗尽时的口径）。
-// 等待期间发生 reset 返回 ABSENT，输出保持空；尚在 COMPILING 的预算到期仍返回 TIMEOUT。
+// 等待期间发生 reset 或槽被淘汰返回 ABSENT，输出保持空；尚在 COMPILING 的预算到期仍返回 TIMEOUT。
 int  nvk_pp_wait(nvk_pp *t, const void *key, int (*eq)(const void *, const void *), uint32_t wait_ms,
                  void **obj, int *code, char *why, size_t why_cap);
+// As above, rejecting a new generation even if reset ran before this call entered the table.
+int  nvk_pp_wait_since(nvk_pp *t, uint64_t reset_generation, const void *key,
+                       int (*eq)(const void *, const void *), uint32_t wait_ms,
+                       void **obj, int *code, char *why, size_t why_cap);
 
 // late / stuck 项标（is_stuck=0 → late，否则 stuck）。项不在（已完成被淘汰）就无操作。
 void nvk_pp_mark(nvk_pp *t, const void *key, int (*eq)(const void *, const void *), int is_stuck);
