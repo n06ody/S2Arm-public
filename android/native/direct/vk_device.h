@@ -75,6 +75,8 @@ struct s2a_vk_device {
     // GPU 时间戳换算到游戏时钟需要用它求 GPU 域与 CLOCK_MONOTONIC 的偏移。
     int calibrated_timestamps;
     VkPhysicalDeviceFeatures core_features;
+    int robust_buffer_access2_enabled;
+    VkDeviceSize robust_uniform_alignment, robust_storage_alignment;
     uint32_t device_extension_count;
     // descriptor indexing 仅建可选设备能力；编译器的 non-uniform profile 仍独立关闭。
     // ext_state: -1 枚举失败（未知），0 未列出，1 列出。后续位为物理设备支持，不等于启用。

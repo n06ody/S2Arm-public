@@ -450,6 +450,17 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     cache_ctl_supported.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT;
     VkPhysicalDevicePipelineCreationCacheControlFeaturesEXT cache_ctl_enabled = {0};
     cache_ctl_enabled.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT;
+    const char *robust2_ext = NULL;
+    if (enabled_features.robustBufferAccess) {
+        if (has_device_extension(out->physical, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME))
+            robust2_ext = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
+        // Vulkan 的 KHR 别名与 EXT 共用结构和 sType；NDK 29 尚未声明 KHR 名。
+        else if (has_device_extension(out->physical, "VK_KHR_robustness2"))
+            robust2_ext = "VK_KHR_robustness2";
+    }
+    VkPhysicalDeviceRobustness2FeaturesEXT robust2_supported = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+    };
     {
         VkPhysicalDeviceFeatures2 query = {0};
         query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -475,6 +486,7 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
             query.pNext = &border;
         }
         if (descriptor_query) { descriptor_supported.pNext = query.pNext; query.pNext = &descriptor_supported; }
+        if (robust2_ext) { robust2_supported.pNext = query.pNext; query.pNext = &robust2_supported; }
         vkGetPhysicalDeviceFeatures2(out->physical, &query);
         if (descriptor_query) {
             out->descriptor_indexing_runtime = descriptor_supported.runtimeDescriptorArray == VK_TRUE;
@@ -514,6 +526,20 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
                                  cache_ctl_supported.pipelineCreationCacheControl == VK_TRUE;
     const char *device_ext[28];
     uint32_t device_ext_count = 0;
+    const uint32_t robust2_ext_at = device_ext_count;
+    if (robust2_supported.robustBufferAccess2) {
+        VkPhysicalDeviceRobustness2PropertiesEXT bounds = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_EXT,
+        };
+        VkPhysicalDeviceProperties2 properties = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &bounds,
+        };
+        vkGetPhysicalDeviceProperties2(out->physical, &properties);
+        out->robust_uniform_alignment = bounds.robustUniformBufferAccessSizeAlignment;
+        out->robust_storage_alignment = bounds.robustStorageBufferAccessSizeAlignment;
+        out->robust_buffer_access2_enabled = out->robust_uniform_alignment && out->robust_storage_alignment;
+        if (out->robust_buffer_access2_enabled) device_ext[device_ext_count++] = robust2_ext;
+    }
     if (hqr_enable) device_ext[device_ext_count++] = VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME;
     // 反馈没有独立的 feature 位。实例仍申请 1.1，物理设备报 1.3 也须实际启用 EXT。
     const int pipe_feedback_core = s2a_vk_effective_api(out->properties.apiVersion) >= VK_API_VERSION_1_3;
@@ -764,6 +790,14 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         cache_ctl_enabled.pNext = (void *)device_info.pNext;
         device_info.pNext = &cache_ctl_enabled;
     }
+    VkPhysicalDeviceRobustness2FeaturesEXT robust2_enabled = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+        .robustBufferAccess2 = VK_TRUE,
+    };
+    if (out->robust_buffer_access2_enabled) {
+        robust2_enabled.pNext = (void *)device_info.pNext;
+        device_info.pNext = &robust2_enabled;
+    }
     if (gpl.graphicsPipelineLibrary) {
         gpl.pNext = (void *)device_info.pNext;
         device_info.pNext = &gpl;
@@ -781,7 +815,22 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         S2A_DLOG("[s2a] vk graphics pipeline library: device create rejected (%d), retry without GPL\n", (int)device_result);
         device_result = vkCreateDevice(out->physical, &device_info, NULL, &out->device);
     }
+    if (out->robust_buffer_access2_enabled &&
+        (device_result == VK_ERROR_FEATURE_NOT_PRESENT || device_result == VK_ERROR_EXTENSION_NOT_PRESENT)) {
+        const uint32_t tail = device_info.enabledExtensionCount - robust2_ext_at - 1;
+        memmove(device_ext + robust2_ext_at, device_ext + robust2_ext_at + 1, tail * sizeof device_ext[0]);
+        device_info.enabledExtensionCount--;
+        device_info.pNext = robust2_enabled.pNext;
+        out->robust_buffer_access2_enabled = 0;
+        out->robust_uniform_alignment = out->robust_storage_alignment = 0;
+        out->device_extension_count = device_info.enabledExtensionCount;
+        S2A_DLOG("[s2a] vk robustness2: device create rejected (%d), retry with core robustness\n", (int)device_result);
+        device_result = vkCreateDevice(out->physical, &device_info, NULL, &out->device);
+    }
     if (device_result != VK_SUCCESS) return fail(why, why_size, "vkCreateDevice failed");
+    S2A_DLOG("[s2a] vk robust buffer access2: enabled=%d uniform_align=%llu storage_align=%llu\n",
+             out->robust_buffer_access2_enabled, (unsigned long long)out->robust_uniform_alignment,
+             (unsigned long long)out->robust_storage_alignment);
     if (hqr_enable) {
         out->reset_query_pool = (PFN_vkResetQueryPoolEXT)vkGetDeviceProcAddr(out->device, "vkResetQueryPoolEXT");
         out->host_query_reset_enabled = out->reset_query_pool != NULL;

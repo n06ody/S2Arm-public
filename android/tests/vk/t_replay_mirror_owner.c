@@ -22,6 +22,7 @@ static VkFence held_fence;
 static uint64_t hold_value = 1;
 static unsigned pre_writes, main_writes;
 static int land_override;
+static int basic_robustness;
 
 int nvn_plat_flag(const char *name, int fallback) {
     if (land_override && !strcmp(name, "nvk_land_readback")) return 1;
@@ -63,6 +64,18 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkQueueSubmit(VkQueue q, uint32_t n, const
     return rc;
 }
 
+extern __typeof__(vkGetPhysicalDeviceFeatures2) __real_vkGetPhysicalDeviceFeatures2;
+extern __typeof__(vkGetPhysicalDeviceFeatures2) __wrap_vkGetPhysicalDeviceFeatures2;
+VKAPI_ATTR void VKAPI_CALL __wrap_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice d, VkPhysicalDeviceFeatures2 *features) {
+    __real_vkGetPhysicalDeviceFeatures2(d, features);
+    if (basic_robustness) {
+        for (VkBaseOutStructure *p = features->pNext; p; p = p->pNext) {
+            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT)
+                ((VkPhysicalDeviceRobustness2FeaturesEXT *)p)->robustBufferAccess2 = VK_FALSE;
+        }
+    }
+}
+
 static void require_bytes(nvn_gpu_buf buf, unsigned n, uint8_t value) {
     const uint8_t *p = nvn_gpu_buf_cpu(buf);
     REQUIRE(p);
@@ -76,7 +89,7 @@ static void failed_done(void *user, const nvn_gpu_done *d) {
 extern void nvn_gpu_vk_test_set_fault(int mode);
 extern void nvn_gpu_vk_test_land_gate(VkResult (*gate)(uint64_t));
 
-static nvn_gpu_shader load_graphics_shader(const char *path, nvn_gpu_stage stage) {
+static nvn_gpu_shader load_shader(const char *path, nvn_gpu_stage stage, const nvn_gpu_layout *layout) {
     FILE *f = fopen(path, "rb");
     REQUIRE(f && !fseek(f, 0, SEEK_END));
     const long bytes = ftell(f);
@@ -85,9 +98,8 @@ static nvn_gpu_shader load_graphics_shader(const char *path, nvn_gpu_stage stage
     void *blob = malloc((size_t)bytes);
     REQUIRE(blob && fread(blob, 1, (size_t)bytes, f) == (size_t)bytes);
     fclose(f);
-    const nvn_gpu_layout layout = {0};
     const nvn_gpu_shader_src desc = {.kind = NVN_GPU_BLOB_SPIRV, .stage = stage, .entry = "main",
-                                    .blob = blob, .bytes = (size_t)bytes, .layout = &layout};
+                                    .blob = blob, .bytes = (size_t)bytes, .layout = layout};
     nvn_gpu_shader shader = NULL;
     GPU(nvn_gpu_shader_load(&desc, &shader, &err));
     free(blob);
@@ -130,8 +142,8 @@ static void run_vertex_fetch(const struct s2a_vk_device *dev, const char *vert, 
     nvn_gpu_view view;
     GPU(nvn_gpu_tex_create(&image, &tex, &err));
     GPU(nvn_gpu_view_create(tex, NULL, &view, &err));
-    nvn_gpu_shader vs = load_graphics_shader(vert, NVN_GPU_SH_VS);
-    nvn_gpu_shader fs = load_graphics_shader(frag, NVN_GPU_SH_FS);
+    nvn_gpu_shader vs = load_shader(vert, NVN_GPU_SH_VS, NULL);
+    nvn_gpu_shader fs = load_shader(frag, NVN_GPU_SH_FS, NULL);
     nvn_gpu_pipe_desc pipe_desc = {.cfmt = {NVN_FORMAT_RGBA8}, .samples = 1,
                                   .prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .origin_ll = 1};
     pipe_desc.st[NVN_GPU_SH_VS].sh = vs;
@@ -227,6 +239,93 @@ static void run_vertex_fetch(const struct s2a_vk_device *dev, const char *vert, 
     printf("RESULT: PASS（%s实际绘制 16 个绿像素，保住消费区间内的字节）\n", names[arm]);
 }
 
+static void run_descriptor_ranges(const struct s2a_vk_device *dev, const char *shader_path) {
+    REQUIRE(dev->core_features.robustBufferAccess);
+    const nvn_gpu_open_desc open = {.host_device = (void *)dev};
+    GPU(nvn_gpu_open(&open, &err));
+    // Test with the real device alignment. Keep the deliberately OOB word within the backing.
+    const VkPhysicalDeviceLimits *limits = &dev->properties.limits;
+    uint64_t stride = 4096;
+    if (stride < limits->minUniformBufferOffsetAlignment) stride = limits->minUniformBufferOffsetAlignment;
+    if (stride < limits->minStorageBufferOffsetAlignment) stride = limits->minStorageBufferOffsetAlignment;
+    if (stride < limits->minTexelBufferOffsetAlignment) stride = limits->minTexelBufferOffsetAlignment;
+    const uint64_t oob = stride + 1024;
+    const uint32_t input = basic_robustness ? 18 : 17;
+    const uint32_t texel = 23, poison = 0x53535353u;
+    uint8_t *initial = calloc(3, (size_t)stride);
+    REQUIRE(initial);
+    memcpy(initial, &input, sizeof input);
+    memcpy(initial + 2 * stride, &texel, sizeof texel);
+    nvn_gpu_buf mirror;
+    GPU(nvn_gpu_buf_create(3 * stride, NVN_GPU_MEM_SHARED, initial, &mirror, &err));
+    free(initial);
+    REQUIRE(nvn_gpu_buf_mirror_track(mirror, NULL, NULL));
+    nvn_gpu_view view;
+    GPU(nvn_gpu_view_create_buf(mirror, 2 * stride, sizeof texel, NVN_FORMAT_R32UI, &view, &err));
+
+    const nvn_gpu_layout_ent entries[] = {
+        {.cls = NVN_GPU_RES_UBO, .access = NVN_GPU_ACC_R, .binding = 0, .count = 1, .stages = 1u << NVN_GPU_SH_CS},
+        {.cls = NVN_GPU_RES_SSBO, .access = NVN_GPU_ACC_W, .binding = 1, .count = 1, .stages = 1u << NVN_GPU_SH_CS},
+        {.cls = NVN_GPU_RES_TBUF, .access = NVN_GPU_ACC_R, .binding = 2, .count = 1, .stages = 1u << NVN_GPU_SH_CS},
+    };
+    const nvn_gpu_layout layout = {.ent = entries, .nent = 3};
+    nvn_gpu_shader shader = load_shader(shader_path, NVN_GPU_SH_CS, &layout);
+    const nvn_gpu_stage_desc stage = {.sh = shader};
+    nvn_gpu_pipe pipe;
+    GPU(nvn_gpu_cpipe_get(&stage, NVN_GPU_PIPE_SYNC, &pipe, &err));
+    nvn_gpu_cmd c;
+    GPU(nvn_gpu_cmd_begin(NULL, &c, &err));
+    nvn_gpu_set_pipe(c, pipe);
+    const nvn_gpu_binding binds[] = {
+        {.ent = 0, .cls = NVN_GPU_RES_UBO, .u.b = {.buf = mirror, .len = 4}},
+        {.ent = 1, .cls = NVN_GPU_RES_SSBO, .u.b = {.buf = mirror, .off = stride, .len = 4}},
+        {.ent = 2, .cls = NVN_GPU_RES_TBUF, .u.view = view},
+    };
+    nvn_gpu_bind(c, NVN_GPU_SH_CS, binds, 3);
+    nvn_gpu_dispatch(c, pipe, 1, 1, 1, NULL, 0);
+    const uint64_t protected_offsets[] = {0, stride, 2 * stride};
+    for (unsigned i = 0; i < 3; i++) {
+        uint64_t bytes = sizeof poison;
+        REQUIRE(nvn_gpu_buf_mirror_upload(mirror, protected_offsets[i], &poison, &bytes, 0) == NVN_GPU_UPLOAD_MAIN);
+        REQUIRE(bytes == sizeof poison);
+    }
+    if (!basic_robustness) {
+        VkPhysicalDeviceRobustness2PropertiesEXT bounds = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_EXT,
+        };
+        VkPhysicalDeviceProperties2 properties = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &bounds,
+        };
+        vkGetPhysicalDeviceProperties2(dev->physical, &properties);
+        const uint64_t aligns[] = {bounds.robustUniformBufferAccessSizeAlignment,
+                                   bounds.robustStorageBufferAccessSizeAlignment};
+        for (unsigned i = 0; i < 2; i++) {
+            if (aligns[i] <= 4) continue;
+            const uint64_t padding = protected_offsets[i] + 4;
+            uint64_t one = 1;
+            REQUIRE(nvn_gpu_buf_mirror_upload(mirror, padding, &poison, &one, 0) == NVN_GPU_UPLOAD_MAIN);
+            REQUIRE(one == 1);
+        }
+    }
+    uint64_t bytes = sizeof poison;
+    const nvn_gpu_upload_route route = nvn_gpu_buf_mirror_upload(mirror, oob, &poison, &bytes, 0);
+    REQUIRE(bytes == sizeof poison);
+    REQUIRE(route == (basic_robustness ? NVN_GPU_UPLOAD_MAIN : NVN_GPU_UPLOAD_DIRECT) &&
+            "descriptor-disjoint upload must be direct only with precise robustness");
+    GPU(nvn_gpu_cmd_commit(c, 1, done, NULL, &err));
+    GPU(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &err));
+    uint32_t output, sentinel;
+    memcpy(&output, nvn_gpu_buf_cpu(mirror) + stride, sizeof output);
+    memcpy(&sentinel, nvn_gpu_buf_cpu(mirror) + oob, sizeof sentinel);
+    REQUIRE(output == input + texel && sentinel == (basic_robustness ? 0u : poison));
+    nvn_gpu_view_release(view);
+    nvn_gpu_shader_release(shader);
+    nvn_gpu_buf_release(mirror, NULL, NULL);
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
+    printf("RESULT: PASS（%s：UBO/SSBO/TBUF 交叠有序，实派发输出正确）\n",
+           basic_robustness ? "基础稳健访问保全镜像" : "Robustness2 直写相邻区间且丢弃越界写");
+}
+
 static VkResult allow_staging(uint64_t signal) { return VK_SUCCESS; }
 
 static void readback_done(void *user, const nvn_gpu_done *d) {
@@ -261,6 +360,7 @@ static void run_land_policy(const struct s2a_vk_device *dev, int staging) {
 }
 
 int main(int argc, char **argv) {
+    basic_robustness = argc == 3 && !strcmp(argv[1], "descriptor-basic");
     struct s2a_vk_device dev;
     char why[256];
     REQUIRE(!s2a_vk_device_create(&dev, why, sizeof why));
@@ -270,6 +370,7 @@ int main(int argc, char **argv) {
         else if (argc == 4 && !strcmp(argv[1], "instance")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_INSTANCE);
         else if (argc == 4 && !strcmp(argv[1], "zero")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_ZERO);
         else if (argc == 4 && !strcmp(argv[1], "indirect")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_INDIRECT);
+        else if (argc == 3 && (!strcmp(argv[1], "descriptor") || basic_robustness)) run_descriptor_ranges(&dev, argv[2]);
         else if (argc == 2 && !strcmp(argv[1], "land")) run_land_policy(&dev, 0);
         else if (argc == 2 && !strcmp(argv[1], "land-stage")) run_land_policy(&dev, 1);
         else REQUIRE(!"unknown test arm");

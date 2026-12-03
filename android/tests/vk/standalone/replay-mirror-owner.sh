@@ -9,7 +9,7 @@ mkdir -p "$out"
 : "${S2A_LAVAPIPE_ICD:?lavapipe required}"
 : "${S2A_VK_LAYER_DIR:?validation required}"
 [ -f "$repo/build/c883-ndk/vulkan/vulkan_core.h" ]
-for shader in tri3.vert mirror_fetch.vert solid_green.frag; do
+for shader in tri3.vert mirror_fetch.vert solid_green.frag mirror_descriptor.comp; do
     "${GLSLC:-glslc}" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/$shader" -o "$out/$shader.spv"
 done
 inc=(-I "$repo/build/c883-ndk")
@@ -23,7 +23,8 @@ done
 build_test() {
     cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -ffunction-sections -fdata-sections -DS2A_LAND_READBACK_TEST -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" \
-    -Wl,--gc-sections -Wl,--wrap=vkQueueSubmit,--wrap=vkGetDeviceProcAddr -lvulkan -lpthread -lm -o "$out/test"
+    -Wl,--gc-sections -Wl,--wrap=vkQueueSubmit,--wrap=vkGetDeviceProcAddr,--wrap=vkGetPhysicalDeviceFeatures2 \
+    -lvulkan -lpthread -lm -o "$out/test"
 }
 build_test
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
@@ -43,6 +44,8 @@ for dq in 0 1; do
     run_arm "instance-dq$dq" instance "$out/mirror_fetch.vert.spv" "$out/solid_green.frag.spv"
     run_arm "zero-dq$dq" zero "$out/mirror_fetch.vert.spv" "$out/solid_green.frag.spv"
     run_arm "indirect-dq$dq" indirect "$out/tri3.vert.spv" "$out/solid_green.frag.spv"
+    run_arm "descriptor-dq$dq" descriptor "$out/mirror_descriptor.comp.spv"
+    run_arm "descriptor-basic-dq$dq" descriptor-basic "$out/mirror_descriptor.comp.spv"
     run_arm "land-dq$dq" land
     run_arm "land-stage-dq$dq" land-stage
 done

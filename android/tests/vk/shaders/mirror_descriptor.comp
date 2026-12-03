@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std140) uniform Source { uint value; } ubo;
+layout(set = 0, binding = 1, std430) writeonly buffer Target { uint values[]; } ssbo;
+layout(set = 0, binding = 2) uniform usamplerBuffer texels;
+
+void main() {
+    ssbo.values[0] = ubo.value + texelFetch(texels, 0).r;
+    if (ubo.value == 17u) {
+        // The fixture binds one word. Robustness2 must discard this write.
+        ssbo.values[256] = 0xbadf00du;
+    }
+}

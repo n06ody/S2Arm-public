@@ -7222,7 +7222,7 @@ static int cmd_ref_texel_view(struct nvn_gpu_cmd_s *c, nvn_gpu_view handle, uint
         c->refs = p; c->refcap = cap;
     }
     c->refs[c->nrefs++] = (struct vk_ref){v, REF_VIEW};
-    if (g.dev->core_features.robustBufferAccess)
+    if (g.dev->core_features.robustBufferAccess && !g.dev->robust_buffer_access2_enabled)
         mirror_use(c, v->buf, 0, v->buf->bytes);
     else mirror_use(c, v->buf, v->buffer_off, v->buffer_bytes);
     return 1;
@@ -7302,9 +7302,24 @@ void nvn_gpu_bind(nvn_gpu_cmd ch, nvn_gpu_stage st, const nvn_gpu_binding *b, ui
             if (!cmd_ref_texel_view(c, b[i].u.view, b[i].cls)) return;
         }
         else if ((b[i].cls == NVN_GPU_RES_UBO || b[i].cls == NVN_GPU_RES_SSBO) && b[i].u.b.buf) {
-            // Vulkan robustBufferAccess 可把越界访问落到同一缓冲的描述符范围之外。
-            if (g.dev->core_features.robustBufferAccess) cmd_ref_whole(c, b[i].u.b.buf);
-            else cmd_ref_range(c, b[i].u.b.buf, b[i].u.b.off, b[i].u.b.len);
+            const nvn_gpu_buf buf = b[i].u.b.buf;
+            const uint64_t off = b[i].u.b.off;
+            uint64_t len = b[i].u.b.len;
+            if (g.dev->core_features.robustBufferAccess && !g.dev->robust_buffer_access2_enabled) {
+                // 基础稳健访问允许越界读写触及底层缓冲的其他字节。
+                cmd_ref_whole(c, buf);
+            } else {
+                if (g.dev->robust_buffer_access2_enabled && off <= buf->bytes && len <= buf->bytes - off) {
+                    // Robustness2 允许 UBO/SSBO 的检查范围向上对齐，尾部 padding 也属于潜在访问。
+                    const uint64_t align = b[i].cls == NVN_GPU_RES_UBO ? g.dev->robust_uniform_alignment
+                                                                      : g.dev->robust_storage_alignment;
+                    const uint64_t tail = buf->bytes - off - len;
+                    const uint64_t rem = len % align;
+                    const uint64_t padding = rem ? align - rem : 0;
+                    len += padding < tail ? padding : tail;
+                }
+                cmd_ref_range(c, buf, off, len);
+            }
         }
         count++;
     }
@@ -7825,6 +7840,9 @@ static void mirror_draw_vbufs(struct nvn_gpu_cmd_s *c, const nvn_gpu_draw_args *
             const uint64_t lo = first * stride + p->vfetch[s].first;
             const uint64_t hi = last * stride + attr_end;
             mirror_use(c, b, off + lo, hi - lo);
+        } else if (g.dev->robust_buffer_access2_enabled && off < b->bytes) {
+            // 仍未知顶点序号，但 Robustness2 保证不会读到 Vulkan 绑定点之前。
+            mirror_use(c, b, off, b->bytes - off);
         } else mirror_use(c, b, 0, b->bytes);
     }
 }
