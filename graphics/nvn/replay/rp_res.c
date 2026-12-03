@@ -690,6 +690,7 @@ void rp_res_xfer_aborted(uint64_t sub) {
 }
 
 static int upload_all(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c, int track) {
+    const size_t byte_hint = tex_bytes_hint(x, t);
     tex_bytes_drop(x);
     rp_perf_add(RP_PERF_TEX_UP_N, 1); rp_perf_add(RP_PERF_TEX_UP_KB, t->L.size / 1024);
     { const char *why = NULL; int lc = x->sparse ? 0 : linear_class(t, &why, 1);   // 真要传：线性渲染目标也按线性逐行拷（见 linear_class）   // 线性：走下面 nvn_deswizzle 的逐行拷贝（源行距由公共布局解释）；虚拟池里的 SPARSE 标志不是线性族
@@ -724,18 +725,21 @@ static int upload_all(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c, int track
         if (!src) { nvn_unimpl("limit", "tex_outside_pool_copy_alloc", t); return -1; }
         if (track) { tex_log_arm(x, t); nvn_dirty_protect(t->mem + wlo, whi - wlo); st = nvn_dirty_now(); x->span = nvn_dirty_span(t->mem + wlo, whi - wlo); armed = tex_pages_armed(x, t); }   // 先保护、取代号、再读：取代号之后的写下次查得到
     }
+    uint32_t levels = t->d.levels ? t->d.levels : 1, layers = t->L.layers ? t->L.layers : 1;
     struct tex_byte_cache *byte_cache = NULL;
+    uint8_t *byte_snapshot = NULL;
     if (track && !x->sparse && bw > 1 && bh > 1 && !wlo && whi == t->L.size &&
         t->L.size && t->L.size <= TEX_BYTES_ONE_MAX && armed && x->log_ok) {
         if (g_tex_bytes_on < 0) g_tex_bytes_on = nvn_plat_flag("nvk_tex_byte_equal", 2);
         if (g_tex_bytes_on == 1 || (g_tex_bytes_on == 2 && rp_auto_probe(&g_tex_auto))) {
-            byte_cache = tex_bytes_capture(x, t, st);
+            const int multi_read = candidate || levels > 1 || layers > 1;
+            byte_cache = tex_bytes_capture(x, t, st, byte_hint, multi_read ? &byte_snapshot : NULL);
             // Charge every capture attempt, including cold textures that are never read again.
             if (g_tex_bytes_on == 2) rp_auto_observe(&g_tex_auto, 0, t->L.size, 0);
         }
-        if (byte_cache) src = byte_cache->bytes;
+        if (byte_cache && byte_cache->kept == byte_cache->len) src = tex_bytes_data(byte_cache);
+        else if (byte_snapshot) src = byte_snapshot;
     }
-    uint32_t levels = t->d.levels ? t->d.levels : 1, layers = t->L.layers ? t->L.layers : 1;
     int is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
     const int one_d = t->d.target == NVN_TEXTURE_TARGET_1D || t->d.target == NVN_TEXTURE_TARGET_1D_ARRAY;   // 一维每层一行；一维数组的 height 是层数，不是行数（#1810）
     uint8_t *tmp = NULL; size_t cap = 0; int rc = 0;
@@ -779,12 +783,21 @@ done:
     if (byte_cache) {
         if (rc) tex_bytes_free(byte_cache);
         else {
-            x->byte_cache = byte_cache;
-            tex_bytes_promote(byte_cache);
             g_tex_bytes_upload_sub = x->byte_upload_sub = rp_sub_serial();
             x->byte_upload_epoch = byte_cache->failure_epoch;
+            // A single-read upload can consume the protected guest source
+            // directly. Its saved pages are valid only if that read saw the
+            // same version as the earlier capture.
+            if (src == t->mem && !tex_bytes_stable(x, t, byte_cache->map, byte_cache->cursor, st)) {
+                tex_bytes_free(byte_cache);
+                armed = 0;
+            } else {
+                x->byte_cache = byte_cache;
+                tex_bytes_promote(byte_cache);
+            }
         }
     }
+    free(byte_snapshot);
     if (!rc) note_tex_upload(x);
     if (!rc && track) { x->stamp = st; x->uploaded = 1; x->unarmed = !armed; if (!armed) rp_perf_add(RP_PERF_TEX_UNARMED, 1); g_uploads++; }   // 加保护没落地：下一次必重传（rp_tex_resolve）
     if (x->sparse && !rc) {
