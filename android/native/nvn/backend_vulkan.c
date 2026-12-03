@@ -59,7 +59,7 @@
 #include "vk_device.h"
 #include "spirv_storage.h"   // 顶点阶段的存储写检查（与直连接纳同一份，按 Vulkan 规范的 NonWritable 判）
 #include "spirv_workgroup.h" // 最终 SPIR-V 的实际计算工作组尺寸（含 WorkgroupSize 的优先级）
-#include "spirv_write_bound.h"
+#include "spirv_ubo_bound.h"
 #include "spirv_compliance.h"   // #1865 统一装载闸：能力 / 扩展 / 存储类字节声明扫描
 #include "../capprobe/capprobe.h"
 #include "direct/sha256.h"
@@ -248,6 +248,7 @@ struct nvn_gpu_shader_s {
     const char *missing_vertex_feature;   // #1072：顶点阶段写存储 / 写裁剪、剔除距离要的特性设备没启用（特性名）；NULL = 不缺
     nvn_gpu_stage stage;
     uint8_t precompiled;
+    uint32_t *ubo_read_ends;
     struct s2a_write_bound *write_bounds;  // immutable, indexed by the shader layout entry
     uint8_t stage_key[8], spirv_digest[32];  // 库阶段键与实际交给 Vulkan 的模块摘要
     uint8_t src_key[8];          // 装载时调用方给的阶段键（现编 / 出库都有，只作日志；stage_key 只在出库件上填）
@@ -4302,6 +4303,7 @@ static void destroy_shader_objects(VkDevice dev, struct nvn_gpu_shader_s *sh) {
         free(sh->half_store->source);
         free(sh->half_store);
     }
+    free(sh->ubo_read_ends);
     free(sh->write_bounds);
     free(sh);
 }
@@ -4699,6 +4701,8 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
             destroy_shader_objects(g.d, sh);
             return fail(err, NVN_GPU_E_OOM, "FP16 3D 存储：着色器选靶分配失败");
         }
+        if (module_result == VK_SUCCESS)
+            sh->ubo_read_ends = s2a_spirv_ubo_bounds(ci.pCode, ci.codeSize, sh->ents, sh->nent);
         if (module_result == VK_SUCCESS && sh->stage == NVN_GPU_SH_CS && nvn_plat_flag("nvk_land_bound", 1))
             sh->write_bounds = s2a_spirv_write_bounds(ci.pCode, ci.codeSize, sh->entry, sh->ents, sh->nent);
         if (module_result == VK_SUCCESS && s->stage == NVN_GPU_SH_FS && g.float_blend_nan_guard) {
@@ -4746,6 +4750,12 @@ int nvn_vk_cold_shader_digest(nvn_gpu_shader shader, uint8_t sha[32]) {
     if (!g.cold_enabled || !shader || shader->stage != NVN_GPU_SH_FS || !shader->mod) return 0;
     memcpy(sha, shader->spirv_digest, 32);
     return 1;
+}
+
+uint32_t nvn_gpu_shader_ubo_read_end(nvn_gpu_shader sh, unsigned index, unsigned set, unsigned binding) {
+    if (!sh || !sh->ubo_read_ends || index >= sh->nent || sh->ents[index].set != set ||
+        sh->ents[index].binding != binding) return 0;
+    return sh->ubo_read_ends[index];
 }
 
 uint64_t nvn_gpu_shader_write_end(nvn_gpu_shader sh, unsigned index, unsigned set, unsigned binding, uint32_t groups_x) {

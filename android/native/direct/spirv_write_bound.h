@@ -14,7 +14,7 @@ struct wb_id {
   const uint32_t* def;
   uint32_t set, binding, builtin, stride, entry_block, visit;
   uint32_t values[2], stores;
-  unsigned escaped : 1, chained : 1, member_zero : 1, block : 1, init_checked : 1, initialized : 1;
+  unsigned escaped : 1, loaded : 1, chained : 1, member_zero : 1, block : 1, init_checked : 1, initialized : 1;
 };
 
 struct wb_module {
@@ -61,6 +61,8 @@ static int wb_index(struct wb_module* m) {
       return 0;
     switch (op) {
       case SpvOpTypeInt:
+      case SpvOpTypeVector:
+      case SpvOpTypeArray:
       case SpvOpTypePointer:
         result = 1;
         min = 4;
@@ -168,8 +170,10 @@ static int wb_index(struct wb_module* m) {
       unsigned def = wb_op(d->def);
       if (def != SpvOpVariable && def != SpvOpAccessChain && def != SpvOpInBoundsAccessChain)
         continue;
-      if (op == SpvOpLoad && j == 3)
+      if (op == SpvOpLoad && j == 3) {
+        d->loaded = 1;
         continue;
+      }
       if (op == SpvOpStore && j == 1 && wb_len(p) >= 3) {
         if (d->stores < 2)
           d->values[d->stores] = p[2];

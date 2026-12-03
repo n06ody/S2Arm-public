@@ -319,6 +319,8 @@ typedef struct {
 nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out, nvn_gpu_err *err);
 // [提交] 可选反射：直接计算派发写该描述符的保守字节末端（相对窗口）；0 表示未知。
 uint64_t nvn_gpu_shader_write_end(nvn_gpu_shader sh, unsigned index, unsigned set, unsigned binding, uint32_t groups_x);
+// 最终模块在这个 UBO 中可能读取的字节末端（开区间）；0 表示未知。
+uint32_t nvn_gpu_shader_ubo_read_end(nvn_gpu_shader sh, unsigned index, unsigned set, unsigned binding);
 void nvn_gpu_shader_release(nvn_gpu_shader s);
 
 // ---------- 管线 ----------

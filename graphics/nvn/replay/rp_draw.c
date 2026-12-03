@@ -116,9 +116,24 @@ const char *nvk_shader_cs_lib_note(const uint8_t key[8]) __attribute__((weak)); 
 // 一个字：常量槽 reg 的字节 off 处，编码这一刻从游戏内存读（同 NVN_RB_CBUF 绑的就是这一刻的内容）；槽没绑、越界、不在登记过的池里读作 0（iOS：空槽）
 // 用户常量缓冲的有效长度：NVN 声明为 64 KiB（MAX_UNIFORM_BUFFER_SIZE、Ryujinx ConstantBufferSize），
 // 超出按 64 KiB 截短。准备阶段（预解析镜像）与发绑定两处必须用同一个值，否则镜像长度与绑定长度各算各的。
-static inline uint64_t cbuf_len(const p_bind_buf *ub) {
+// 弱链接[replay]：nvn_gpu_shader_ubo_read_end
+#pragma weak nvn_gpu_shader_ubo_read_end
+static uint64_t cbuf_bind_len(const struct rp_prog *pg, unsigned stage, unsigned index, const p_bind_buf *ub) {
     enum { CBUF_SHADER_BYTES = 0x10000 };
-    return ub->size < CBUF_SHADER_BYTES ? ub->size : CBUF_SHADER_BYTES;
+    const uint64_t full = ub->size < CBUF_SHADER_BYTES ? ub->size : CBUF_SHADER_BYTES;
+    if (!nvn_gpu_shader_ubo_read_end || (stage == NVN_GPU_SH_FS && pg->cold)) return full;
+    const nvn_gpu_layout_ent *ent = &rp_prog_ent(pg, stage)[index];
+    const uint32_t end = nvn_gpu_shader_ubo_read_end(pg->sh[stage], index, ent->set, ent->binding);
+    if (!end || end >= full) return full;
+    // 合并的管线描述符也供其它阶段读取；一个阶段的证明只能缩短独占绑定。
+    for (unsigned other = 0; other < RP_PROG_STAGES; other++) {
+        if (other == stage) continue;
+        for (unsigned j = 0; j < pg->nent[other]; j++) {
+            const nvn_gpu_layout_ent *peer = &rp_prog_ent(pg, other)[j];
+            if (peer->set == ent->set && peer->binding == ent->binding) return full;
+        }
+    }
+    return end;
 }
 
 static uint32_t ubo_word(int st, unsigned reg, unsigned off) {
@@ -1100,8 +1115,7 @@ enum cbuf_source { CBUF_STAGED, CBUF_MIRROR, CBUF_UNPREPARED, CBUF_UNBINDABLE };
 // A completion may land the write between draw preparation and binding. Both
 // descriptor binding and hazard tracking must choose the current source.
 static enum cbuf_source cbuf_mirror(nvn_gpu_cmd c, int st, unsigned entry,
-                                    const p_bind_buf *ub, nvn_gpu_binding *binding) {
-    const uint64_t len = cbuf_len(ub);
+                                    const p_bind_buf *ub, uint64_t len, nvn_gpu_binding *binding) {
     if (!rp_buf_gpu_pending(ub->addr, len)) return CBUF_STAGED;
     nvn_gpu_buf buf;
     uint64_t off;
@@ -1593,14 +1607,14 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
                 const p_bind_buf *ub = &rp_S.ubo[st][e->src_reg];
                 if (!ub->addr || !ub->size) return skip("uniform_buffer_unbound", rec);
                 // 用户常量缓冲声明为 64 KiB（MAX_UNIFORM_BUFFER_SIZE、Ryujinx ConstantBufferSize）。
-                const uint64_t len = cbuf_len(ub);   // 与准备阶段同一个有效长度
+                const uint64_t len = cbuf_bind_len(pg, pi, i, ub);   // 与准备阶段同一个有效长度
                 const nvn_gpu_caps *cp = caps_cached();
                 // 设备范围不能作为裁剪上限，否则着色器仍可能访问被截掉的字节。
                 // 在交给后端前具名跳过此笔，避免后端的范围错误使整段作废。
                 if (cp->max_ubo_range && len > cp->max_ubo_range) return skip("uniform_buffer_exceeds_device_range", rec);
                 if (!rp_pool_find(ub->addr, len, NULL, NULL)) return skip("uniform_buffer_outside_pools", rec);
                 rp_perf_add(RP_PERF_UBO_N, 1); rp_perf_add(RP_PERF_UBO_KB, len >> 10);
-                const enum cbuf_source source = cbuf_mirror(c, st, i, ub, o);
+                const enum cbuf_source source = cbuf_mirror(c, st, i, ub, len, o);
                 if (source == CBUF_MIRROR) {
                     rp_perf_add(RP_PERF_UBO_MIRROR_N, 1);
                     if (btm) g_bt[4] += dt_now() - cbuf_t0;
@@ -2212,7 +2226,7 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
         if (e->src_kind != NVN_RB_CBUF || e->src_reg >= 16) continue;
         const p_bind_buf *ub = &rp_S.ubo[st][e->src_reg];
         if (!ub->addr || !ub->size) continue;
-        const uint64_t len = cbuf_len(ub);   // 与发绑定同一口径（#2125：声明 64 KiB，超出按它截短）
+        const uint64_t len = cbuf_bind_len(g_prog, st, i, ub);
         const nvn_gpu_caps *cp = caps_cached();
         if (cp->max_ubo_range && len > cp->max_ubo_range) continue;   // 这一笔在 bind_stage_at 开头会被具名跳过，不用预解析
         if (!rp_buf_gpu_pending(ub->addr, len)) continue;   // 没有 GPU 待写回：照旧暂存，不需要镜像
@@ -2531,7 +2545,8 @@ afbc_draw_rebind:;
             const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
             if (e->src_kind == NVN_RB_CBUF) {
                 nvn_gpu_binding mirror;
-                if (cbuf_mirror(c, st, i, &rp_S.ubo[st][e->src_reg], &mirror) == CBUF_MIRROR)
+                const p_bind_buf *ub = &rp_S.ubo[st][e->src_reg];
+                if (cbuf_mirror(c, st, i, ub, cbuf_bind_len(g_prog, st, i, ub), &mirror) == CBUF_MIRROR)
                     ACCESS_READ(compute_read_buf(mirror.u.b.buf, mirror.u.b.off, mirror.u.b.len));
                 continue;
             }

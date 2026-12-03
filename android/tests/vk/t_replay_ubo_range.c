@@ -25,7 +25,18 @@ const char *const *nvn_plat_vk_instance_exts(uint32_t *n){*n=0;return NULL;}
 VkResult nvn_plat_vk_surface_create(VkInstance i,void *w,VkSurfaceKHR *s){(void)i;(void)w;*s=VK_NULL_HANDLE;return VK_ERROR_EXTENSION_NOT_PRESENT;}
 int nvn_plat_window_size(void *w,uint32_t *x,uint32_t *y){(void)w;(void)x;(void)y;return 0;}
 void nvn_plat_safepoint(void){}
+enum cbuf_case { LAST_VECTOR, STATIC_VECTOR, DYNAMIC_VECTOR, SHARED_BINDING };
 static int split_ubo;
+static unsigned range_count;
+static uint64_t fs_ranges[2], c1_ranges[2];
+extern __typeof__(nvn_gpu_bind) __real_nvn_gpu_bind;
+void __wrap_nvn_gpu_bind(nvn_gpu_cmd cmd, nvn_gpu_stage stage, const nvn_gpu_binding *bindings, uint32_t count) {
+    if (stage == NVN_GPU_SH_FS && count == 2 && range_count < 2) {
+        fs_ranges[range_count] = bindings[0].u.b.len;
+        c1_ranges[range_count++] = bindings[1].u.b.len;
+    }
+    __real_nvn_gpu_bind(cmd, stage, bindings, count);
+}
 int nvn_plat_flag(const char *n,int d){return !strcmp(n,"nvk_ubo_dirty_split") && split_ubo >= 0 ? split_ubo : d;}
 void nvn_plat_log(int l,const char *c,const char *s){(void)l;fprintf(stderr,"[%s] %s\n",c?c:"",s?s:"");}
 static void done(void *u,const nvn_gpu_done *d){(void)u;(void)d;}
@@ -94,7 +105,7 @@ void rp_pass_force_feedback(void) {}   // 高级混合每笔强制重拍（rp_dr
 static void pass(nvn_gpu_cmd c,int clear){nvn_gpu_pass_desc p={0};p.ncolor=1;p.color[0].view=target_view;p.color[0].load=clear?NVN_GPU_LOAD_CLEAR:NVN_GPU_LOAD_LOAD;p.color[0].store=NVN_GPU_STORE_STORE;p.color[0].clear.f[3]=1;p.w=p.h=64;p.layers=1;nvn_gpu_pass_begin(c,&p);pass_open=1;}
 int rp_pass_begin(nvn_gpu_cmd c){if(!pass_open)pass(c,0);return 1;}void rp_pass_flush(nvn_gpu_cmd c){if(pass_open){nvn_gpu_pass_end(c);pass_open=0;}}
 // 片元着色器读取常量缓冲声明的最后 16 字节。两臂仅改变游戏绑定长度。
-static void run_case(struct s2a_vk_device *device, const char *dir, uint64_t size) {
+static void run_case(struct s2a_vk_device *device, const char *dir, uint64_t size, enum cbuf_case kind) {
     nvn_gpu_open_desc open = {.host_device = device, .app_label = "real-replay-ubo-range"};
     GPU(nvn_gpu_open(&open, &err));
     nvn_gpu_caps caps;
@@ -108,9 +119,30 @@ static void run_case(struct s2a_vk_device *device, const char *dir, uint64_t siz
         .set = 0, .binding = 1, .cls = NVN_GPU_RES_UBO, .src_kind = NVN_RB_CBUF,
         .src_reg = 0, .count = 1, .access = NVN_GPU_ACC_R, .stages = 1u << NVN_GPU_SH_FS
     };
-    nvn_gpu_layout layout = {.ent = ent, .nent = 1};
-    prog.sh[0] = shader(dir, "quad.vert", NVN_GPU_SH_VS, NULL);
-    prog.sh[1] = shader(dir, "replay_ubo_range.frag", NVN_GPU_SH_FS, &layout);
+    uint32_t bank[576] = {0};
+    if (kind != LAST_VECTOR) {
+        bank[572] = 7;  // 程序常量段最后一组向量，含 4 字节补齐。
+        prog.c1[1] = (const uint8_t *)bank;
+        prog.c1_len[1] = sizeof bank - 4;
+        prog.c1_ok = 2;
+        prog.nent[1] = 2;
+        ent[1] = ent[0];
+        ent[1].src_kind = NVN_RB_C1;
+        ent[1].binding = 2;
+    }
+    nvn_gpu_layout layout = {.ent = ent, .nent = prog.nent[1]};
+    if (kind == SHARED_BINDING) {
+        prog.nent[0] = 1;
+        prog.ent[0][0] = ent[0];
+        prog.ent[0][0].stages = 1u << NVN_GPU_SH_VS;
+        nvn_gpu_layout vs = {.ent = prog.ent[0], .nent = 1};
+        prog.sh[0] = shader(dir, "shared_ubo_high.vert", NVN_GPU_SH_VS, &vs);
+    } else {
+        prog.sh[0] = shader(dir, "quad.vert", NVN_GPU_SH_VS, NULL);
+    }
+    const char *fragment = kind == LAST_VECTOR ? "replay_ubo_range.frag" :
+                           kind == DYNAMIC_VECTOR ? "c1_ubo_dynamic.frag" : "c1_ubo_trim.frag";
+    prog.sh[1] = shader(dir, fragment, NVN_GPU_SH_FS, &layout);
     prog.attr_mask = 3;
     prog.color_out_mask = 15;
 
@@ -123,11 +155,17 @@ static void run_case(struct s2a_vk_device *device, const char *dir, uint64_t siz
         vertices[i][3] = vertices[i][7] = 1;
     }
     memset(guest + UBO_OFF, 0xEE, (size_t)size);
-    const uint32_t color[4] = {17, 34, 51, 255};
-    memcpy(guest + UBO_OFF + CBUF_BYTES - sizeof color, color, sizeof color);
+    const size_t offset = kind == STATIC_VECTOR || kind == SHARED_BINDING ? 16 : CBUF_BYTES - 16;
+    const uint32_t color[4] = {17, 34 - bank[572], 51, 255};
+    memcpy(guest + UBO_OFF + offset, color, sizeof color);
 
-    const uint32_t second_color[4] = {119, 68, 85, 255};
-    memcpy(guest + GUEST_BYTES + UBO_OFF + CBUF_BYTES - sizeof second_color, second_color, sizeof second_color);
+    const uint32_t second_color[4] = {119, 68 - bank[572], 85, 255};
+    memcpy(guest + GUEST_BYTES + UBO_OFF + offset, second_color, sizeof second_color);
+    if (kind == SHARED_BINDING) {
+        const uint32_t visible = 7;
+        memcpy(guest + UBO_OFF + CBUF_BYTES - 16, &visible, sizeof visible);
+        memcpy(guest + GUEST_BYTES + UBO_OFF + CBUF_BYTES - 16, &visible, sizeof visible);
+    }
 
     nvn_gpu_tex_desc td = {0};
     td.d.target = NVN_TEXTURE_TARGET_2D;
@@ -157,6 +195,8 @@ static void run_case(struct s2a_vk_device *device, const char *dir, uint64_t siz
     rp_S.poly.mode = NVN_POLYGON_MODE_FILL;
     rp_S.ubo[1][0].addr = (uint64_t)(uintptr_t)(guest + UBO_OFF);
     rp_S.ubo[1][0].size = size;
+    if (kind == SHARED_BINDING) rp_S.ubo[0][0] = rp_S.ubo[1][0];
+    range_count = 0;
 
     GPU(nvn_gpu_cmd_begin(NULL, &active, &err));
     serial++;
@@ -172,6 +212,11 @@ static void run_case(struct s2a_vk_device *device, const char *dir, uint64_t siz
     REQUIRE(rp_state_op(OP_SCISSOR, &right, sizeof right));
     REQUIRE(rp_state_op(OP_BIND_UBO, &rebound, sizeof rebound));
     REQUIRE(rp_args_ubo[1] == (split_ubo < 0));
+    if (kind == SHARED_BINDING) {
+        p_bind_buf vs = rebound;
+        vs.stage = 0;
+        REQUIRE(rp_state_op(OP_BIND_UBO, &vs, sizeof vs));
+    }
     rp_draw(active, &draw, NULL, &draw);
     rp_pass_flush(active);
     nvn_gpu_copy_tex_buf(active, tex, 0, 0, NULL, readback, 0, 256, 16384);
@@ -189,6 +234,15 @@ static void run_case(struct s2a_vk_device *device, const char *dir, uint64_t siz
     REQUIRE(emitted == before + 2);
     REQUIRE(nvn_unimpl_kinds() == 0);
     failures += bad;
+    if (kind != LAST_VECTOR) {
+        uint64_t expected_range = kind == STATIC_VECTOR ? 32 : CBUF_BYTES;
+        printf("CBUF kind=%d bindings=%u ranges=%llu,%llu want=%llu C1=%llu,%llu bad_pixels=%u/4096\n",
+               kind, range_count, (unsigned long long)fs_ranges[0], (unsigned long long)fs_ranges[1],
+               (unsigned long long)expected_range, (unsigned long long)c1_ranges[0],
+               (unsigned long long)c1_ranges[1], bad);
+        failures += range_count != 2 || fs_ranges[0] != expected_range || fs_ranges[1] != expected_range;
+        failures += c1_ranges[0] != sizeof bank || c1_ranges[1] != sizeof bank;
+    }
 
     rp_draw_reset();
     rp_buf_reset();
@@ -283,9 +337,13 @@ int main(int argc, char **argv) {
     printf("device: %s, maxUniformBufferRange=%llu\n", device.properties.deviceName, (unsigned long long)max_ubo);
     REQUIRE(max_ubo >= CBUF_BYTES && max_ubo + 0x8000 <= GUEST_BYTES - UBO_OFF);
     for (split_ubo = -1; split_ubo <= 0; split_ubo++) {
-        run_case(&device, argv[1], CBUF_BYTES);
-        run_case(&device, argv[1], max_ubo + 0x8000);
+        run_case(&device, argv[1], CBUF_BYTES, LAST_VECTOR);
+        run_case(&device, argv[1], max_ubo + 0x8000, LAST_VECTOR);
     }
+    split_ubo = -1;
+    run_case(&device, argv[1], CBUF_BYTES, STATIC_VECTOR);
+    run_case(&device, argv[1], CBUF_BYTES, DYNAMIC_VECTOR);
+    run_case(&device, argv[1], CBUF_BYTES, SHARED_BINDING);
     run_empty_writer(&device, argv[1], 63);
     run_empty_writer(&device, argv[1], 64);
     REQUIRE(!s2a_vk_device_destroy(&device, 1));
