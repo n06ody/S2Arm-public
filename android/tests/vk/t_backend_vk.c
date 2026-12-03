@@ -11270,11 +11270,11 @@ static void land_done(void *user, const nvn_gpu_done *done) {
     atomic_store(&result->called, 1);
 }
 
-static void test_land_readback(int fail_invalidate, int use_default) {
+static void test_land_readback(int fail_invalidate) {
     memset(&g_desc, 0, sizeof g_desc);
     g_desc.host_device = &g_dev;
     g_desc.app_label = "land-readback";
-    g_land_test_on = use_default ? -1 : 1;
+    g_land_test_on = 1;
     if (!open_backend()) {
         g_land_test_on = -1;
         return;
@@ -11364,18 +11364,18 @@ static void land_direct_done(void *user, const nvn_gpu_done *done) {
     r->sparse = !nvn_gpu_readback_next(mask, LAND_BITMAP_BYTES, &cursor, &start, &end);
 }
 
-static void test_land_explicit_off(const char *dir) {
+static void test_land_direct(const char *dir, int explicit_off) {
     memset(&g_desc, 0, sizeof g_desc);
     g_desc.host_device = &g_dev;
-    g_desc.app_label = "land-explicit-off";
-    g_land_test_on = 0;
+    g_desc.app_label = explicit_off ? "land-explicit-off" : "land-default";
+    g_land_test_on = explicit_off ? 0 : -1;
     if (open_backend()) {
         // A cached/coherent software mapping would otherwise bypass staging even in mode 1.
         nvn_gpu_vk_test_land_gate(land_wait_for_later_gpu);
         nvn_gpu_err err = {0};
         nvn_gpu_cmd c = begin_cmd();
         CHECK(!nvn_gpu_readback_enabled() && !nvn_gpu_readback_cmd_enabled(c),
-              "land: explicit 0 disables staging; an empty segment needs no readback plan");
+              "land: direct mode disables staging; an empty segment needs no readback plan");
         char path[512];
         snprintf(path, sizeof path, "%s/comp.comp.spv", dir);
         size_t size = 0;
@@ -11404,11 +11404,11 @@ static void test_land_explicit_off(const char *dir) {
             nvn_gpu_set_pipe(c, pipe);
             nvn_gpu_bind(c, NVN_GPU_SH_CS, &binding, 1);
             nvn_gpu_dispatch(c, pipe, 4, 1, 1, NULL, 0);
-            CHECK(nvn_gpu_readback_cmd_enabled(c), "land: explicit 0 must still plan a complete bitmap");
+            CHECK(nvn_gpu_readback_cmd_enabled(c), "land: direct mode must still plan a complete bitmap");
             nvn_gpu_readback_span span = {.src = mirror, .bytes = LAND_BITMAP_BYTES,
                                           .readback_offset = UINT64_MAX, .compute_writes_only = 1};
             CHECK(nvn_gpu_readback_record(c, &span, 1) == 0 && span.readback_offset == UINT64_MAX,
-                  "land: bitmap under explicit 0 must read from the source mirror");
+                  "land: direct bitmap must read from the source mirror");
             CHECK(OK(nvn_gpu_cmd_commit(c, 1, land_direct_done, &result, &err)), "land: direct bitmap submit %s", err.why);
             CHECK(OK(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &err)), "land: direct bitmap wait %s", err.why);
             uint32_t expected[sizeof result.guest / sizeof(uint32_t)];
@@ -11417,11 +11417,12 @@ static void test_land_explicit_off(const char *dir) {
             for (unsigned i = 0; i < 64; i++) expected[i] = i + 1;
             const int matched = result.sparse && !memcmp(result.guest, expected, sizeof expected);
             CHECK(matched, "land: bitmap must land exactly one source page and preserve clean guest bytes");
-            if (matched) puts("LAND_READBACK explicit 0: one dirty page landed, clean guest page preserved, no staging");
+            if (matched) printf("LAND_READBACK %s: one dirty page landed, clean guest page preserved, no staging\n",
+                                g_desc.app_label);
         } else nvn_gpu_cmd_abort(c);
         if (mirror) nvn_gpu_buf_release(mirror, NULL, NULL);
         if (shader) nvn_gpu_shader_release(shader);
-        CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "land: explicit 0 close %s", err.why);
+        CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "land: direct mode close %s", err.why);
     }
     nvn_gpu_vk_test_land_gate(NULL);
     g_land_test_on = -1;
@@ -11482,11 +11483,10 @@ int main(int argc, char **argv) {
     }
 #ifdef S2A_LAND_READBACK_TEST
     if (argc > 2 && !strcmp(argv[2], "--land-readback")) {
-        test_land_readback(0,0);
-        test_land_readback(1,0);
-        test_land_readback(0,1);
-        test_land_readback(1,1);
-        test_land_explicit_off(argv[1]);
+        test_land_readback(0);
+        test_land_readback(1);
+        test_land_direct(argv[1], 0);
+        test_land_direct(argv[1], 1);
         printf("LAND_READBACK valid and invalidated paths: failures=%d\n", g_fail);
         s2a_vk_device_destroy(&g_dev, 1);
         return g_fail ? 1 : 0;
@@ -12117,11 +12117,10 @@ int main(int argc, char **argv) {
     c658_suite(argv[1],0);   // Independently opens/closes; absent count capability is a negative control.
     c907_retained_flush(argv[1]);   // 停局保留会话时的管线缓存落盘（#907 合入补）
 #ifdef S2A_LAND_READBACK_TEST
-    test_land_readback(0,0);
-    test_land_readback(1,0);
-    test_land_readback(0,1);
-    test_land_readback(1,1);
-    test_land_explicit_off(argv[1]);
+    test_land_readback(0);
+    test_land_readback(1);
+    test_land_direct(argv[1], 0);
+    test_land_direct(argv[1], 1);
 #endif
     // C201：整套用例都在 nvk_fbdrop=2（自检档）下跑，视图销毁走快路之后每次再全表扫一遍；反查表漏记过的帧缓冲会在这里留下残留计数。
     CHECK(nvn_vk_dbg_view_stat(3) == 0, "C201 整套用例在自检档下跑完：视图销毁后帧缓冲缓存里扫到的残留期望 0 → %llu", (unsigned long long)nvn_vk_dbg_view_stat(3));

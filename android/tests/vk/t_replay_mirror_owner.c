@@ -6,12 +6,14 @@
 #define rp_sub_fence dispatch_fixture_fence
 #define rp_fence_done dispatch_fixture_done
 #define rp_xfer_cmd dispatch_fixture_xfer
+#define nvn_plat_flag dispatch_fixture_flag
 #include "t_replay_dispatch_barrier.c"
 #undef main
 #undef rp_sub_serial
 #undef rp_sub_fence
 #undef rp_fence_done
 #undef rp_xfer_cmd
+#undef nvn_plat_flag
 
 static uint64_t serial = 1, submit_fence = 1;
 static nvn_gpu_cmd pre;
@@ -19,6 +21,12 @@ static VkSemaphore hold_submit;
 static VkFence held_fence;
 static uint64_t hold_value = 1;
 static unsigned pre_writes, main_writes;
+static int land_override;
+
+int nvn_plat_flag(const char *name, int fallback) {
+    if (land_override && !strcmp(name, "nvk_land_readback")) return 1;
+    return dispatch_fixture_flag(name, fallback);
+}
 
 uint64_t rp_sub_serial(void) { return serial; }
 uint64_t rp_sub_fence(void) { return submit_fence; }
@@ -227,7 +235,8 @@ static void readback_done(void *user, const nvn_gpu_done *d) {
     for (unsigned i = 0; i < 16; ++i) REQUIRE(d->readback[off + i] == 0x67);
 }
 
-static void run_land_policy(const struct s2a_vk_device *dev) {
+static void run_land_policy(const struct s2a_vk_device *dev, int staging) {
+    land_override = staging;
     const nvn_gpu_open_desc open = {.host_device = (void *)dev};
     GPU(nvn_gpu_open(&open, &err));
     nvn_gpu_vk_test_land_gate(allow_staging);  // lavapipe may expose only cached visible mappings
@@ -237,13 +246,18 @@ static void run_land_policy(const struct s2a_vk_device *dev) {
     GPU(nvn_gpu_cmd_begin(NULL, &c, &err));
     nvn_gpu_fill_buf(c, mirror, 8, 16, UINT32_C(0x67676767));
     nvn_gpu_readback_span span = {.src = mirror, .offset = 8, .bytes = 16, .readback_offset = UINT64_MAX};
-    REQUIRE(nvn_gpu_readback_record(c, &span, 1) == 16 &&
-            "the first eligible segment must record readback without a frame-window trial");
-    GPU(nvn_gpu_cmd_commit(c, 1, readback_done, &span.readback_offset, &err));
+    REQUIRE(nvn_gpu_readback_record(c, &span, 1) == (staging ? 16u : 0u) &&
+            "default must land from the mirror; explicit 1 stages from the first segment");
+    REQUIRE(span.readback_offset == (staging ? 0 : UINT64_MAX));
+    GPU(nvn_gpu_cmd_commit(c, 1, staging ? readback_done : done, &span.readback_offset, &err));
     GPU(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &err));
+    if (!staging) {
+        const uint8_t *mapped = nvn_gpu_buf_cpu(mirror);
+        for (unsigned i = 8; i < 24; ++i) REQUIRE(mapped[i] == 0x67);
+    }
     nvn_gpu_buf_release(mirror, NULL, NULL);
     GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
-    printf("RESULT: PASS（首段即暂存，栅栏完成前回调见到 16 个正确字节）\n");
+    printf("RESULT: PASS（%s：首段回写 16 个正确字节）\n", staging ? "显式 1 暂存" : "默认直读镜像");
 }
 
 int main(int argc, char **argv) {
@@ -256,7 +270,8 @@ int main(int argc, char **argv) {
         else if (argc == 4 && !strcmp(argv[1], "instance")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_INSTANCE);
         else if (argc == 4 && !strcmp(argv[1], "zero")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_ZERO);
         else if (argc == 4 && !strcmp(argv[1], "indirect")) run_vertex_fetch(&dev, argv[2], argv[3], FETCH_INDIRECT);
-        else if (argc == 2 && !strcmp(argv[1], "land")) run_land_policy(&dev);
+        else if (argc == 2 && !strcmp(argv[1], "land")) run_land_policy(&dev, 0);
+        else if (argc == 2 && !strcmp(argv[1], "land-stage")) run_land_policy(&dev, 1);
         else REQUIRE(!"unknown test arm");
         REQUIRE(!s2a_vk_device_destroy(&dev, 1));
         return 0;

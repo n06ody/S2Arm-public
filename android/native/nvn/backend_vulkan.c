@@ -2925,8 +2925,8 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     pipe_creation_open(dev);
     float_nan_src_stats_reset();
     g.float_blend_nan_guard = nvn_plat_flag("nvk_float_blend_nan_guard", 1) != 0;
-    // 会话从首段起按映射属性选择回写。显式 0 用于排障；可见且可缓存的暂存由设备能力决定。
-    if (nvn_plat_flag("nvk_land_readback", 1) != 0) {
+    // 缺省用位图从镜像直读。调试档显式打开时，从首段起按映射属性决定是否暂存。
+    if (nvn_plat_flag("nvk_land_readback", 0) == 1) {
         const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         g.land_readback = s2a_vk_memory_type(dev, UINT32_MAX, want, NULL) != UINT32_MAX;
         if (!g.land_readback)

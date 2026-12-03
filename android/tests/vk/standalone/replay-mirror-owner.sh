@@ -44,5 +44,6 @@ for dq in 0 1; do
     run_arm "zero-dq$dq" zero "$out/mirror_fetch.vert.spv" "$out/solid_green.frag.spv"
     run_arm "indirect-dq$dq" indirect "$out/tri3.vert.spv" "$out/solid_green.frag.spv"
     run_arm "land-dq$dq" land
+    run_arm "land-stage-dq$dq" land-stage
 done
 exit "$failed"
