@@ -86,3 +86,21 @@ native-test-nvn_clear_tex:
 	  -o $(BUILD)/tests/t_nvn_clear_tex graphics/nvn/tests/t_nvn_clear_tex.c $(NVN_REPLAY_CORE) $(NVN_REPLAY_WEAK) -lm
 	timeout 30 $(BUILD)/tests/t_nvn_clear_tex
 TEST_TARGETS += native-test-nvn_clear_tex
+
+# 真实页保护、回放缓冲落地，后端只提供宿主镜像。
+ifeq ($(shell uname -s),Darwin)
+NVN_LAND_PREP_DEAD_STRIP = -Wl,-dead_strip $(NVN_REPLAY_WEAK)
+else
+NVN_LAND_PREP_DEAD_STRIP = -Wl,--gc-sections
+endif
+.PHONY: native-test-nvn_land_prep
+native-test-nvn_land_prep:
+	@mkdir -p $(BUILD)/tests
+	$(CC) $(CFLAGS) -std=c11 -DS2A_GPU_LAND_TEST -D_DEFAULT_SOURCE -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+	  -I. -Iruntime/include -Igraphics/track -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	  -o $(BUILD)/tests/t_nvn_land_prep graphics/nvn/tests/t_nvn_land_prep.c $(NVN_REPLAY_DIR)/rp_buf.c \
+	  $(NVN_REPLAY_DIR)/nvn_unimpl.c graphics/nvn/gfx/nvn/nvn_dirty.c android/native/nvn/nvn_host_hooks.c \
+	  $(NVN_LAND_PREP_DEAD_STRIP) -lpthread
+	timeout 30 $(BUILD)/tests/t_nvn_land_prep
+	timeout 30 $(BUILD)/tests/t_nvn_land_prep --plain
+TEST_TARGETS += native-test-nvn_land_prep

@@ -22,6 +22,10 @@
 #include <stdio.h>
 #include <string.h>
 
+// 弱链接[replay]：dm_guest_write_prepare
+// 生产宿主接入写跟踪，独立回放夹具的可写客体内存可以省略。
+void dm_guest_write_prepare(void *addr, size_t len) __attribute__((weak));
+
 // 弱链接[replay]：rp_pass_tex_clear_xfer
 #pragma weak rp_pass_tex_clear_xfer
 static int clear_xfer_buf(uint64_t addr, uint64_t len) {
@@ -520,12 +524,17 @@ void rp_buf_gpu_write_land_from(uint64_t pool_key, uint64_t id, int ok, const ui
         break; }
     pthread_mutex_unlock(&g_bmu);
     if (!found) return;
+    if (src && copy_len) {
+        void *dst = (void *)(uintptr_t)(mem + off);
+        // 和 Metal 纹理落地相同，先按实际写回区间合并解保护并记脏，避免 memcpy 逐块写缺页。
+        if (dm_guest_write_prepare) dm_guest_write_prepare(dst, (size_t)copy_len);
 #ifdef S2A_GPU_LAND_TEST
-    extern void rp_test_land_copy(void *, const void *, size_t);
-    if (src) rp_test_land_copy((uint8_t *)(uintptr_t)(mem + off), src, (size_t)copy_len);
+        extern void rp_test_land_copy(void *, const void *, size_t);
+        rp_test_land_copy(dst, src, (size_t)copy_len);
 #else
-    if (src) memcpy((uint8_t *)(uintptr_t)(mem + off), src, (size_t)copy_len);   // 游戏内存是真值：GPU 的结果回到它那里
+        memcpy(dst, src, (size_t)copy_len);
 #endif
+    }
     pthread_mutex_lock(&g_bmu);
     for (int i = 0; i < s->ngw; i++) if (s->gw[i].id == id) { s->gw[i] = s->gw[--s->ngw]; break; }
     for (int i = s->nlr - 1; i >= 0; i--) if (s->lr[i].off == off && s->lr[i].len == len) { s->lr[i] = s->lr[--s->nlr]; break; }
