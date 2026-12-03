@@ -5779,8 +5779,13 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
     }
     if (!cache_probe) plc_created();
     { // 原有长帧读数也含 plc_created 的局中补写；PSO feedback 的墙钟只量 vkCreate。
-      static int slow = -1; if (slow < 0) slow = nvn_plat_flag("nvk_hitch_log", 0) != 0;
-      const uint64_t dt = slow ? now_ns() - pl_t0 : 0;
+      static _Atomic int slow = -1;
+      int enabled = atomic_load_explicit(&slow, memory_order_relaxed);
+      if (enabled < 0) {
+          enabled = nvn_plat_flag("nvk_hitch_log", 0) != 0;
+          atomic_store_explicit(&slow, enabled, memory_order_relaxed);
+      }
+      const uint64_t dt = enabled ? now_ns() - pl_t0 : 0;
       if (dt > 3000000ull) { char b[160]; snprintf(b, sizeof b, "图形管线编译 %.1f 毫秒", (double)dt / 1e6); nvn_plat_log(NVN_PLAT_LOG_INFO, "pipe", b); } }
     for (int st = 0; st < 5; st++) {
         struct nvn_gpu_shader_s *sh = d->st[st].sh;

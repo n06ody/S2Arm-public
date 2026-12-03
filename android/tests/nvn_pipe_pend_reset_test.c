@@ -109,24 +109,27 @@ static void *wait_main(void *argument) {
     return NULL;
 }
 static void test_reset(int reuse) {
-    case_name = reuse == 2 ? "reset then reuse compiling" :
+    case_name = reuse == 3 ? "evict terminal entry while waiter wakes" :
+                reuse == 2 ? "reset then reuse compiling" :
                 reuse == 1 ? "reset then reuse ready" : "reset while waiting";
     nvk_pp *table = table_new();
     int original_handle = enter(table, 11);
+    if (reuse == 3) for (unsigned i = 1; i < NVK_PP_MAX; i++) (void)enter(table, 100 + i);
     struct waiter w = { .table = table, .key = 11 };
     intercept = 1;
     entered = awakened = resume_waiter = wait_calls = 0;
     pthread_t thread;
     require(pthread_create(&thread, NULL, wait_main, &w) == 0, "create waiter");
     wait_gate(&entered);
-    /* Reset acquiring table->mu proves the real wait released that mutex. */
-    nvk_pp_reset(table);
+    /* The reset or publish acquires table->mu after the real wait released it. */
+    int old_payload = 41, new_payload = 71;
+    if (reuse == 3) nvk_pp_publish(table, original_handle, &old_payload, 0, NULL);
+    else nvk_pp_reset(table);
     wait_gate(&awakened);
-    int new_payload = 71;
     if (reuse) {
         int new_handle = enter(table, 22);
         check(new_handle == original_handle, "different fixed key reuses same slot");
-        if (reuse == 1) nvk_pp_publish(table, new_handle, &new_payload, 0, NULL);
+        if (reuse == 1 || reuse == 3) nvk_pp_publish(table, new_handle, &new_payload, 0, NULL);
     }
     lock(&gate);
     resume_waiter = 1;
@@ -161,6 +164,7 @@ static void test_controls(void) {
     check(nvk_pp_wait(table, &key, key_equal, 5, &object, &code, why, sizeof why)
           == NVK_PP_WAIT_READY, "ready preserved");
     check(object == &payload, "ready object preserved");
+    const uint64_t previous_generation = table->reset_seq;
     nvk_pp_reset(table);
     case_name = "absent zero-budget poll";
     check(nvk_pp_wait(table, &key, key_equal, 0, &object, &code, why, sizeof why)
@@ -171,6 +175,10 @@ static void test_controls(void) {
     check(nvk_pp_wait(table, &key, key_equal, 5, &object, &code, why, sizeof why)
           == NVK_PP_WAIT_FAILED, "failure preserved");
     check(!object && code == 7 && !strcmp(why, "ordinary task failure"), "failure details preserved");
+    case_name = "wait enters after same key was reused in new generation";
+    check(nvk_pp_wait_since(table, previous_generation, &key, key_equal, 5, &object, &code, why, sizeof why)
+          == NVK_PP_WAIT_ABSENT, "late waiter rejects new generation before touching the reused key");
+    check(!object && !code && !why[0], "late waiter has empty outputs");
     table_free(table);
 }
 int main(void) {
@@ -183,6 +191,7 @@ int main(void) {
     test_reset(0);
     test_reset(1);
     test_reset(2);
+    test_reset(3);
     test_controls();
     alarm(0);
     require(pthread_cond_destroy(&gate_cv) == 0, "destroy gate condition");

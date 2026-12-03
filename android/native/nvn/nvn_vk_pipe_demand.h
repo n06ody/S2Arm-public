@@ -32,6 +32,7 @@ void nvn_vk_pipe_demand_stop(void);
 int  nvn_vk_pipe_demand_quiescent(void);
 #if defined(S2A_NVN_PIPE_DEMAND_TEST)
 int  nvn_vk_pipe_demand_worker_count(void);
+int  nvn_vk_pipe_demand_test_queue_background(const nvn_gpu_pipe_desc *d, const uint8_t id[32], int *queued);
 uint64_t nvn_vk_pipe_demand_test_start_lock_denials(void);
 uint64_t nvn_vk_pipe_demand_test_stop_busy_returns(void);   // stop 因另一个 stop 在等而直接返回的次数
 uint64_t nvn_vk_pipe_demand_test_stop_timeouts(void);       // stop 有界等待到点、worker 未退的次数
@@ -49,6 +50,7 @@ int  nvn_vk_pipe_demand_cold_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog
                                  const uint8_t variant_sha[32], nvn_gpu_pipe *cached);
 int  nvn_vk_pipe_demand_state(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], nvn_gpu_pipe *cached);
 int  nvn_vk_pipe_demand_wait(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], uint32_t wait_ms, nvn_gpu_pipe *out, char *why, size_t why_cap);
+int nvn_vk_pipe_demand_waiting(void);   // 本会话有前台限时等待时，预热线程可暂缓派下一项
 void nvn_vk_pipe_demand_mark(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], int is_stuck);
 int  nvn_vk_pipe_demand_marks(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], int *late, int *stuck);
 

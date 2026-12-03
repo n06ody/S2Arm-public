@@ -6,11 +6,12 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "nvn_pipe_pend.h"
 #include "nvn_plat.h"     // nvn_plat_flag（debug.s2a.*）
 #include "rp_shader.h"    // rp_shader_prog_borrow/return / struct rp_prog
-#include "nvn_plat.h"     // 已有；nvn_plat_log / nvn_plat_flag
 // 弱链接[pipedemand]：s2a_fu_rt_reset（nvn_first_use.c 提供；android/tools/nvn_vk_pipe_demand_test.sh 不链它）
 // 弱链接[pipedemand,replay]：nvn_vk_pipe_try_cached（backend_vulkan.c 提供；android/tools/nvn_vk_pipe_demand_test.sh 与 nvk_pipe_async_draw_test.sh 可不链后端）
 void s2a_fu_rt_reset(void) __attribute__((weak));   // 首用 fresh/seen 历史清表（nvn_first_use.c；弱引用，宿主缺实现就跳过）
@@ -18,6 +19,7 @@ int nvn_vk_pipe_try_cached(const nvn_gpu_pipe_desc *d, nvn_gpu_pipe *out) __attr
 
 #define DEM_MAX NVK_PP_MAX
 #define DEM_STAGES 5
+enum { DEM_MAX_WORKERS = 4, DEM_STOP_MS = 500 };
 
 // 待定键：管线描述（阶段着色器句柄置空）＋ 程序内容身份。必须带身份，见头文件「关键」。
 struct dem_key {
@@ -25,10 +27,9 @@ struct dem_key {
     uint8_t ident[32], variant_sha[32];
 };
 struct dem_job {
-    int used;
     nvn_gpu_pipe_desc desc;   // st[].sh 置空；后台线程用借到的程序填
     uint8_t ident[32];
-    uint8_t stagemask, cold;
+    uint8_t stagemask, cold, speculative;
     uint8_t variant_sha[32];
     uint64_t gen;             // 入队时的会话代号：停局后迟到的结果按它丢弃
 };
@@ -39,12 +40,15 @@ static _Atomic int g_running, g_accepting, g_stop, g_worker_done;
 #if defined(S2A_NVN_PIPE_DEMAND_TEST)
 static _Atomic int g_workers;
 #endif
-static pthread_t g_th;
+static pthread_t g_th[DEM_MAX_WORKERS];
+static int g_threads;   // g_life_mu, includes joinable exited workers
+static _Atomic unsigned g_waiters;   // Current generation, writes under g_life_mu
 static pthread_mutex_t g_q_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_q_cv = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t g_life_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_stop_mu = PTHREAD_MUTEX_INITIALIZER;
-static int q[DEM_MAX], qh, qn;
+// g_q_mu: foreground FIFO before speculative FIFO, with explicit wait promotion.
+static int q[DEM_MAX], qh, qn, q_foreground, g_speculative_active, g_speculative_limit;
 static struct dem_job g_jobs[DEM_MAX];
 static struct nvn_pipe_demand_stats g_st;   // 原子累加
 static _Atomic uint64_t g_start_lock_denials;
@@ -75,9 +79,12 @@ int nvn_vk_pipe_demand_on(void) {
     int test_on = atomic_load_explicit(&g_test_on, memory_order_acquire);
     if (test_on >= 0) return test_on;
 #endif
-    static int v = -1;
-    if (v < 0) v = nvn_plat_flag("nvk_pipe_async", 1) ? 1 : 0;   // 缺省开（同 iOS）：首遇管线后台建、有界等待，玩家不因同步建管线卡帧
-    return v;
+    static _Atomic int v = -1;
+    int on = atomic_load_explicit(&v, memory_order_relaxed);
+    if (on >= 0) return on;
+    const int configured = nvn_plat_flag("nvk_pipe_async", 1) != 0;
+    return atomic_compare_exchange_strong_explicit(&v, &on, configured, memory_order_relaxed, memory_order_relaxed)
+               ? configured : on;
 }
 uint32_t nvk_fu_item_ms(void)   { static int v = -2; if (v == -2) v = nvn_plat_flag("fu_item_ms", 2000); return v > 0 ? (uint32_t)v : 0; }
 uint32_t nvk_fu_frame_ms(void)  { static int v = -2; if (v == -2) v = nvn_plat_flag("fu_frame_ms", 100); return v > 0 ? (uint32_t)v : 0; }
@@ -90,9 +97,25 @@ static void dem_key(const nvn_gpu_pipe_desc *d, const uint8_t ident[32], struct 
     memcpy(k->ident, ident, 32);
 }
 
-static void dem_build(int h) {
-    struct dem_job j = g_jobs[h];   // 入队前写好，取到后独占读
-    g_jobs[h].used = 0;
+// Caller holds g_life_mu so a wait cannot move a job in a different session.
+static void queue_promote(const struct dem_key *key) {
+    pthread_mutex_lock(&g_q_mu);
+    for (int i = 0; i < qn; i++) {
+        const int handle = q[(qh + i) % DEM_MAX];
+        struct dem_job *job = &g_jobs[handle];
+        if (job->cold || memcmp(job->ident, key->ident, sizeof job->ident) ||
+            memcmp(&job->desc, &key->desc, sizeof job->desc)) continue;
+        for (int at = i; at > 0; at--) q[(qh + at) % DEM_MAX] = q[(qh + at - 1) % DEM_MAX];
+        q[qh] = handle;
+        q_foreground += job->speculative;
+        job->speculative = 0;
+        pthread_cond_signal(&g_q_cv);
+        break;
+    }
+    pthread_mutex_unlock(&g_q_mu);
+}
+
+static void dem_build(int h, struct dem_job j) {
     if (!dem_gen_live(j.gen)) return;   // 上一局的活：不建、不发布
     const struct rp_prog *prog = NULL;
     int br = rp_shader_prog_borrow(j.ident, &prog);
@@ -133,27 +156,58 @@ static void *dem_main(void *arg) {
     const uint64_t mine = (uint64_t)(uintptr_t)arg;
     for (;;) {
         pthread_mutex_lock(&g_q_mu);
-        while (qn == 0 && !atomic_load_explicit(&g_stop, memory_order_acquire) && dem_gen_live(mine)) pthread_cond_wait(&g_q_cv, &g_q_mu);
-        if (!dem_gen_live(mine) || (atomic_load_explicit(&g_stop, memory_order_acquire) && qn == 0)) { pthread_mutex_unlock(&g_q_mu); break; }
-        int h = q[qh]; qh = (qh + 1) % DEM_MAX; qn--;
+        // Reserve one demand worker for the current draw. Predictions still
+        // use the other workers, and a foreground wait can promote a queued one.
+        while (!atomic_load_explicit(&g_stop, memory_order_acquire) && dem_gen_live(mine) &&
+               (!qn || (!q_foreground && g_speculative_active >= g_speculative_limit)))
+            pthread_cond_wait(&g_q_cv, &g_q_mu);
+        if (!dem_gen_live(mine) || atomic_load_explicit(&g_stop, memory_order_acquire)) {
+            pthread_mutex_unlock(&g_q_mu);
+            break;
+        }
+        const int handle = q[qh];
+        const struct dem_job job = g_jobs[handle];
+        qh = (qh + 1) % DEM_MAX;
+        qn--;
+        if (job.speculative) g_speculative_active++;
+        else q_foreground--;
         pthread_mutex_unlock(&g_q_mu);
-        dem_build(h);
+        dem_build(handle, job);
+        if (job.speculative) {
+            pthread_mutex_lock(&g_q_mu);
+            g_speculative_active--;
+            if (qn) pthread_cond_signal(&g_q_cv);
+            pthread_mutex_unlock(&g_q_mu);
+        }
     }
-    atomic_store_explicit(&g_worker_done, 1, memory_order_release);
 #if defined(S2A_NVN_PIPE_DEMAND_TEST)
     atomic_fetch_sub_explicit(&g_workers, 1, memory_order_release);
 #endif
+    atomic_fetch_add_explicit(&g_worker_done, 1, memory_order_release);
     return NULL;
 }
 
 static void dem_reap_locked(void) {
-    if (atomic_load_explicit(&g_running, memory_order_acquire) &&
-        atomic_load_explicit(&g_worker_done, memory_order_acquire)) {
-        if (pthread_join(g_th, NULL) == 0) {
-            atomic_store_explicit(&g_running, 0, memory_order_release);
-            atomic_store_explicit(&g_worker_done, 0, memory_order_release);
-        }
+    if (!g_threads || atomic_load_explicit(&g_worker_done, memory_order_acquire) != g_threads) return;
+    while (g_threads > 0) {
+        if (pthread_join(g_th[g_threads - 1], NULL) != 0) return;
+        g_threads--;
+        atomic_fetch_sub_explicit(&g_worker_done, 1, memory_order_relaxed);
     }
+    atomic_store_explicit(&g_running, 0, memory_order_release);
+}
+
+static int dem_worker_target(long online) {
+    const int override = nvn_plat_flag("nvk_pipe_demand_workers", 0);
+    if (override >= 1 && override <= DEM_MAX_WORKERS) return override;
+    if (online < 4) return 1;
+    return online >= 2 * DEM_MAX_WORKERS ? DEM_MAX_WORKERS : (int)(online / 2);
+}
+
+static uint64_t dem_now_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
 }
 
 void nvn_vk_pipe_demand_start(void) {
@@ -178,27 +232,42 @@ void nvn_vk_pipe_demand_start(void) {
     if (!atomic_load_explicit(&g_pp_init, memory_order_acquire)) { nvk_pp_init(&g_pp, sizeof(struct dem_key)); atomic_store_explicit(&g_pp_init, 1, memory_order_release); }
     else nvk_pp_reset(&g_pp);
     if (s2a_fu_rt_reset) s2a_fu_rt_reset();   // 跨会话：清 fresh/seen 历史，别依赖帧号单调
-    memset(&g_st, 0, sizeof g_st);
-    memset(g_jobs, 0, sizeof g_jobs);
-    qh = qn = 0;
+    __atomic_store_n(&g_st.kicked, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_st.dedup, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_st.published, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_st.built, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_st.failed, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_st.timeouts, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_st.full, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_st.cache_hits, 0, __ATOMIC_RELAXED);
+    qh = qn = q_foreground = g_speculative_active = 0;
     atomic_store_explicit(&g_stop, 0, memory_order_release);
-    atomic_store_explicit(&g_accepting, 0, memory_order_release);
     atomic_store_explicit(&g_worker_done, 0, memory_order_release);
     atomic_store_explicit(&g_fu_reflection, nvn_plat_flag("nvk_fu_reflect_safe", 1) == 1, memory_order_relaxed);
+    const long online = sysconf(_SC_NPROCESSORS_ONLN);
+    const int wanted = dem_worker_target(online);
+    while (g_threads < wanted) {
 #if defined(S2A_NVN_PIPE_DEMAND_TEST)
-    atomic_fetch_add_explicit(&g_workers, 1, memory_order_release);
+        atomic_fetch_add_explicit(&g_workers, 1, memory_order_release);
 #endif
-    if (pthread_create(&g_th, NULL, dem_main, (void *)(uintptr_t)gen) != 0) {
+        const int create_rc = pthread_create(&g_th[g_threads], NULL, dem_main, (void *)(uintptr_t)gen);
+        if (create_rc) {
 #if defined(S2A_NVN_PIPE_DEMAND_TEST)
-        atomic_fetch_sub_explicit(&g_workers, 1, memory_order_release);
+            atomic_fetch_sub_explicit(&g_workers, 1, memory_order_release);
 #endif
-        atomic_store_explicit(&g_stop, 1, memory_order_release);
-        pthread_mutex_unlock(&g_life_mu);
-        pthread_mutex_unlock(&g_stop_mu);
-        return;
+            char msg[128];
+            snprintf(msg, sizeof msg, "后台建管线启动 %d/%d 个工人，pthread_create=%d", g_threads, wanted, create_rc);
+            nvn_plat_log(g_threads ? NVN_PLAT_LOG_WARN : NVN_PLAT_LOG_RED, "pipe-demand", msg);
+            break;
+        }
+        g_threads++;
     }
-    atomic_store_explicit(&g_running, 1, memory_order_release);
-    atomic_store_explicit(&g_accepting, 1, memory_order_release);
+    pthread_mutex_lock(&g_q_mu);
+    g_speculative_limit = g_threads > 1 ? g_threads - 1 : 1;
+    pthread_mutex_unlock(&g_q_mu);
+    atomic_store_explicit(&g_stop, g_threads == 0, memory_order_release);
+    atomic_store_explicit(&g_running, g_threads, memory_order_release);
+    atomic_store_explicit(&g_accepting, g_threads != 0, memory_order_release);
     pthread_mutex_unlock(&g_life_mu);
     pthread_mutex_unlock(&g_stop_mu);
 }
@@ -209,21 +278,26 @@ void nvn_vk_pipe_demand_stop(void) {
     atomic_store_explicit(&g_accepting, 0, memory_order_release);
     atomic_store_explicit(&g_stop, 1, memory_order_release);
     atomic_fetch_add_explicit(&g_gen, 1, memory_order_acq_rel);
+    atomic_store_explicit(&g_waiters, 0, memory_order_release);
     pthread_mutex_lock(&g_q_mu);
-    qn = 0;   // 丢弃未开工的队列：只等当前一条建完（有界）
+    qn = q_foreground = 0;   // Discard queued jobs; only driver calls already in progress can outlive stop.
     pthread_cond_broadcast(&g_q_cv);
     pthread_mutex_unlock(&g_q_mu);
-    int running = atomic_load_explicit(&g_running, memory_order_acquire);
+    if (atomic_load_explicit(&g_pp_init, memory_order_acquire)) nvk_pp_reset(&g_pp);
+    const int running = g_threads;
     pthread_mutex_unlock(&g_life_mu);
     if (!owns_wait) { atomic_fetch_add_explicit(&g_stop_busy_returns, 1, memory_order_relaxed); return; }
     if (!running) { pthread_mutex_unlock(&g_stop_mu); return; }
     // 有界等待：超时后保留 joinable worker，直到之后确认退出再回收。
-    int done = 0;
-    for (int i = 0; i < 500; i++) {
-        if (atomic_load_explicit(&g_worker_done, memory_order_acquire)) { done = 1; break; }
-        struct timespec ts = {0, 1000000L}; nanosleep(&ts, NULL);
+    const uint64_t deadline = dem_now_ns() + DEM_STOP_MS * 1000000ull;
+    while (atomic_load_explicit(&g_worker_done, memory_order_acquire) != running) {
+        const uint64_t now = dem_now_ns();
+        if (now >= deadline) break;
+        const uint64_t left = deadline - now;
+        const struct timespec ts = {0, left < 1000000 ? (long)left : 1000000L};
+        nanosleep(&ts, NULL);
     }
-    if (done) {
+    if (atomic_load_explicit(&g_worker_done, memory_order_acquire) == running) {
         pthread_mutex_lock(&g_life_mu);
         dem_reap_locked();
         pthread_mutex_unlock(&g_life_mu);
@@ -281,7 +355,7 @@ void nvn_vk_pipe_demand_test_unlock_lifecycle(void) {
 #endif
 
 static int dem_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
-                    const uint8_t *variant_sha, nvn_gpu_pipe *cached) {
+                    const uint8_t *variant_sha, int allow_probe, nvn_gpu_pipe *cached, int *queued) {
     if (cached) *cached = NULL;
     if (!d || !prog_identity) return NVK_DEMAND_NONE;
     if (nvn_gpu_pipe_lookup(d, cached)) return NVK_DEMAND_READY;
@@ -313,13 +387,11 @@ static int dem_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
     }
     if (r != NVK_PP_ENTER_BUILDER) { __atomic_fetch_add(&g_st.full, 1, __ATOMIC_RELAXED); pthread_mutex_unlock(&g_life_mu); return NVK_DEMAND_NONE; }
 
-    struct dem_job *j = &g_jobs[h];
-    if (j->used) { nvk_pp_abandon(&g_pp, h); pthread_mutex_unlock(&g_life_mu); return NVK_DEMAND_NONE; }
     const uint64_t gen = atomic_load_explicit(&g_gen, memory_order_acquire);
 
     // 仅本配方首次成为 BUILDER 时在 g_life_mu 锁外探测驱动 VkPipelineCache；
     // 已在途的后续重复 kick 在上面 FOLLOW 分支直接计 dedup 返回 PENDING，绝不重复探测。
-    if (!variant_sha && nvn_vk_pipe_try_cached) {
+    if (allow_probe && nvn_vk_pipe_try_cached) {
         pthread_mutex_unlock(&g_life_mu);
         nvn_gpu_pipe hit = NULL;
         int cached_ok = nvn_vk_pipe_try_cached(d, &hit);
@@ -343,44 +415,54 @@ static int dem_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
             pthread_mutex_unlock(&g_life_mu);
             return NVK_DEMAND_NONE;
         }
-        j = &g_jobs[h];
-        if (j->used) { nvk_pp_abandon(&g_pp, h); pthread_mutex_unlock(&g_life_mu); return NVK_DEMAND_NONE; }
     }
 
-    j->used = 1;
-    j->desc = *d;
-    for (int st = 0; st < DEM_STAGES; st++) j->desc.st[st].sh = NULL;
-    memcpy(j->ident, prog_identity, 32);
-    j->stagemask = (uint8_t)(mask & 0x7u);
-    j->cold = variant_sha != NULL;
-    memcpy(j->variant_sha, key.variant_sha, sizeof j->variant_sha);
-    j->gen = gen;
-
     pthread_mutex_lock(&g_q_mu);
-    if (qn == DEM_MAX || (variant_sha && qn >= 8)) {
+    if (qn == DEM_MAX || (!allow_probe && qn >= 8)) {
         pthread_mutex_unlock(&g_q_mu);
         nvk_pp_abandon(&g_pp, h);
-        j->used = 0;
         __atomic_fetch_add(&g_st.full, 1, __ATOMIC_RELAXED);
         pthread_mutex_unlock(&g_life_mu);
         return NVK_DEMAND_NONE;
     }
-    q[(qh + qn) % DEM_MAX] = h;
+    struct dem_job *j = &g_jobs[h];
+    j->desc = key.desc;
+    memcpy(j->ident, key.ident, sizeof j->ident);
+    j->stagemask = (uint8_t)(mask & 0x7u);
+    j->cold = variant_sha != NULL;
+    j->speculative = !allow_probe;
+    memcpy(j->variant_sha, key.variant_sha, sizeof j->variant_sha);
+    j->gen = gen;
+    int at = qn;
+    if (!j->speculative) {
+        for (; at > q_foreground; at--) q[(qh + at) % DEM_MAX] = q[(qh + at - 1) % DEM_MAX];
+        q_foreground++;
+    }
+    q[(qh + at) % DEM_MAX] = h;
     qn++;
     pthread_cond_signal(&g_q_cv);
     pthread_mutex_unlock(&g_q_mu);
     __atomic_fetch_add(&g_st.kicked, 1, __ATOMIC_RELAXED);
+    if (queued) *queued = 1;
     pthread_mutex_unlock(&g_life_mu);
     return NVK_DEMAND_PENDING;
 }
 
 int nvn_vk_pipe_demand_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], nvn_gpu_pipe *cached) {
-    return dem_kick(d, prog_identity, NULL, cached);
+    return dem_kick(d, prog_identity, NULL, 1, cached, NULL);
 }
+
+#if defined(S2A_NVN_PIPE_DEMAND_TEST)
+int nvn_vk_pipe_demand_test_queue_background(const nvn_gpu_pipe_desc *d, const uint8_t id[32], int *queued) {
+    nvn_gpu_pipe cached = NULL;
+    *queued = 0;
+    return dem_kick(d, id, NULL, 0, &cached, queued);
+}
+#endif
 
 int nvn_vk_pipe_demand_cold_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
                                 const uint8_t variant_sha[32], nvn_gpu_pipe *cached) {
-    return variant_sha ? dem_kick(d, prog_identity, variant_sha, cached) : NVK_DEMAND_NONE;
+    return variant_sha ? dem_kick(d, prog_identity, variant_sha, 0, cached, NULL) : NVK_DEMAND_NONE;
 }
 
 int nvn_vk_pipe_demand_state(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], nvn_gpu_pipe *cached) {
@@ -402,14 +484,37 @@ int nvn_vk_pipe_demand_wait(const nvn_gpu_pipe_desc *d, const uint8_t prog_ident
     if (why && why_cap) why[0] = 0;
     if (!d || !prog_identity) return 3;
     if (nvn_gpu_pipe_lookup(d, out)) return 0;
-    if (!nvn_vk_pipe_demand_on() || !atomic_load_explicit(&g_accepting, memory_order_acquire)) return 3;
+    if (!nvn_vk_pipe_demand_on()) return 3;
     struct dem_key key; dem_key(d, prog_identity, &key);
+    pthread_mutex_lock(&g_life_mu);
+    if (!atomic_load_explicit(&g_accepting, memory_order_acquire)) {
+        pthread_mutex_unlock(&g_life_mu);
+        return 3;
+    }
+    const uint64_t gen = atomic_load_explicit(&g_gen, memory_order_acquire);
+    const uint64_t pending_generation = g_pp.reset_seq;   // Reset also requires g_life_mu.
+    if (wait_ms) {
+        atomic_fetch_add_explicit(&g_waiters, 1, memory_order_release);
+        queue_promote(&key);
+    }
+    pthread_mutex_unlock(&g_life_mu);
+
     void *obj = NULL; int code = 0;
-    int w = nvk_pp_wait(&g_pp, &key, dem_eq, wait_ms, &obj, &code, why, why_cap);
-    if (w == NVK_PP_WAIT_READY) { *out = (nvn_gpu_pipe)obj; return 0; }
+    const int w = nvk_pp_wait_since(&g_pp, pending_generation, &key, dem_eq, wait_ms, &obj, &code, why, why_cap);
+    pthread_mutex_lock(&g_life_mu);
+    const int live = dem_gen_live(gen);
+    if (live && wait_ms) atomic_fetch_sub_explicit(&g_waiters, 1, memory_order_release);
+    if (live && w == NVK_PP_WAIT_TIMEOUT) __atomic_fetch_add(&g_st.timeouts, 1, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&g_life_mu);
+    if (!live) { if (why && why_cap) why[0] = 0; return 3; }
+    if (w == NVK_PP_WAIT_READY) { if (out) *out = (nvn_gpu_pipe)obj; return 0; }
     if (w == NVK_PP_WAIT_FAILED) return 2;
-    if (w == NVK_PP_WAIT_TIMEOUT) { __atomic_fetch_add(&g_st.timeouts, 1, __ATOMIC_RELAXED); return 1; }
+    if (w == NVK_PP_WAIT_TIMEOUT) return 1;
     return 3;
+}
+
+int nvn_vk_pipe_demand_waiting(void) {
+    return atomic_load_explicit(&g_waiters, memory_order_acquire) != 0;
 }
 
 void nvn_vk_pipe_demand_mark(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], int is_stuck) {

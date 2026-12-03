@@ -148,11 +148,16 @@ int nvk_pp_state(nvk_pp *t, const void *key, int (*eq)(const void *, const void 
     return st;
 }
 
-int nvk_pp_wait(nvk_pp *t, const void *key, int (*eq)(const void *, const void *), uint32_t wait_ms,
+int nvk_pp_wait_since(nvk_pp *t, uint64_t reset_generation, const void *key,
+                      int (*eq)(const void *, const void *), uint32_t wait_ms,
                 void **obj, int *code, char *why, size_t why_cap) {
     pp_set_out(NULL, 0, NULL, why, why_cap, obj, code);
     if (!t || !key || !eq) return NVK_PP_WAIT_ABSENT;
     pthread_mutex_lock(&t->mu);
+    if (reset_generation != UINT64_MAX && t->reset_seq != reset_generation) {
+        pthread_mutex_unlock(&t->mu);
+        return NVK_PP_WAIT_ABSENT;
+    }
     int at = t->ready ? pp_find_locked(t, key, eq) : -1;
     if (at < 0) { pthread_mutex_unlock(&t->mu); return NVK_PP_WAIT_ABSENT; }
     struct nvk_pp_ent *e = &t->ent[at];
@@ -163,13 +168,13 @@ int nvk_pp_wait(nvk_pp *t, const void *key, int (*eq)(const void *, const void *
         dl.tv_sec += (time_t)(wait_ms / 1000);
         dl.tv_nsec += (long)(wait_ms % 1000) * 1000000L;
         if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
-        while (t->reset_seq == reset_seq && e->state == NVK_PP_COMPILING) {
+        while (t->reset_seq == reset_seq && e->used && e->state == NVK_PP_COMPILING && eq(e->key, key)) {
             if (pthread_cond_timedwait(&e->cv, &t->mu, &dl) == ETIMEDOUT) break;
         }
     }
     int rc;
-    // reset 已取消本次等待；新一轮条目即使已完成，也不是旧等待的结果。
-    if (t->reset_seq != reset_seq) {
+    // reset 或满表淘汰都能回收这个槽。等待者不能拿到别的配方的结果。
+    if (t->reset_seq != reset_seq || !e->used || !eq(e->key, key)) {
         rc = NVK_PP_WAIT_ABSENT;
     } else if (e->state == NVK_PP_READY) {
         rc = NVK_PP_WAIT_READY;
@@ -184,6 +189,11 @@ int nvk_pp_wait(nvk_pp *t, const void *key, int (*eq)(const void *, const void *
     }
     pthread_mutex_unlock(&t->mu);
     return rc;
+}
+
+int nvk_pp_wait(nvk_pp *t, const void *key, int (*eq)(const void *, const void *), uint32_t wait_ms,
+                void **obj, int *code, char *why, size_t why_cap) {
+    return nvk_pp_wait_since(t, UINT64_MAX, key, eq, wait_ms, obj, code, why, why_cap);
 }
 
 void nvk_pp_mark(nvk_pp *t, const void *key, int (*eq)(const void *, const void *), int is_stuck) {

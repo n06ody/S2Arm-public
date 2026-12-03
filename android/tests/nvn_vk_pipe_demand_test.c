@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "nvn_backend.h"
 #include "nvn_plat.h"
@@ -18,10 +19,13 @@ static nvn_gpu_pipe_desc g_inst_desc;
 static int g_has_inst;
 static int g_fail_next;
 static int g_build_calls;
+static unsigned g_build_active, g_build_peak, g_build_delay_ms;
+static unsigned g_build_order[8], g_build_order_count;
+static int g_requested_workers = 1;   // Existing lifecycle cases describe a single-worker session.
 static int g_try_cached_enable, g_try_cached_calls;
 static nvn_gpu_pipe g_try_cached_pipe;
 static int g_probe_hold, g_probe_entered;
-static int g_gate_hold, g_gate_entered;
+static int g_gate_hold, g_gate_entered, g_gate_release_prim = -1;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 int nvn_vk_pipe_try_cached(const nvn_gpu_pipe_desc *d, nvn_gpu_pipe *out) {
     (void)d;
@@ -52,14 +56,25 @@ void nvk_pipe_demand_worker_enter(void) { demand_worker = 1; }
 nvn_gpu_rc nvn_gpu_pipe_get(const nvn_gpu_pipe_desc *d, int mode, nvn_gpu_pipe *out, nvn_gpu_err *err) {
     (void)mode;
     pthread_mutex_lock(&g_mu);
-    g_build_calls++;
-    while (g_gate_hold) {
+    const int call = ++g_build_calls;
+    if (++g_build_active > g_build_peak) g_build_peak = g_build_active;
+    if (g_build_order_count < sizeof g_build_order / sizeof g_build_order[0])
+        g_build_order[g_build_order_count++] = d->prim;
+    const unsigned delay = g_build_delay_ms;
+    if (delay) {
+        pthread_mutex_unlock(&g_mu);
+        const struct timespec duration = {0, (long)delay * 1000000L};
+        nanosleep(&duration, NULL);
+        pthread_mutex_lock(&g_mu);
+    }
+    while (g_gate_hold && (int)d->prim != g_gate_release_prim) {
         g_gate_entered = 1;
         pthread_cond_broadcast(&g_cv);
         pthread_cond_wait(&g_cv, &g_mu);
     }
     int fail = g_fail_next || !demand_worker;
-    nvn_gpu_pipe built = (nvn_gpu_pipe)(uintptr_t)(0x9000 + g_build_calls);
+    nvn_gpu_pipe built = (nvn_gpu_pipe)(uintptr_t)(0x9000 + call);
+    g_build_active--;
     if (!fail) { g_inst_desc = *d; g_installed = built; g_has_inst = 1; }
     if (out) *out = fail ? NULL : built;
     pthread_mutex_unlock(&g_mu);
@@ -67,7 +82,11 @@ nvn_gpu_rc nvn_gpu_pipe_get(const nvn_gpu_pipe_desc *d, int mode, nvn_gpu_pipe *
     if (fail && err) snprintf(err->why, sizeof err->why, "fake compile fail");
     return r;
 }
-int nvn_plat_flag(const char *name, int dflt) { if (!strcmp(name, "nvk_pipe_async")) return 1; return dflt; }
+int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "nvk_pipe_async")) return 1;
+    if (!strcmp(name, "nvk_pipe_demand_workers") && g_requested_workers > 0) return g_requested_workers;
+    return dflt;
+}
 static _Atomic int g_start_denial_logs;
 static char g_last_start_denial[160];
 void nvn_plat_log(int level, const char *cls, const char *text) {
@@ -76,8 +95,18 @@ void nvn_plat_log(int level, const char *cls, const char *text) {
     atomic_fetch_add_explicit(&g_start_denial_logs, 1, memory_order_release);
 }
 static struct rp_prog g_prog;
-int rp_shader_prog_borrow(const uint8_t identity[32], const struct rp_prog **out) { (void)identity; if (out) *out = &g_prog; return 1; }
-void rp_shader_prog_return(const uint8_t identity[32]) { (void)identity; }
+static _Atomic unsigned g_borrows, g_returns;
+int rp_shader_prog_borrow(const uint8_t identity[32], const struct rp_prog **out) {
+    (void)identity;
+    if (!out) return -1;
+    *out = &g_prog;
+    atomic_fetch_add(&g_borrows, 1);
+    return 1;
+}
+void rp_shader_prog_return(const uint8_t identity[32]) {
+    (void)identity;
+    atomic_fetch_add(&g_returns, 1);
+}
 
 static int fails;
 #define CHECK(c, m) do { if (!(c)) { printf("FAIL: %s (line %d)\n", m, __LINE__); fails++; } } while (0)
@@ -87,16 +116,18 @@ static void set_ident(uint8_t *id, uint8_t v) { memset(id, v, 32); }
 // 负载再重也只会让等待变长、不会让它误红；「有没有排进第二次等待」「是不是走了超时返回」这类上沿一律按事件计数判。
 enum { HANG_MS = 60000 };
 static uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
-static int wait_gate_entered(uint32_t ms) {
+static int wait_driver_active(unsigned active, uint32_t ms) {
     struct timespec until; clock_gettime(CLOCK_REALTIME, &until);
     until.tv_sec += (time_t)(ms / 1000); until.tv_nsec += (long)(ms % 1000) * 1000000L;
     if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
     pthread_mutex_lock(&g_mu);
-    while (!g_gate_entered) if (pthread_cond_timedwait(&g_cv, &g_mu, &until) != 0) break;
-    int entered = g_gate_entered;
+    while (g_build_active < active || !g_gate_entered)
+        if (pthread_cond_timedwait(&g_cv, &g_mu, &until) != 0) break;
+    int entered = g_gate_entered && g_build_active >= active;
     pthread_mutex_unlock(&g_mu);
     return entered;
 }
+static int wait_gate_entered(uint32_t ms) { return wait_driver_active(1, ms); }
 static void gate_release(void) {
     pthread_mutex_lock(&g_mu); g_gate_hold = 0; pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);
 }
@@ -230,7 +261,199 @@ static void check_cold_pair(void) {
           "a mismatched variant cannot produce a pipeline");
 }
 
-int main(void) {
+static nvn_gpu_pipe_desc build_recipe(unsigned prim) {
+    nvn_gpu_pipe_desc desc = {0};
+    desc.prim = prim;
+    desc.st[0].sh = g_prog.sh[0];
+    return desc;
+}
+
+static void check_build_parallelism(int workers, unsigned expected_min, unsigned expected_max) {
+    enum { JOBS = 4, SLOW_MS = 45 };
+    uint8_t id[32]; set_ident(id, 0xd4);
+    g_prog.sh[0] = (nvn_gpu_shader)(uintptr_t)0x60;
+    g_requested_workers = workers;
+    pthread_mutex_lock(&g_mu);
+    g_has_inst = 0;
+    g_build_peak = 0;
+    g_build_delay_ms = SLOW_MS;
+    const int builds_before = g_build_calls;
+    pthread_mutex_unlock(&g_mu);
+    nvn_vk_pipe_demand_start();
+    nvn_gpu_pipe_desc desc[JOBS];
+    const uint64_t begin = mono_ns();
+    for (unsigned i = 0; i < JOBS; i++) {
+        nvn_gpu_pipe out = NULL;
+        desc[i] = build_recipe(16 + i);
+        CHECK(nvn_vk_pipe_demand_kick(&desc[i], id, &out) == NVK_DEMAND_PENDING && !out, "distinct slow pipeline is queued");
+    }
+    for (unsigned i = 0; i < JOBS; i++) {
+        nvn_gpu_pipe out = NULL;
+        CHECK(nvn_vk_pipe_demand_wait(&desc[i], id, 2000, &out, NULL, 0) == 0 && out, "all four slow pipelines are returned");
+    }
+    const uint64_t elapsed = (mono_ns() - begin) / 1000000;
+    nvn_vk_pipe_demand_stop();
+    CHECK(nvn_vk_pipe_demand_quiescent(), "slow pipeline burst reaps every worker");
+    pthread_mutex_lock(&g_mu);
+    const unsigned peak = g_build_peak;
+    const int calls = g_build_calls - builds_before;
+    g_build_delay_ms = 0;
+    pthread_mutex_unlock(&g_mu);
+    printf("DEMAND_BURST configured=%d peak=%u builds=%d elapsed_ms=%llu T_ms=%d\n",
+           workers, peak, calls, (unsigned long long)elapsed, SLOW_MS);
+    CHECK(calls == JOBS, "one driver call per distinct pipeline");
+    CHECK(peak >= expected_min && peak <= expected_max, "expected overlapping driver calls, capped by worker count");
+    if (workers == 1) CHECK(elapsed >= JOBS * SLOW_MS, "one-worker control spends at least four driver intervals");
+}
+
+static void check_wait_promotes(void) {
+    uint8_t id[32]; set_ident(id, 0xd5);
+    g_requested_workers = 1;
+    nvn_gpu_pipe_desc active = build_recipe(30), early = build_recipe(31), urgent = build_recipe(32);
+    nvn_gpu_pipe out = NULL;
+    pthread_mutex_lock(&g_mu);
+    g_has_inst = 0;
+    g_build_order_count = g_gate_entered = 0;
+    g_gate_hold = 1;
+    pthread_mutex_unlock(&g_mu);
+    nvn_vk_pipe_demand_start();
+    CHECK(nvn_vk_pipe_demand_kick(&active, id, &out) == NVK_DEMAND_PENDING, "occupy the single worker");
+    CHECK(wait_gate_entered(HANG_MS), "first pipeline is already in the driver");
+    int queued = 0;
+    CHECK(nvn_vk_pipe_demand_test_queue_background(&early, id, &queued) == NVK_DEMAND_PENDING && queued, "earlier prediction sits in queue");
+    CHECK(nvn_vk_pipe_demand_test_queue_background(&urgent, id, &queued) == NVK_DEMAND_PENDING && queued, "urgent prediction starts at the back");
+    // Wait must promote the already queued work. The driver gate prevents either
+    // queued task from starting before there has been a real foreground wait.
+    CHECK(nvn_vk_pipe_demand_wait(&urgent, id, 1, &out, NULL, 0) == 1 && !out, "waiting stays bounded while all workers are busy");
+    gate_release();
+    CHECK(nvn_vk_pipe_demand_wait(&urgent, id, 2000, &out, NULL, 0) == 0 && out, "urgent wait returns a real built pipeline");
+    uint64_t until = mono_ns() + 2000000000ull;
+    while (nvn_vk_pipe_demand_state(&early, id, &out) == NVK_DEMAND_PENDING && mono_ns() < until) {
+        const struct timespec retry = {0, 1000000L}; nanosleep(&retry, NULL);
+    }
+    CHECK(nvn_vk_pipe_demand_state(&early, id, &out) == NVK_DEMAND_READY && out, "earlier prediction is not lost by promotion");
+    nvn_vk_pipe_demand_stop();
+    CHECK(nvn_vk_pipe_demand_quiescent(), "priority scenario reaps worker");
+    pthread_mutex_lock(&g_mu);
+    printf("DEMAND_ORDER entered=%u,%u,%u builds=%u\n", g_build_order[0], g_build_order[1], g_build_order[2], g_build_order_count);
+    CHECK(g_build_order_count == 3 && g_build_order[0] == 30 && g_build_order[1] == 32 && g_build_order[2] == 31,
+          "front wait moves the queued target ahead of an earlier prediction exactly once");
+    pthread_mutex_unlock(&g_mu);
+}
+
+static void check_multi_stop(void) {
+    enum { FOLLOWERS = 8 };
+    uint8_t id[32]; set_ident(id, 0xd6);
+    g_requested_workers = 2;
+    g_prog.sh[0] = (nvn_gpu_shader)(uintptr_t)0x60;
+    nvn_gpu_pipe_desc first = build_recipe(41), queued = build_recipe(42), urgent = build_recipe(43);
+    int added;
+    pthread_mutex_lock(&g_mu);
+    g_has_inst = 0;
+    g_gate_hold = 1;
+    g_gate_entered = g_build_order_count = 0;
+    const int old_builds = g_build_calls;
+    pthread_mutex_unlock(&g_mu);
+    const unsigned old_borrows = atomic_load(&g_borrows), old_returns = atomic_load(&g_returns);
+    nvn_vk_pipe_demand_start();
+    CHECK(nvn_vk_pipe_demand_test_queue_background(&first, id, &added) == NVK_DEMAND_PENDING && added, "prediction occupies one worker");
+    CHECK(wait_gate_entered(2000), "first prediction enters the real build seam");
+    CHECK(nvn_vk_pipe_demand_test_queue_background(&queued, id, &added) == NVK_DEMAND_PENDING && added, "second prediction waits in queue");
+    CHECK(nvn_vk_pipe_demand_test_queue_background(&urgent, id, &added) == NVK_DEMAND_PENDING && added, "urgent recipe is queued once as a prediction");
+    struct wait_thread_arg waiter = {.desc = &urgent, .ident = id, .wait_ms = 5000};
+    pthread_t wait_thread;
+    int wait_started = pthread_create(&wait_thread, NULL, wait_thread_main, &waiter) == 0;
+    CHECK(wait_started, "create foreground waiting thread");
+    CHECK(wait_driver_active(2, 2000), "waiting draw uses the worker reserved from predictions");
+    CHECK(nvn_vk_pipe_demand_waiting(), "warm scheduler can see active foreground wait");
+    struct nvn_pipe_demand_stats stats;
+    nvn_vk_pipe_demand_stats(&stats);
+    const uint64_t old_dedup = stats.dedup;
+    pthread_t copies[FOLLOWERS];
+    struct kick_thread_arg follower[FOLLOWERS] = {0};
+    int started = 0;
+    for (; started < FOLLOWERS; started++) {
+        follower[started].desc = &urgent;
+        follower[started].ident = id;
+        if (pthread_create(&copies[started], NULL, kick_thread_main, &follower[started]) != 0) break;
+    }
+    CHECK(started == FOLLOWERS, "create all concurrent same-key kickers");
+    for (int i = 0; i < started; i++) {
+        pthread_join(copies[i], NULL);
+        CHECK(follower[i].rc == NVK_DEMAND_PENDING && !follower[i].pipe, "same-key kicker follows the in-flight build");
+    }
+    nvn_vk_pipe_demand_stats(&stats);
+    CHECK(stats.dedup == old_dedup + (uint64_t)started, "concurrent duplicate kicks do not start driver work");
+
+    struct stop_thread_arg stopping = {0};
+    pthread_t stop_thread;
+    int stop_started = pthread_create(&stop_thread, NULL, stop_thread_main, &stopping) == 0;
+    CHECK(stop_started, "create multiworker stop thread");
+    if (stop_started) CHECK(wait_lifecycle_busy(2000), "stop owns lifecycle while both drivers are held");
+    for (uint64_t end = mono_ns() + 2000000000ull; nvn_vk_pipe_demand_waiting() && mono_ns() < end;) {
+        const struct timespec retry = {0, 1000000L}; nanosleep(&retry, NULL);
+    }
+    CHECK(!nvn_vk_pipe_demand_waiting(), "stop clears the warm-yield signal for this generation");
+    if (wait_started) {
+        pthread_join(wait_thread, NULL);
+        CHECK(waiter.rc == 3 && !waiter.pipe, "stop cancels a pending foreground wait without publishing");
+    }
+    pthread_mutex_lock(&g_mu);
+    g_fail_next = 1;   // The stand-in backend must not cache work from the stopped fixture session.
+    g_gate_release_prim = (int)first.prim;
+    pthread_cond_broadcast(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+    if (stop_started) {
+        for (uint64_t end = mono_ns() + 2000000000ull; !atomic_load(&stopping.done) && mono_ns() < end;) {
+            const struct timespec retry = {0, 1000000L}; nanosleep(&retry, NULL);
+        }
+        CHECK(atomic_load(&stopping.done), "stop has a single bounded deadline even with a remaining worker");
+        if (!atomic_load(&stopping.done)) gate_release();
+        pthread_join(stop_thread, NULL);
+        CHECK(stopping.elapsed_ms >= 450, "completion of only one worker cannot satisfy the stop deadline");
+    }
+    CHECK(!nvn_vk_pipe_demand_quiescent() && nvn_vk_pipe_demand_worker_count() == 1,
+          "quiet check retains the final worker after partial completion");
+    nvn_vk_pipe_demand_start();
+    CHECK(nvn_vk_pipe_demand_worker_count() == 1, "restart cannot reuse handles while an old worker is alive");
+    gate_release();
+    CHECK(wait_demand_idle(2000), "join reclaims all workers after final return");
+    pthread_mutex_lock(&g_mu);
+    CHECK(g_build_calls == old_builds + 2 && g_build_order_count == 2 &&
+          g_build_order[0] == first.prim && g_build_order[1] == urgent.prim, "stop drops the queued prediction, no duplicate build");
+    g_gate_release_prim = -1;
+    g_fail_next = 0;
+    pthread_mutex_unlock(&g_mu);
+    nvn_vk_pipe_demand_stats(&stats);
+    CHECK(stats.published == 0 && atomic_load(&g_borrows) - old_borrows == 2 &&
+          atomic_load(&g_returns) - old_returns == 2, "late jobs publish nothing and return both borrows");
+    nvn_vk_pipe_demand_start();
+    nvn_gpu_pipe out = NULL;
+    CHECK(nvn_vk_pipe_demand_kick(&urgent, id, &out) == NVK_DEMAND_PENDING && !out, "new session builds the same recipe afresh");
+    CHECK(nvn_vk_pipe_demand_wait(&urgent, id, 2000, &out, NULL, 0) == 0 && out, "new generation publishes a fresh result");
+    nvn_vk_pipe_demand_stop();
+    CHECK(nvn_vk_pipe_demand_quiescent(), "multiworker restart leaves no unjoined worker");
+    printf("DEMAND_STOP partial=%llu ms dedup=%d borrows=2 returns=2\n", (unsigned long long)stopping.elapsed_ms, started);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--stress")) {
+        for (unsigned round = 0; round < 12; round++) check_multi_stop();
+        printf("DEMAND_STRESS rounds=12 failures=%d\n", fails);
+        return fails ? 1 : 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--multi-stop")) {
+        check_multi_stop();
+        return fails ? 1 : 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--parallel-priority")) {
+        const long online = sysconf(_SC_NPROCESSORS_ONLN);
+        check_build_parallelism(1, 1, 1);
+        check_build_parallelism(2, 2, 2);
+        if (online >= 4) check_build_parallelism(0, 2, 4);
+        check_wait_promotes();
+        return fails ? 1 : 0;
+    }
     const enum demand_event safe_order[] = {DEMAND_WORKER_START, DEMAND_WORKER_EXIT, DEMAND_BACKEND_RELEASE};
     const enum demand_event release_while_active[] = {DEMAND_WORKER_START, DEMAND_BACKEND_RELEASE, DEMAND_WORKER_EXIT};
     const enum demand_event overlapping_workers[] = {DEMAND_WORKER_START, DEMAND_WORKER_START, DEMAND_WORKER_EXIT, DEMAND_WORKER_EXIT};

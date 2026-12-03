@@ -13,8 +13,12 @@ srcs=("$repo/android/tests/nvn_vk_pipe_demand_test.c" "$repo/android/native/nvn/
 # s2a_fu_rt_reset 是弱引用（nvn_first_use.c，本测不链）：ELF 认未定义弱符号，苹果 ld 要逐个放行
 weak=(); [ "$(uname -s)" = Darwin ] && read -r -a weak <<< "$(python3 "$repo/tools/weak_link_decl.py" flags pipedemand)"   # 清单从源码登记生成（nvn_vk_pipe_demand.c「弱链接[pipedemand]」）
 "$cc" -std=gnu11 -DS2A_NVN_PIPE_DEMAND_TEST=1 -O1 -g -pthread -Wall -Wextra -Werror "${incs[@]}" -o "$tmp/t" "${srcs[@]}" "${weak[@]}"
-"$tmp/t"
-"$cc" -std=gnu11 -DS2A_NVN_PIPE_DEMAND_TEST=1 -O1 -g -pthread -fsanitize=address -fno-omit-frame-pointer "${incs[@]}" -o "$tmp/ta" "${srcs[@]}" "${weak[@]}"
+run_cases() {
+    if [ "$#" -gt 1 ]; then "$@"; return; fi
+    "$1" && "$1" --parallel-priority && "$1" --multi-stop
+}
+run_cases "$tmp/t" "$@"
+"$cc" -std=gnu11 -DS2A_NVN_PIPE_DEMAND_TEST=1 -O1 -g -pthread -fsanitize=address,undefined -fno-omit-frame-pointer "${incs[@]}" -o "$tmp/ta" "${srcs[@]}" "${weak[@]}"
 leak=1; [ "$(uname -s)" = Darwin ] && leak=0   # 苹果的 ASan 不支持泄漏检测（设 1 直接中止）
-ASAN_OPTIONS=detect_leaks=$leak "$tmp/ta"
-echo "demand: GREEN + ASan clean (ok)"
+ASAN_OPTIONS=detect_leaks=$leak UBSAN_OPTIONS=halt_on_error=1 run_cases "$tmp/ta" "$@"
+echo "demand: GREEN + ASan/UBSan clean (ok)"

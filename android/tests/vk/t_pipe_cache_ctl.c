@@ -36,10 +36,11 @@ extern uint64_t rp_sync_pipelines_created(void);
 extern VkResult __real_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice, const char *, uint32_t *, VkExtensionProperties *);
 extern void __real_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice, VkPhysicalDeviceFeatures2 *);
 extern VkResult __real_vkCreateDevice(VkPhysicalDevice, const VkDeviceCreateInfo *, const VkAllocationCallbacks *, VkDevice *);
-extern VkResult __real_vkCreateGraphicsPipelines(VkDevice, VkPipelineCache, uint32_t, const VkGraphicsPipelineCreateInfo *, const VkAllocationCallbacks *, VkPipeline *);
+extern __typeof__(vkCreateGraphicsPipelines) __real_vkCreateGraphicsPipelines;
 
 static int g_hide_ext, g_hide_feat, g_flag_off, g_no_plc, g_serial_mode;
-static unsigned g_probe_calls, g_probe_hits, g_probe_misses, g_full_builds, g_dev_ext_enabled, g_dev_feat_enabled;
+static unsigned g_probe_calls, g_probe_hits, g_probe_misses, g_dev_ext_enabled, g_dev_feat_enabled;
+static _Atomic unsigned g_full_builds;
 static const char *gpl_mode;
 static unsigned device_gpl_requests, device_gpl_rejections;
 static unsigned libraries[4], links, monolithic, bad_links, independent_layouts, rejected_layouts;
@@ -93,6 +94,10 @@ static pthread_mutex_t g_gate_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_gate_cv = PTHREAD_COND_INITIALIZER;
 static uint32_t g_hold_mask_bit;
 static int g_hold_active, g_hold_entered;
+static int g_demand_parallel, g_parallel_active, g_parallel_peak, g_parallel_entries, g_parallel_timeout;
+static _Atomic int g_measure_demand;
+static int g_parallel_success, g_parallel_cache_calls;
+static VkPipelineCache g_parallel_cache;
 
 static uint32_t pipe_mask_bit(const VkGraphicsPipelineCreateInfo *info) {
     if (!info || !info->pColorBlendState || info->pColorBlendState->attachmentCount < 1 ||
@@ -156,7 +161,8 @@ VkResult __wrap_vkCreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *
     return __real_vkCreateDevice(phys, ci, alloc, out);
 }
 
-VkResult __wrap_vkCreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32_t count,
+extern __typeof__(vkCreateGraphicsPipelines) __wrap_vkCreateGraphicsPipelines;
+VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32_t count,
                                           const VkGraphicsPipelineCreateInfo *infos, const VkAllocationCallbacks *alloc, VkPipeline *pipes) {
     int is_probe = 0;
     for (uint32_t i = 0; i < count; i++)
@@ -196,7 +202,28 @@ VkResult __wrap_vkCreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, u
             }
         }
     }
+    const uint32_t tested_masks = (1u << 3) | (1u << 5) | (1u << 7) | (1u << 12);
+    const int parallel = g_measure_demand && !is_probe && count == 1 && (pipe_mask_bit(infos) & tested_masks);
+    if (parallel) {
+        pthread_mutex_lock(&g_gate_mu);
+        if (++g_parallel_active > g_parallel_peak) g_parallel_peak = g_parallel_active;
+        if (g_parallel_entries++ == 0) g_parallel_cache = cache;
+        if (cache && cache == g_parallel_cache) g_parallel_cache_calls++;
+        pthread_cond_broadcast(&g_gate_cv);
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += 3;
+        while (g_parallel_entries < 2 && !g_parallel_timeout)
+            if (pthread_cond_timedwait(&g_gate_cv, &g_gate_mu, &until)) g_parallel_timeout = 1;
+        pthread_mutex_unlock(&g_gate_mu);
+    }
     VkResult r = __real_vkCreateGraphicsPipelines(dev, cache, count, infos, alloc, pipes);
+    if (parallel) {
+        pthread_mutex_lock(&g_gate_mu);
+        g_parallel_success += r == VK_SUCCESS;
+        g_parallel_active--;
+        pthread_mutex_unlock(&g_gate_mu);
+    }
     if (gpl_mode && r == VK_SUCCESS) {
         pthread_mutex_lock(&g_gate_mu);
         for (uint32_t i = 0; i < count; ++i) observe_gpl(&infos[i]);
@@ -238,6 +265,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_pipe_cache")) return g_no_plc ? 0 : dflt;
     if (!strcmp(name, "nvk_pipe_serial")) return g_serial_mode ? 1 : 0;
     if (!strcmp(name, "nvk_pipe_async")) return 1;
+    if (g_demand_parallel && !strcmp(name, "nvk_pipe_demand_workers")) return 3;
     return dflt;
 }
 void nvn_plat_log(int level, const char *cls, const char *text) {
@@ -407,6 +435,41 @@ static int test_gpl_parallel(nvn_gpu_shader vs, nvn_gpu_shader fs) {
     return 0;
 }
 
+static int test_demand_parallel(nvn_gpu_shader vs, nvn_gpu_shader fs) {
+    const unsigned masks[] = {3, 5, 7, 12};
+    nvn_gpu_pipe_desc desc[4];
+    nvn_gpu_pipe pipes[4] = {0};
+    g_prog_a.sh[NVN_GPU_SH_VS] = vs;
+    g_prog_a.sh[NVN_GPU_SH_FS] = fs;
+    struct nvk_gfx_pipe_activity before[NVK_GFX_PIPE_SOURCES], after[NVK_GFX_PIPE_SOURCES];
+    nvn_vk_gfx_pipe_activity(before);
+    g_measure_demand = 1;
+    for (unsigned i = 0; i < 4; i++) {
+        int queued = 0;
+        desc[i] = make_desc(vs, fs, masks[i]);
+        REQUIRE(nvn_vk_pipe_demand_test_queue_background(&desc[i], g_ident_a, &queued) == NVK_DEMAND_PENDING && queued);
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        REQUIRE(nvn_vk_pipe_demand_wait(&desc[i], g_ident_a, 10000, &pipes[i], NULL, 0) == 0 && pipes[i]);
+        for (unsigned j = 0; j < i; j++) REQUIRE(pipes[i] != pipes[j]);
+    }
+    g_measure_demand = 0;
+    nvn_vk_gfx_pipe_activity(after);
+    printf("pipe-demand parallel=%d real_calls=%d shared_cache=%d timeout=%d gpl=%d\n",
+           g_parallel_peak, g_parallel_success, g_parallel_cache_calls, g_parallel_timeout, gpl_mode != NULL);
+    REQUIRE(g_parallel_peak >= 2 && g_parallel_success == 4 && g_parallel_cache_calls == 4 && !g_parallel_timeout);
+    REQUIRE(after[NVK_GFX_PIPE_DEMAND].calls - before[NVK_GFX_PIPE_DEMAND].calls == 4);
+    REQUIRE(after[NVK_GFX_PIPE_SYNC].calls == before[NVK_GFX_PIPE_SYNC].calls);
+    REQUIRE(after[NVK_GFX_PIPE_PROBE].calls == before[NVK_GFX_PIPE_PROBE].calls);
+    for (unsigned i = 0; i < 4; i++) {
+        uint8_t rgba[BYTES];
+        REQUIRE(draw_and_readback(pipes[i], i + 1, rgba) == 0);
+        REQUIRE(check_solid(rgba, 0, (masks[i] & 2) ? 255 : 0, 0, 255) == 0);
+    }
+    printf("pipe-demand readback: %u/%u pixels\n", W * H * 4, W * H * 4);
+    return 0;
+}
+
 // Each distinct state must change only the affected library. Count real driver
 // creations around the lookups so render-pass helpers do not enter the totals.
 static int test_gpl(nvn_gpu_shader vs, nvn_gpu_shader fs) {
@@ -494,6 +557,7 @@ int main(int argc, char **argv) {
     const char *sdir = argv[1];
     const char *cdir = argv[2];
     const char *mode = argv[3];
+    g_demand_parallel = !strcmp(mode, "demand-parallel") || !strcmp(mode, "gpl-demand-parallel");
     if (!strncmp(mode, "gpl-", 4)) gpl_mode = mode;
     if (!gpl_mode || gpl_arm("gpl-off")) setenv("debug.s2a.nvk_pipe_gpl", "0", 1);
     else if (gpl_arm("gpl-on")) setenv("debug.s2a.nvk_pipe_gpl", "1", 1);
@@ -512,11 +576,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(mode, "hide-feat")) g_hide_feat = 1;
         else if (!strcmp(mode, "no-plc")) g_no_plc = 1;
         else if (is_serial_busy) g_serial_mode = 1;
-        else if (!is_hqr_off && !gpl_mode && strcmp(mode, "on") != 0) return 2;
+        else if (!is_hqr_off && !gpl_mode && !g_demand_parallel && strcmp(mode, "on") != 0) return 2;
     }
 
     const int expect_ctl = !strcmp(mode, "on") || is_hqr_off || is_withdraw || is_serial_busy;
-    const int expect_probe_active = !strcmp(mode, "on") || is_hqr_off || is_serial_busy;
+    const int expect_probe_active = !strcmp(mode, "on") || is_hqr_off || is_serial_busy || g_demand_parallel;
     const int expect_hqr = !is_hqr_off;
 
     char vp[512], fp[512];
@@ -548,9 +612,10 @@ int main(int argc, char **argv) {
     nvn_gpu_shader_src fsd = {.stage = NVN_GPU_SH_FS, .kind = NVN_GPU_BLOB_SPIRV, .blob = fspv, .bytes = flen, .entry = "main", .layout = &empty_layout};
     GPU(nvn_gpu_shader_load(&vsd, &vs1, &err));
     GPU(nvn_gpu_shader_load(&fsd, &fs1, &err));
-    if (gpl_mode) {
+    if (gpl_mode || g_demand_parallel) {
         int result;
-        if (gpl_arm("gpl-parallel")) result = test_gpl_parallel(vs1, fs1);
+        if (g_demand_parallel) result = test_demand_parallel(vs1, fs1);
+        else if (gpl_arm("gpl-parallel")) result = test_gpl_parallel(vs1, fs1);
         else if (gpl_fallback_arm()) result = test_gpl_fallback(vs1, fs1);
         else result = test_gpl(vs1, fs1);
         nvn_vk_pipe_demand_stop();
