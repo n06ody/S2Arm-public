@@ -254,6 +254,8 @@ static void run_front_origin(struct s2a_vk_device *d,const char *dir) {
 //   mode 0–2 用开关 2（一次多区域拷贝 + 只到顶点 / 片元常量读的屏障，同步校验核屏障够不够）；mode 4：开关 1（每段一次拷贝各带全屏障），同 mode 0。
 static uint8_t *hz_put(uint8_t *at,uint32_t op,uint32_t payload){op_hdr h={op,(uint32_t)((8+payload+7)&~7u)};memcpy(at,&h,8);memset(at+8,0,h.size-8);return at;}
 static void run_hoist(struct s2a_vk_device *d,const char *dir,int mode){
+ const int indexed = mode != 5;   // Mode 5 writes a non-indexed draw's firstInstance on the GPU.
+ const int gpu_update = mode == 1 || mode == 5;
  nvn_gpu_open_desc od={0};od.host_device=d;od.app_label="real-replay-binst-hoist";GPU(nvn_gpu_open(&od,&err));
  memset(&prog,0,sizeof prog);nvn_gpu_layout graphics_layout[2]={{0}};
  for(int st=0;st<2;st++){prog.nent[st]=1;nvn_gpu_layout_ent *e=&prog.ent[st][0];e->set=0;e->binding=(uint16_t)st;e->cls=NVN_GPU_RES_UBO;e->src_kind=NVN_RB_DRV0;e->count=1;e->access=NVN_GPU_ACC_R;e->stages=1u<<(st?NVN_GPU_SH_FS:NVN_GPU_SH_VS);graphics_layout[st].ent=e;graphics_layout[st].nent=1;}
@@ -261,7 +263,7 @@ static void run_hoist(struct s2a_vk_device *d,const char *dir,int mode){
  nvn_gpu_layout_ent ent={0};ent.cls=NVN_GPU_RES_SSBO;ent.access=NVN_GPU_ACC_RW;ent.count=1;ent.stages=1u<<NVN_GPU_SH_CS;
  nvn_gpu_layout lay={0};lay.ent=&ent;lay.nent=1;lay.push_bytes=8;nvn_gpu_shader cs=shader(dir,"replay_binst_args.comp",NVN_GPU_SH_CS,&lay);nvn_gpu_stage_desc sd={0};sd.sh=cs;nvn_gpu_pipe cp=NULL;GPU(nvn_gpu_cpipe_get(&sd,NVN_GPU_PIPE_SYNC,&cp,&err));nvn_gpu_shader_release(cs);
  memset(guest,0,sizeof guest);
- for(unsigned i=0;i<4;i++){uint32_t *r=(uint32_t*)(void*)(guest+32+20*i);r[0]=6;r[1]=1;r[2]=0;r[3]=0;r[4]=11*(i+1);}
+ for(unsigned i=0;i<4;i++){uint32_t *r=(uint32_t*)(void*)(guest+32+20*i);r[0]=6;r[1]=1;r[2]=0;r[3]=0;r[indexed ? 4 : 3]=11*(i+1);}
  static const float quad[6][2]={{-1,-1},{1,-1},{-1,1},{-1,1},{1,-1},{1,1}};
  for(unsigned j=0;j<6;j++){float *w=(float*)(void*)(guest+256+32*j);w[0]=quad[j][0];w[1]=quad[j][1];w[2]=0;w[3]=1;}
  for(unsigned i=0;i<6;i++)((uint32_t*)(void*)(guest+2052))[i]=i;
@@ -271,26 +273,38 @@ static void run_hoist(struct s2a_vk_device *d,const char *dir,int mode){
  rp_state_reset();rp_draw_reset();nvn_unimpl_reset();rp_S.nattr=1;rp_S.nstream=1;rp_S.attr[0].fmt=NVN_FORMAT_RGBA32F;rp_S.stream[0].stride=32;rp_S.vbuf[0].address=(uint64_t)(uintptr_t)(guest+256);rp_S.vbuf[0].size=192;rp_S.color.logic_op=3;rp_S.chmask.mask=15;rp_S.poly.mode=NVN_POLYGON_MODE_FILL;
  GPU(nvn_gpu_cmd_begin(NULL,&active,&err));serial++;
  nvn_gpu_buf mirror=NULL;uint64_t off=0,key=0,id=0;REQUIRE(rp_buf_resolve(active,(uint64_t)(uintptr_t)guest,192,&mirror,&off));
- if(mode==1){id=rp_buf_gpu_write_note((uint64_t)(uintptr_t)guest,192,&key);REQUIRE(id);}   // 派发改的是镜像：登记成本提交的 GPU 写，同步不盖它
+ if(gpu_update){id=rp_buf_gpu_write_note((uint64_t)(uintptr_t)guest,192,&key);REQUIRE(id);}   // 派发改的是镜像：登记成本提交的 GPU 写，同步不盖它
  pass(active,1);rp_pass_flush(active);
- // 命令流：4 条 OP_DRAW_IDX（mode 1 在第 1、2 笔之间插 OP_DISPATCH），OP_END
+ // 四条间接绘制；GPU 更新组在第三笔之前插入派发。
  static alignas(8) uint8_t cmd[1024];uint8_t *at=cmd,*rec[4];
  for(unsigned i=0;i<4;i++){
-  if(mode==1&&i==2){uint8_t *h=hz_put(at,OP_DISPATCH,sizeof(p_dispatch));at+=((op_hdr*)(void*)h)->size;}
-  rec[i]=hz_put(at,OP_DRAW_IDX,sizeof(p_draw_idx));p_draw_idx *a=(p_draw_idx*)(void*)(rec[i]+8);a->prim=4;a->itype=2;a->ibuf=(uint64_t)(uintptr_t)(guest+2052);a->ind=(uint64_t)(uintptr_t)(guest+32+20*i);at+=((op_hdr*)(void*)rec[i])->size;
+  if(gpu_update&&i==2){uint8_t *h=hz_put(at,OP_DISPATCH,sizeof(p_dispatch));at+=((op_hdr*)(void*)h)->size;}
+  rec[i]=hz_put(at,indexed ? OP_DRAW_IDX : OP_DRAW,indexed ? sizeof(p_draw_idx) : sizeof(p_draw));
+  uint64_t indirect=(uintptr_t)(guest+32+20*i);
+  if(indexed){
+   p_draw_idx *a=(p_draw_idx*)(void*)(rec[i]+8);
+   a->prim=4; a->itype=2; a->ibuf=(uintptr_t)(guest+2052); a->ind=indirect;
+  }else{
+   p_draw *a=(p_draw*)(void*)(rec[i]+8);
+   a->prim=4; a->ind=indirect;
+  }
+  at+=((op_hdr*)(void*)rec[i])->size;
  }
  hz_put(at,OP_END,0);
  unsigned before=emitted;cuts=0;cut_count_on=1;
  for(unsigned i=0;i<4;i++){
-  if(i==2&&mode==1){cut_count_on=0;rp_pass_flush(active);uint32_t pc[2]={(32+20*2+16)/4,99};nvn_gpu_binding ssbo={0};ssbo.cls=NVN_GPU_RES_SSBO;ssbo.u.b.buf=mirror;ssbo.u.b.off=off;ssbo.u.b.len=192;nvn_gpu_set_pipe(active,cp);nvn_gpu_bind(active,NVN_GPU_SH_CS,&ssbo,1);nvn_gpu_push(active,NVN_GPU_SH_CS,0,pc,8);nvn_gpu_dispatch(active,cp,1,1,1,NULL,0);nvn_gpu_barrier(active,NVN_BARRIER_ORDER_INDIRECT_DATA_BIT|NVN_BARRIER_INVALIDATE_SHADER_BIT);rp_dirty_all();cut_count_on=1;}
+  if(i==2&&gpu_update){cut_count_on=0;rp_pass_flush(active);uint32_t pc[2]={(32+20*2+(indexed ? 16 : 12))/4,99};nvn_gpu_binding ssbo={0};ssbo.cls=NVN_GPU_RES_SSBO;ssbo.u.b.buf=mirror;ssbo.u.b.off=off;ssbo.u.b.len=192;nvn_gpu_set_pipe(active,cp);nvn_gpu_bind(active,NVN_GPU_SH_CS,&ssbo,1);nvn_gpu_push(active,NVN_GPU_SH_CS,0,pc,8);nvn_gpu_dispatch(active,cp,1,1,1,NULL,0);nvn_gpu_barrier(active,NVN_BARRIER_ORDER_INDIRECT_DATA_BIT|NVN_BARRIER_INVALIDATE_SHADER_BIT);rp_dirty_all();cut_count_on=1;}
   if(i==2&&mode==2){((uint32_t*)(void*)(guest+32+20*2))[4]=99;g_gen=++g_now;}
   rp_R.has_sc=1;rp_R.sc.x=(int)(16*i);rp_R.sc.y=0;rp_R.sc.w=16;rp_R.sc.h=64;
-  rp_draw_stream=rec[i];rp_draw(active,NULL,(const p_draw_idx*)(const void*)(rec[i]+8),rec[i]);rp_draw_stream=NULL;
+  rp_draw_stream=rec[i];
+  const void *draw=rec[i]+8;
+  rp_draw(active,indexed ? NULL : draw,indexed ? draw : NULL,rec[i]);
+  rp_draw_stream=NULL;
  }
  cut_count_on=0;
  rp_pass_flush(active);nvn_gpu_copy_tex_buf(active,tex,0,0,NULL,rb,0,256,16384);GPU(nvn_gpu_cmd_commit(active,1,done,NULL,&err));GPU(nvn_gpu_fence_wait(1,5000000000ull,&err));
  const uint8_t *out=nvn_gpu_buf_cpu(rb);unsigned bad=0;uint8_t seen[4][2]={{0}};
- for(unsigned y=0;y<64;y++)for(unsigned x=0;x<64;x++){unsigned c=x/16;uint8_t want=(uint8_t)((mode==1||mode==2)&&c==2?99:11*(c+1));const uint8_t *v=out+(y*64+x)*4;if(y==32&&x%16==8){seen[c][0]=v[0];seen[c][1]=v[1];}if(v[0]!=want||v[1]!=want||v[2]||v[3]!=255)bad++;}
+ for(unsigned y=0;y<64;y++)for(unsigned x=0;x<64;x++){unsigned c=x/16;uint8_t want=(uint8_t)((gpu_update||mode==2)&&c==2?99:11*(c+1));const uint8_t *v=out+(y*64+x)*4;if(y==32&&x%16==8){seen[c][0]=v[0];seen[c][1]=v[1];}if(v[0]!=want||v[1]!=want||v[2]||v[3]!=255)bad++;}
  const unsigned want_cuts=mode==3?3:mode==2?1:0;
  printf("binst-hoist mode=%d flag=%d draws=%u cuts=%u(expect %u) columns vs/fs=%u/%u %u/%u %u/%u %u/%u wrong-pixels=%u unimpl=%u\n",mode,hz_flag,emitted-before,cuts,want_cuts,seen[0][0],seen[0][1],seen[1][0],seen[1][1],seen[2][0],seen[2][1],seen[3][0],seen[3][1],bad,nvn_unimpl_kinds());
  if(bad||cuts!=want_cuts||emitted-before!=4||nvn_unimpl_kinds())failures++;
@@ -356,16 +370,16 @@ static void run_land_noresync(struct s2a_vk_device *d, const char *dir, int enab
 #include "mirror_blit_test.h"
 int main(int argc,char **argv) {
  int depth_only=argc==3&&!strcmp(argv[2],"--depth-only");
- int hoist_only=(argc==3&&!strcmp(argv[2],"--hoist-only"))||(argc==2&&getenv("S2A_REPLAY_INDIRECT_HOIST_ONLY"));   // 只跑通道级批量拷五例（变异负控用）
+ int hoist_only=(argc==3&&!strcmp(argv[2],"--hoist-only"))||(argc==2&&getenv("S2A_REPLAY_INDIRECT_HOIST_ONLY"));   // 只跑通道级批量拷用例（变异负控用）
  int mirror_only=argc==3&&!strcmp(argv[2],"--mirror-only");
  if(argc!=2&&!depth_only&&!mirror_only&&!hoist_only)return 2;
  struct s2a_vk_device d;char why[256];
  if(s2a_vk_device_create(&d,why,sizeof why)){fprintf(stderr,"%s\n",why);return 2;}
- if(hoist_only){for(int m=0;m<5;m++)run_hoist(&d,argv[1],m);REQUIRE(!s2a_vk_device_destroy(&d,1));printf("binst-hoist only: pixel-failures%u\n",failures);return failures?1:0;}
+ if(hoist_only){for(int m=0;m<6;m++)run_hoist(&d,argv[1],m);REQUIRE(!s2a_vk_device_destroy(&d,1));printf("binst-hoist only: pixel-failures%u\n",failures);return failures?1:0;}
  if(mirror_only){run_color_mirror(&d);REQUIRE(!s2a_vk_device_destroy(&d,1));return 0;}
  if(!depth_only){
   for(int enabled=0;enabled<2;enabled++)run_land_noresync(&d,argv[1],enabled);
-  for(int m=0;m<5;m++)run_hoist(&d,argv[1],m);   // 通道级批量拷（rp_draw.c nvk_binst_hoist）
+  for(int m=0;m<6;m++)run_hoist(&d,argv[1],m);   // 通道级批量拷（rp_draw.c nvk_binst_hoist）
   for(int index=0;index<3;index++){run_case(&d,argv[1],index,0);run_case(&d,argv[1],index,2);run_case(&d,argv[1],index,4);run_case(&d,argv[1],index,3);}
   for(int index=0;index<3;index++)for(int mode=10;mode<=22;mode++){if(!index&&((mode>=13&&mode<=15)||mode>=20))continue;run_case(&d,argv[1],index,mode);}
   run_null_storage(&d,argv[1]);run_null_storage(&d,argv[1]);
