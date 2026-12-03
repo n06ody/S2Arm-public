@@ -2136,7 +2136,13 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     // （#697 Mali 真机：「bind 在通道外（非计算管线）」）。这里先同步一遍，发绑定时同一段已同步过，走快路径、不再结束通道。
     // 解析失败不在这里报：发绑定时同样的解析会按原来的名字记未接。
     // 结果留给发绑定直接用（g_sb_pre），发绑定时不再解析：即使这块页在开通道之后又被别的游戏线程写脏，也不会在通道里再同步一次。
-    memset(g_sb_ok, 0, sizeof g_sb_ok);
+    // All consumers use this draw's layout indices, including after a program retry.
+    for (unsigned st = 0; st < RP_PROG_STAGES; st++) {
+        const unsigned n = g_prog->nent[st];
+        if (!n) continue;
+        memset(g_sb_ok[st], 0, n * sizeof g_sb_ok[st][0]);
+        memset(g_ub_ok[st], 0, n * sizeof g_ub_ok[st][0]);
+    }
     {   // 一次抢锁把这一笔的存储缓冲全解析掉（同顶点流：逐段各抢一次锁会和完成线程互抢）
         enum { SB_BATCH = 64 };
         uint64_t ba[SB_BATCH], bl[SB_BATCH], bo[SB_BATCH]; nvn_gpu_buf bb[SB_BATCH]; unsigned char bok[SB_BATCH];
@@ -2164,7 +2170,6 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     // 那个函数会结束当前通道——通道一结束，这一笔后面的绑定与绘制就落在通道外，后端置首错
     // 「bind 在通道外（非计算管线）」→ 整段提交失败 → 时间线失败终态（真机表现：起局整屏黑，每帧 2 笔重复帧）。
     // 这里的解析发生在开通道之前，绑定阶段只消费结果（不解析、不传输、不切通道）。
-    memset(g_ub_ok, 0, sizeof g_ub_ok);
     for (int st = 0; st < RP_PROG_STAGES; st++)
     for (struct rp_draw_ent_mask mask = rp_prog_draw_mask(g_prog, st, RP_DRAW_LAYOUT_CBUF);
          mask.word[0] || mask.word[1];) {
@@ -2308,7 +2313,14 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     static nvn_gpu_view tv[RP_PROG_STAGES][RP_PROG_ENT_MAX]; static nvn_gpu_samp ts[RP_PROG_STAGES][RP_PROG_ENT_MAX];
 afbc_draw_rebind:;
     const uint64_t afbc_before = afbc_generation();
-    memset(tv, 0, sizeof tv); memset(ts, 0, sizeof ts); memset(g_gimg, 0, sizeof g_gimg);
+    // Clear again before resolving views on an AFBC retry, including entries not yet visited.
+    for (unsigned st = 0; st < RP_PROG_STAGES; st++) {
+        const unsigned n = g_prog->nent[st];
+        if (!n) continue;
+        memset(tv[st], 0, n * sizeof tv[st][0]);
+        memset(ts[st], 0, n * sizeof ts[st][0]);
+        memset(g_gimg[st], 0, n * sizeof g_gimg[st][0]);
+    }
     char tl[520]; size_t tn = 0; tl[0] = 0;   // 逐笔日志用：这笔采样的贴图
     int narr[RP_PROG_STAGES] = {0};
     DT(RP_PERF_D_PREP);
