@@ -15,12 +15,12 @@
 // 同域）。fence 字段 = 距上一条 present 之间累计的等待次数与等待时长（µs），present
 // 时刻原子快照并清零——仍在飞的等待记进下一帧。
 //
-// 存储与转储：每帧一条 32B 记录进定长环形缓冲（32768 帧 × 32B = 1 MB 静态，
-// 60fps 约 9.1 分钟；写满覆盖最旧的、丢弃数可见）；会话收尾同时写应用内部私有文件与 logcat 分片。文件按进程号命名，
+// 存储与转储：每帧一条 40B 记录进定长环形缓冲（131072 帧 × 40B = 5 MiB 静态，
+// 60fps 约 36.4 分钟；写满覆盖最旧的、丢弃数可见）；会话收尾同时写应用内部私有文件与 logcat 分片。文件按进程号命名，
 // 使用 Context 注入的 filesDir；debuggable 包可经 run-as 只读取回。direct 在 adapter shutdown 转储，generic 在
 // AndroidGameRuntime.Cleanup 的 StopGpu 后转储。宿主解析：android/direct_framelog.py。
 //
-// 开销：每帧一次 clock_gettime + 一条 24B 写；每次 fence 等待多两次 clock_gettime +
+// 开销：每帧一次 clock_gettime + 一条 40B 写；每次 fence 等待多两次 clock_gettime +
 // 短临界区更新；开关默认关，关态每帧/每等只读一次已缓存标志（fence 点先判标志，不再计时）。
 #pragma once
 #include <stdatomic.h>
@@ -31,7 +31,7 @@
 extern "C" {
 #endif
 
-#define S2A_FL_CAP 32768u   /* 保留最近 32768 帧 */
+#define S2A_FL_CAP 131072u   /* 保留最近 131072 帧 */
 
 // v5 记录 = 40B：u64 ts，u32 fence_wait_us/fence_n/acquire_us/present_us/gpu_us/gpu_seq/
 // disp_us/disp_seq。acquire/present 的 UINT32_MAX 表示未采集或饱和，不得解释为零；
@@ -85,9 +85,9 @@ uint32_t s2a_fl_fence_us(const struct s2a_frame_log *fl, uint64_t i);
 uint32_t s2a_fl_fence_n(const struct s2a_frame_log *fl, uint64_t i);
 
 // 转储回调：emit 收到不含换行的完整单行。分片格式（与 direct device caps[i/n] 同例）：
-//   direct frame-log meta: v=4 clock=<名> unit=us endian=le rec=32 cap=<CAP> recorded=<kept>
-//                            presents=<seq> dropped=<dropped> first=<first> bytes=<kept*32> chunks=<n>
-//   direct frame-log[<i>/<n>]:<base64，载荷 = kept 条 32B LE 记录，最旧→最新>
+//   direct frame-log meta: v=5 clock=<名> unit=us endian=le rec=40 cap=<CAP> recorded=<kept>
+//                            presents=<seq> dropped=<dropped> first=<first> bytes=<kept*40> chunks=<n>
+//   direct frame-log[<i>/<n>]:<base64，载荷 = kept 条 40B LE 记录，最旧→最新>
 //   direct frame-log end: frames=<kept> dropped=<dropped> sha256=<载荷小写 hex>
 void s2a_fl_dump(const struct s2a_frame_log *fl, void (*emit)(void *ctx, const char *line), void *ctx);
 

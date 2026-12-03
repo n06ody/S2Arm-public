@@ -276,8 +276,8 @@ int nvn_vk_dt_last_gap(uint64_t *frame, uint64_t *gap_ns) {
 }
 static void out(void *c, const char *l) { (void)c; puts(l); }
 int main(void) {
-    struct s2a_frame_log fl; s2a_fl_reset(&fl);
-    // 30000 帧：16.6ms 基线 + 尖峰；超出环容？32768 够用，也验满环边沿。
+    static struct s2a_frame_log fl; s2a_fl_reset(&fl);
+    // 前 30000 帧含 16.6ms 基线和两个尖峰。
     for (uint32_t i = 0; i < 30000; i++) {
         uint64_t t = 3000000ull + i * 16666ull;
         if (i >= 12345) t += 88000;       // i=12345 一次 88ms 卡顿
@@ -287,8 +287,8 @@ int main(void) {
         if (i == 25000) s2a_fl_fence(&fl, 700000);
         s2a_fl_note(&fl, t);
     }
-    // 再灌 5000 帧把前面挤掉 → dropped=first=35000-32768=2232
-    for (uint32_t i = 30000; i < 35000; i++) {
+    // 持续写到满环，再覆盖最早的 2232 帧。
+    for (uint32_t i = 30000; i < S2A_FL_CAP + 2232u; i++) {
         uint64_t t = 3000000ull + i * 16666ull;
         if (i >= 12345) t += 88000;
         if (i >= 23456) t += 150000;
@@ -311,29 +311,32 @@ int main(void) {
                                  check=True).stdout
         cap = dfl.parse(out)[0]
         m = cap["meta"]
-        assert m["recorded"] == 32768 and m["presents"] == 35000
-        assert m["dropped"] == 2232 and m["first"] == 2232
+        retained, dropped = 131072, 2232
+        assert m["cap"] == retained and m["recorded"] == retained
+        assert m["presents"] == retained + dropped
+        assert m["dropped"] == dropped and m["first"] == dropped
 
         def want(g):
             return (3000000 + g * 16666 + (88000 if g >= 12345 else 0)
                     + (150000 if g >= 23456 else 0))
         ts = cap["ts"]
-        for j in (0, 1, 32766, 32767):
-            g = 2232 + j                     # 第 j 个保留戳 = 全局第 2232+j 帧
-            assert ts[j] == want(g), (j, ts[j], want(g))
+        assert len(ts) == retained
+        for j, t in enumerate(ts):
+            expected = want(dropped + j)
+            assert t == expected, (j, t, expected)
         a = dfl.analyze(cap)
-        assert a["frames"] == 32768 and a["intervals"] == 32767
-        # 两次卡顿都在保留区（12345/23456 > 2232）：进入间隔 104.7ms / 166.7ms
+        assert a["frames"] == retained and a["intervals"] == retained - 1
+        # 两次卡顿都在保留区：进入间隔 104.7ms / 166.7ms
         assert a["gt50"] == 2 and a["gt100"] == 2
         assert abs(a["p50_ms"] - 16.666) < 0.01
         assert abs(a["longest_ms"] - 166.666) < 0.01
         assert a["nonmono"] == 0
-        # fence 字段逐点核对（v2）：i=5000/25000/30010 各被注一次
+        # fence 字段逐点核对：三个帧号均在保留区。
         fus, fn = cap["fence_us"], cap["fence_n"]
         assert fus is not None and fn is not None
-        assert fus[5000 - 2232] == 3000 and fn[5000 - 2232] == 2
-        assert fus[25000 - 2232] == 700 and fn[25000 - 2232] == 1
-        assert fus[30010 - 2232] == 9000 and fn[30010 - 2232] == 1
+        assert fus[5000 - dropped] == 3000 and fn[5000 - dropped] == 2
+        assert fus[25000 - dropped] == 700 and fn[25000 - dropped] == 1
+        assert fus[30010 - dropped] == 9000 and fn[30010 - dropped] == 1
         fz = a["fence"]
         assert fz["waits"] == 4 and abs(fz["wait_ms"] - 12.7) < 0.01
         assert fz["frames_with"] == 3

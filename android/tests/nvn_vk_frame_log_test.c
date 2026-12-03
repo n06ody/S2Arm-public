@@ -11,8 +11,8 @@
 static int g_fail, g_checks;
 #define CHECK(c) do { g_checks++; if (!(c)) { g_fail++; printf("    FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 
-// ---- emit 捕获：全部行进 blob（满环约 1000 行），另记首末行 ----
-static char g_blob[2048 * 1024];   // v5: 32768×40B=1.31MB 载荷 → base64≈1.75MB + 分片前缀
+// 满环载荷经 base64 后膨胀至 4/3，额外留出分片前缀和首末行空间。
+static char g_blob[2u * S2A_FL_CAP * S2A_FL_REC_BYTES + 2048u];
 static size_t g_bloblen;
 static int g_nlines;
 static char g_first[1024], g_last[1024];
@@ -188,7 +188,7 @@ int nvn_vk_first_draw_gpu_last(double *ms, int *passes, uint64_t *frame) {
     return 1;
 }
 static void gpu_field_test(void) {
-    struct s2a_frame_log fl;
+    static struct s2a_frame_log fl;
     s2a_fl_reset(&fl);
     g_stub_on = 1; g_stub_ms = 8.25; g_stub_seq = 7;
     s2a_fl_note(&fl, 1000);
@@ -210,7 +210,7 @@ static void gpu_field_test(void) {
 // 新回放层的 GPU 读数源（#1501 D①）：后端每段报 GPU 时间戳跨度、上屏段完成时结一帧。
 // first_draw 桩关着（新回放层不链它）时走这一路；同一帧只报一次；没开 nvk_gputime（不报段）时不发布。
 static void gpu_frame_source_test(void) {
-    struct s2a_frame_log fl;
+    static struct s2a_frame_log fl;
     int saved_on = g_fl_on;
     s2a_fl_reset(&fl); fl_gpu_frame_reset(); g_stub_on = 0;
     g_fl_on = 0;                                   // 帧日志关着：段与帧末都不记
@@ -258,7 +258,7 @@ int nvn_vk_dt_last_gap(uint64_t *frame, uint64_t *gap_ns) {
     return 1;
 }
 static void disp_field_test(void) {
-    struct s2a_frame_log fl;
+    static struct s2a_frame_log fl;
     s2a_fl_reset(&fl);
     g_dt_on = 1; g_dt_frame = 11; g_dt_gap_ns = 16666667;
     s2a_fl_note(&fl, 1000);
@@ -282,7 +282,7 @@ int main(void) {
     gpu_field_test();
     gpu_frame_source_test();
     disp_field_test();
-    struct s2a_frame_log fl;
+    static struct s2a_frame_log fl;
 
     printf("  case %-32s", "note_order_first");
     fill(&fl, 5, 1000000, 16000);
@@ -292,9 +292,10 @@ int main(void) {
     printf("ok\n");
 
     printf("  case %-32s", "exactly_cap_no_drop");
-    fill(&fl, S2A_FL_CAP, 5000, 1000);
-    CHECK(fl.kept == S2A_FL_CAP && fl.dropped == 0 && s2a_fl_first(&fl) == 0);
-    CHECK(s2a_fl_at(&fl, S2A_FL_CAP - 1) == 5000 + (S2A_FL_CAP - 1) * 1000);
+    const unsigned long_session_frames = 131072u;
+    fill(&fl, long_session_frames, 5000, 1000);
+    CHECK(fl.kept == long_session_frames && fl.dropped == 0 && s2a_fl_first(&fl) == 0);
+    CHECK(s2a_fl_at(&fl, long_session_frames - 1) == 5000 + (long_session_frames - 1) * 1000);
     printf("ok\n");
 
     printf("  case %-32s", "ring_wrap_drop_oldest");
@@ -313,7 +314,7 @@ int main(void) {
     fill(&fl, 40, 123456789, 16666);
     check_dump_roundtrip(&fl, 0, 40, 123456789, 16666, NULL, NULL, "dump_40_frames");
     fill(&fl, S2A_FL_CAP + 37, 64000, 8333);
-    check_dump_roundtrip(&fl, 37, S2A_FL_CAP, 64000, 8333, NULL, NULL, "dump_full_ring_999_chunks");
+    check_dump_roundtrip(&fl, 37, S2A_FL_CAP, 64000, 8333, NULL, NULL, "dump_full_ring");
     fill(&fl, 3, 0, 0);
     check_dump_roundtrip(&fl, 0, 3, 0, 0, NULL, NULL, "dump_zero_timestamps");
     fill(&fl, 2, UINT64_MAX - 20, 11);   // 时间戳接近 u64 顶（不进位）：编码照常
