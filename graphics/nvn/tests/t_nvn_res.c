@@ -7,6 +7,7 @@
 #define rp_shader_resolve fixture_shader_resolve
 #define nvn_plat_flag fixture_plat_flag
 #define nvn_dirty_since fixture_dirty_since
+#define nvn_dirty_page_size fixture_dirty_page_size
 #define nvn_dirty_protect fixture_dirty_protect
 #define nvn_gpu_cmd_commit fixture_gpu_cmd_commit
 #define nvn_gpu_tex_upload_blocklinear fixture_upload_blocklinear
@@ -17,6 +18,7 @@
 #undef nvn_gpu_cmd_commit
 #undef nvn_dirty_protect
 #undef nvn_dirty_since
+#undef nvn_dirty_page_size
 #undef nvn_plat_flag
 #undef rp_shader_resolve
 #undef main
@@ -64,6 +66,11 @@ static int res_flags_off(void) {
     return v;
 }
 static int g_bc_byte_equal;
+static size_t g_tex_host_page = PG;
+size_t nvn_dirty_page_size(void) { return g_tex_host_page; }
+#ifdef S2A_TEST_TEX_BYTES
+extern size_t rp_test_tex_bytes_live(void);
+#endif
 int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_tex_byte_equal")) return g_bc_byte_equal < 0 ? dflt : g_bc_byte_equal;
     if (res_flags_off() && (!strcmp(name, "nvk_bind_fast") || !strcmp(name, "nvk_drv_memo") || !strcmp(name, "nvk_tex_epoch"))) return 0;
@@ -626,6 +633,11 @@ nvn_gpu_rc nvn_gpu_cmd_commit(nvn_gpu_cmd c, uint64_t signal, nvn_gpu_done_fn do
 static const void *g_bc_late_protect;
 static uint8_t *g_bc_raw_capture;
 static size_t g_bc_raw_size;
+#ifdef S2A_TEST_TEX_BYTES
+static int g_tex_force_collision;
+int rp_test_tex_hash_collision(void) { return g_tex_force_collision; }
+static int g_bc_mutate_during_upload;
+#endif
 void nvn_dirty_protect(const void *addr, size_t len) {
     if (addr == g_bc_late_protect) {
         g_bc_late_protect = NULL;
@@ -636,6 +648,12 @@ void nvn_dirty_protect(const void *addr, size_t len) {
 
 nvn_gpu_rc nvn_gpu_tex_upload_blocklinear(nvn_gpu_cmd c, nvn_gpu_tex tex, uint32_t level, uint32_t layer,
                                           const nvn_texlayout *layout, const void *src, uint64_t bytes) {
+#ifdef S2A_TEST_TEX_BYTES
+    if (g_bc_mutate_during_upload) {
+        g_bc_mutate_during_upload = 0;
+        bc_neighbor_write(128, 160, 0xa9);
+    }
+#endif
     if (g_bc_raw_capture) {
         CHECK(bytes == g_bc_raw_size);
         if (bytes == g_bc_raw_size) memcpy(g_bc_raw_capture, src, g_bc_raw_size);
@@ -854,6 +872,121 @@ static void t_res_bc_byte_equal(int enabled) {
     g_bc_byte_equal = 0;
     res_fresh();
 }
+
+#ifdef S2A_TEST_TEX_BYTES
+static void begin_tex_page_case(size_t page) {
+    res_fresh();
+    g_tex_host_page = page;
+    g_bc_byte_equal = 1;
+    g_flag_buf_dirtylog = g_log_fake_on = 1;
+    g_log_fake_bad = 0;
+    g_log_head = 0;
+    g_log_ident++;
+    g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+    memset(g_block_mem, 0x2a, BLOCK_TEST_PAGES * PG);
+    memset(g_block_gen, 0, sizeof g_block_gen);
+    memset(g_log_unarmed, 0, sizeof g_log_unarmed);
+    g_tp.mem = g_block_mem;
+    g_tp.size = BLOCK_TEST_PAGES * PG;
+    nvn_be_pool_add(g_tp.mem, g_tp.size);
+    g_caps_extra |= NVN_GPU_CAP_GPU_DESWIZZLE;
+}
+static void finish_tex_page_case(tex_t *t, int saved_flag) {
+    nvn_be_tex_release(t);
+    CHECK(rp_test_tex_bytes_live() == 0);
+    nvn_be_pool_del(g_tp.mem);
+    g_block_mem = NULL;
+    g_log_fake_on = 0;
+    g_flag_buf_dirtylog = saved_flag;
+    g_bc_byte_equal = g_tex_force_collision = 0;
+    g_bc_raw_capture = NULL;
+    g_caps_extra &= ~NVN_GPU_CAP_GPU_DESWIZZLE;
+    g_tex_host_page = PG;
+    res_fresh();
+}
+static void resolve_tex_page_case(tex_t *t) {
+    nvn_be_sub_begin();
+    CHECK(rp_tex_resolve(t, &g_fake_cmd) != NULL);
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+}
+static void t_res_tex_page_budget(void) {
+    const int saved_flag = g_flag_buf_dirtylog;
+    begin_tex_page_case(PG);
+    tex_t t = mk_tex(9610, 0, NVN_FORMAT_BPTC_UNORM, 1024, 1024, 1, 0);
+    t.mem = g_tp.mem;
+    CHECK(t.L.size == 1024 * 1024);
+    g_bc_raw_size = t.L.size;
+    g_bc_raw_capture = malloc(g_bc_raw_size);
+    CHECK(g_bc_raw_capture != NULL);
+    if (!g_bc_raw_capture) { finish_tex_page_case(&t, saved_flag); return; }
+    resolve_tex_page_case(&t);
+    const size_t held = rp_test_tex_bytes_live();
+    printf("TEX_PAGE_BUDGET source=%llu retained=%zu bound=589824\n", (unsigned long long)t.L.size, held);
+    CHECK(held >= 512u * 1024 && held <= 576u * 1024);
+    uint64_t uploads = rp_res_uploads();
+    bc_neighbor_write(0, 10, 0x2a);
+    resolve_tex_page_case(&t);
+    CHECK(rp_res_uploads() == uploads);
+
+    // This changed page starts outside the first window. The next capture
+    // should retain the now-known dirty run instead of repeatedly missing it.
+    bc_neighbor_write(128, 160, 0x63);
+    resolve_tex_page_case(&t);
+    CHECK(rp_res_uploads() == ++uploads && g_bc_raw_capture[160 * PG] == 0x63);
+    bc_neighbor_write(128, 160, 0x63);
+    resolve_tex_page_case(&t);
+    CHECK(rp_res_uploads() == uploads);
+
+    bc_neighbor_write(128, 160, 0x79);
+    g_bc_mutate_during_upload = 1;
+    resolve_tex_page_case(&t);
+    CHECK(!g_bc_mutate_during_upload && rp_res_uploads() == ++uploads);
+    const uint8_t staged = g_bc_raw_capture[160 * PG];
+    // A write during staging may change the uploaded bytes, so a subsequent
+    // write back to the pre-upload bytes must not hit a stale captured page.
+    bc_neighbor_write(128, 160, 0x79);
+    resolve_tex_page_case(&t);
+    printf("TEX_PAGE_RACE first=%02x repaired=%02x\n", staged, g_bc_raw_capture[160 * PG]);
+    CHECK(g_bc_raw_capture[160 * PG] == 0x79);
+    free(g_bc_raw_capture);
+    finish_tex_page_case(&t, saved_flag);
+}
+static void t_res_tex_page_edges(size_t page) {
+    const int saved_flag = g_flag_buf_dirtylog;
+    begin_tex_page_case(page);
+    const size_t off = 3 * page + 512;
+    tex_t t = mk_tex(9611, off, NVN_FORMAT_BPTC_UNORM, 512, 64, 1, 0);
+    t.mem = g_tp.mem + off;
+    uint8_t raw[512 * 64];
+    CHECK(t.L.size == sizeof raw);
+    g_bc_raw_capture = raw;
+    g_bc_raw_size = sizeof raw;
+    g_tex_force_collision = 1;
+    resolve_tex_page_case(&t);
+    uint64_t uploads = rp_res_uploads();
+    const size_t neighbor = off / PG;
+    bc_neighbor_write(0, neighbor, 0x36);
+    t.mem[t.L.size] = 0x6a;   // A write after the texture but in the same logged block and host page.
+    resolve_tex_page_case(&t);
+    CHECK(rp_res_uploads() == uploads);
+
+    bc_neighbor_write(0, neighbor, 0x37);
+    t.mem[0] = 0x4b;
+    t.mem[t.L.size - 1] = 0x7e;
+    resolve_tex_page_case(&t);
+    CHECK(rp_res_uploads() == uploads + 1);
+    CHECK(raw[0] == 0x4b && raw[sizeof raw - 1] == 0x7e);
+    printf("TEX_PAGE_EDGES host_page=%zu uploads=%llu first=%02x last=%02x\n", page,
+           (unsigned long long)(rp_res_uploads() - uploads), raw[0], raw[sizeof raw - 1]);
+    finish_tex_page_case(&t, saved_flag);
+}
+static void t_res_tex_pages(void) {
+    t_res_tex_page_budget();
+    t_res_tex_page_edges(4096);
+    t_res_tex_page_edges(16384);
+}
+#endif
 
 // SetRenderTargets marks its whole pool at record time. The unrelated sampler
 // must still see ordinary CPU stores, both before its first use and later.
@@ -1126,6 +1259,13 @@ static void t_shadow_lookup(void) {
 }
 
 int main(int argc, char **argv) {
+#ifdef S2A_TEST_TEX_BYTES
+    if (argc > 1 && !strcmp(argv[1], "--tex-pages")) {
+        t_res_tex_pages();
+        printf("Texture exact pages: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail ? 1 : 0;
+    }
+#endif
     if (argc > 1 && (!strcmp(argv[1], "--bc-byte-equal") || !strcmp(argv[1], "--bc-byte-equal-negative"))) {
         t_res_bc_byte_equal(!strcmp(argv[1], "--bc-byte-equal"));
         printf("BC source equality: %d checks, %d failures\n", g_checks, g_fail);
@@ -1146,6 +1286,9 @@ int main(int argc, char **argv) {
     t_res_tex_epoch();
     t_res_bc_byte_equal(1);
     for (int mode = -1; mode <= 1; mode++) bc_auto_workload(mode);
+#ifdef S2A_TEST_TEX_BYTES
+    t_res_tex_pages();
+#endif
     t_res_tex_epoch_unrelated();
     t_res_tex_unarmed();
     t_linear_unarmed_retry();
