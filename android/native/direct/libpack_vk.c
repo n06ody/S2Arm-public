@@ -38,10 +38,17 @@ static void s2a_lp_red(const char *fmt, ...) {
 #define LP_LOG(...) s2a_lp_log(__VA_ARGS__)
 #define LP_RED(...) s2a_lp_red(__VA_ARGS__)
 
+#include <pthread.h>
 #include "../../../graphics/nvn/lib_pack_core.inc"
 #include "../../../graphics/nvn/gfx/nvn/dmsh_chain.h"
 
-struct s2a_libpack { lp_pack p; _Atomic int caps_said, ilk_said; };   // ilk_said：本局已打过「丢掉互锁临界区」那一行红   // caps_said：本局（这次 open）已打过「删 64 位能力声明」那一行
+// Only immutable, unadapted archive records enter this cache. Each caller owns
+// a copy: downstream reflection and patching can modify SPIR-V in place.
+enum { RAW_SLOTS = 64, RAW_RECORD_MAX = 128 * 1024 };
+struct raw_record { const lp_rec *rec; uint8_t *bytes; };
+struct raw_cache { pthread_mutex_t mu; struct raw_record slot[RAW_SLOTS]; };
+
+struct s2a_libpack { lp_pack p; struct raw_cache *raw; _Atomic int caps_said, ilk_said; };   // ilk_said：本局已打过「丢掉互锁临界区」那一行红   // caps_said：本局（这次 open）已打过「删 64 位能力声明」那一行
 
 static _Atomic uint64_t g_hits, g_misses, g_rejects, g_caps_stripped, g_interlock_dropped;
 uint64_t s2a_libpack_hits(void) { return atomic_load(&g_hits); }
@@ -55,13 +62,33 @@ int s2a_libpack_open(struct s2a_libpack **out, const char *dir) {
     struct s2a_libpack *lp = calloc(1, sizeof *lp);
     if (!lp) return -1;
     int rc = lp_open(&lp->p, dir, DMSH_CHAIN);
-    if (rc == 1) { *out = lp; return 1; }
+    if (rc == 1) {
+        lp->raw = calloc(1, sizeof *lp->raw);
+        if (lp->raw && pthread_mutex_init(&lp->raw->mu, NULL)) { free(lp->raw); lp->raw = NULL; }
+        *out = lp;
+        return 1;
+    }
     free(lp);
     return rc;   // 0 none / -1 broken（lp_open 已报红）
 }
 
+void s2a_libpack_clear_prefetched(struct s2a_libpack *lp) {
+    if (!lp || !lp->raw) return;
+    pthread_mutex_lock(&lp->raw->mu);
+    for (unsigned i = 0; i < RAW_SLOTS; i++) {
+        free(lp->raw->slot[i].bytes);
+        lp->raw->slot[i] = (struct raw_record){0};
+    }
+    pthread_mutex_unlock(&lp->raw->mu);
+}
+
 void s2a_libpack_close(struct s2a_libpack *lp) {
     if (!lp) return;
+    if (lp->raw) {
+        s2a_libpack_clear_prefetched(lp);
+        pthread_mutex_destroy(&lp->raw->mu);
+        free(lp->raw);
+    }
     if (lp->p.idx) munmap((void *)lp->p.idx, lp->p.idx_len);
     free(lp);
 }
@@ -72,12 +99,8 @@ static uint64_t lp_key8(const uint8_t key[8]) {
     return k;
 }
 
-int s2a_libpack_get(const struct s2a_libpack *lp, const uint8_t key[8], unsigned kind,
-                    uint8_t **bytes, size_t *len, char *why, size_t why_size) {
-    if (!lp || !lp->p.idx || !key || !bytes || !len) return S2A_LIBPACK_INVALID;
-    *bytes = NULL; *len = 0;
-    const lp_rec *r = lp_find(&lp->p, lp_key8(key), kind);
-    if (!r) return S2A_LIBPACK_MISS;
+static int read_record(const struct s2a_libpack *lp, const lp_rec *r, uint8_t **bytes,
+                       size_t *len, char *why, size_t why_size) {
     if (lp_shard(r) >= lp->p.nshard || r->off + r->len > lp->p.ssize[2 * lp_shard(r)]) {
         if (why && why_size) snprintf(why, why_size, "record points outside shard table (%u/%u off=%llu len=%u)",
                                       lp_shard(r), lp->p.nshard, (unsigned long long)r->off, r->len);
@@ -110,6 +133,58 @@ int s2a_libpack_get(const struct s2a_libpack *lp, const uint8_t key[8], unsigned
     }
     *bytes = out; *len = r->len;
     return S2A_LIBPACK_HIT;
+}
+
+static int fetch_record(const struct s2a_libpack *lp, const lp_rec *r, uint8_t **bytes,
+                        size_t *len, char *why, size_t why_size) {
+    if (!lp->raw || r->len > RAW_RECORD_MAX || (r->kind != LP_K_BJSON && r->kind != LP_K_BSPV))
+        return bytes ? read_record(lp, r, bytes, len, why, why_size) : S2A_LIBPACK_MISS;
+    size_t i = (size_t)(r - lp->p.rec); // record address is stable for this archive instance
+    struct raw_record *slot = &lp->raw->slot[i % RAW_SLOTS];
+    int rc = S2A_LIBPACK_HIT;
+    pthread_mutex_lock(&lp->raw->mu);
+    if (bytes && slot->rec != r) {
+        // Ordinary demand misses keep their original one-allocation path.
+        pthread_mutex_unlock(&lp->raw->mu);
+        return read_record(lp, r, bytes, len, why, why_size);
+    }
+    if (slot->rec != r) {
+        uint8_t *data = NULL;
+        size_t size = 0;
+        rc = read_record(lp, r, &data, &size, why, why_size);
+        if (rc == S2A_LIBPACK_HIT) {
+            free(slot->bytes);
+            slot->bytes = data;
+            slot->rec = r;
+        }
+    }
+    if (bytes && rc == S2A_LIBPACK_HIT) {
+        *bytes = malloc(r->len ? r->len : 1);
+        if (*bytes) { memcpy(*bytes, slot->bytes, r->len); *len = r->len; }
+        else {
+            if (why && why_size) snprintf(why, why_size, "out of memory for %u prefetched bytes", r->len);
+            rc = S2A_LIBPACK_REJECT;
+        }
+    }
+    pthread_mutex_unlock(&lp->raw->mu);
+    return rc;
+}
+
+int s2a_libpack_get(const struct s2a_libpack *lp, const uint8_t key[8], unsigned kind,
+                    uint8_t **bytes, size_t *len, char *why, size_t why_size) {
+    if (!lp || !lp->p.idx || !key || !bytes || !len) return S2A_LIBPACK_INVALID;
+    *bytes = NULL; *len = 0;
+    const lp_rec *r = lp_find(&lp->p, lp_key8(key), kind);
+    return r ? fetch_record(lp, r, bytes, len, why, why_size) : S2A_LIBPACK_MISS;
+}
+
+void s2a_libpack_prefetch_stage(const struct s2a_libpack *lp, const uint8_t key[8]) {
+    if (!lp || !key) return;
+    const unsigned kinds[] = {LP_K_BJSON, LP_K_BSPV};
+    for (unsigned i = 0; i < 2; i++) {
+        const lp_rec *r = lp_find(&lp->p, lp_key8(key), kinds[i]);
+        if (r) (void)fetch_record(lp, r, NULL, NULL, NULL, 0);
+    }
 }
 
 // ---------------- _b.json → s2a-direct-program-v1 ----------------

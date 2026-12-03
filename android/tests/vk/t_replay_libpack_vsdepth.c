@@ -277,7 +277,7 @@ static void test_warm_depth(nvn_gpu_tex depth) {
     const unsigned libraries_before = __atomic_load_n(&g_plc_rec.gp_libraries, __ATOMIC_RELAXED);
     if (!donor) {
         if (nvk_prog_warm_load() != 1 || nvk_prog_warm_seed_dir(NULL, 0) != 1 ||
-            !nvk_prog_warm_take(&seed) || nvk_pipe_warm_load() != 1 ||
+            !nvk_prog_warm_take_registered(guest_keys, 1, &seed) || nvk_pipe_warm_load() != 1 ||
             !nvk_pipe_warm_take(&recipe) || memcmp(seed.identity, recipe.prog_identity, 32)) {
             CHECK(0, "warm depth: load the paired program and pipe seed"); return;
         }
@@ -391,6 +391,9 @@ int main(int argc, char **argv) {
     if (!open_backend()) return 1;
     make_library(clip_control ? "clip-control" : "vsonly", vs_spv, vs_n, fs_spv, fs_n);
     rp_shader_reset(); rp_state_reset();
+    // Exercise the registration worker's archive operation before a real device
+    // draw. The existing depth, sampled-type and MRT controls check the output.
+    for (int st = 0; st < 2; st++) nvk_shader_prefetch_stage(guest_keys[st]);
     if (test_outputs && nvk_shader_open()) return 1;
     p_bind_program_id bind = {&guest_program, guest_program.serial, clip_control ? 1u : 0x1fu, 0};
     CHECK(rp_state_op(OP_BIND_PROGRAM, &bind, sizeof bind + 8), "OP_BIND_PROGRAM accepted");

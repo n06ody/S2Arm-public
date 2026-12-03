@@ -69,6 +69,16 @@ static int fixture_depth_zero, fixture_origin_lower_left, shader_load_count, sha
 static int fixture_gate_probe;   // nvk_gate_probe：只读探测开关（缺省 0）
 static int fixture_used_slots = -1;   // -1 读生产缺省，0 走旧口径，1 只查用到的槽
 static int fake_cs_success, cs_loads;
+static pthread_mutex_t cs_flight_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cs_flight_cv = PTHREAD_COND_INITIALIZER;
+static int cs_flight_test, cs_first_entered, cs_release_owner;
+
+static void cs_signal_owner(void) {
+    pthread_mutex_lock(&cs_flight_mu);
+    cs_release_owner = 1;
+    pthread_cond_broadcast(&cs_flight_cv);
+    pthread_mutex_unlock(&cs_flight_mu);
+}
 int g_s2a_logfd = 2;
 static const char *fake_compile_error;
 static const char *fake_compile_file;
@@ -113,6 +123,7 @@ static int link_map_lines; static char last_link_map[700];   // 配对接口表�
 static int lp_missing_lines, lp_open_lines, lp_unref_lines;   // 出包预编库「不在」（黄）/「已打开」/计算对齐闸拒查 三种行各打了几次
 static char last_unref[256], last_unref_sum[256]; static int lp_unref_sums;   // 计算对齐闸拒查的「累计」汇总行（每 64 次一行）
 void nvn_plat_log(int level, const char *cls, const char *text) {
+    if (cs_flight_test && strstr(text, "不重复准备、不跳过绘制")) cs_signal_owner();
     if (level == NVN_PLAT_LOG_INFO && !strcmp(cls, "shader") && strstr(text, "配对接口表 ")) { link_map_lines++; snprintf(last_link_map, sizeof last_link_map, "%s", text); }
     if (!strcmp(cls, "shader") && strstr(text, "出包预编库不在：")) lp_missing_lines += level == NVN_PLAT_LOG_WARN ? 1 : 1000;   // 不是黄就记成大数（必红）
     if (level == NVN_PLAT_LOG_INFO && !strcmp(cls, "shader") && strstr(text, "出包预编库已打开：")) lp_open_lines++;
@@ -331,7 +342,19 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *o, n
         shader_load_count++; gs_loads[s->stage]++; gs_blob_bytes[s->stage] = s->bytes; *o = (nvn_gpu_shader)(uintptr_t)(s->stage + 1); return (nvn_gpu_rc){NVN_GPU_OK};
     }
     if (fake_array_count) { *o = (nvn_gpu_shader)(uintptr_t)1; return (nvn_gpu_rc){NVN_GPU_OK}; }
-    if (fake_cs_success && s->stage == NVN_GPU_SH_CS) { cs_loads++; *o = (nvn_gpu_shader)(uintptr_t)7; return (nvn_gpu_rc){NVN_GPU_OK}; }
+    if (fake_cs_success && s->stage == NVN_GPU_SH_CS) {
+        pthread_mutex_lock(&cs_flight_mu);
+        cs_loads++;
+        if (cs_flight_test) {
+            if (cs_first_entered) cs_release_owner = 1;  // A second build proves first use missed the flight.
+            cs_first_entered = 1;
+            pthread_cond_broadcast(&cs_flight_cv);
+            while (!cs_release_owner) pthread_cond_wait(&cs_flight_cv, &cs_flight_mu);
+        }
+        pthread_mutex_unlock(&cs_flight_mu);
+        *o = (nvn_gpu_shader)(uintptr_t)7;
+        return (nvn_gpu_rc){NVN_GPU_OK};
+    }
     CHECK(0, "unexpected shader load"); return (nvn_gpu_rc){NVN_GPU_E_UNSUPPORTED};
 }
 void nvn_gpu_shader_release(nvn_gpu_shader s) { if (s) shader_release_count++; }
@@ -1713,6 +1736,12 @@ static void graphics_active_ubo_test(void) {
 }
 
 // 真实计算解析 → 跨局缓存 → 下一局后台预热发布；不让第二局依赖再次现场编译。
+struct cs_warm_job { struct nvk_prog_rec rec; int rc; };
+static void *cs_build_job(void *opaque) {
+    struct cs_warm_job *job = opaque;
+    job->rc = nvk_prog_warm_build(&job->rec);
+    return NULL;
+}
 static int compute_warm_test(void) {
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
     source(); bind_pools(7); fake_cs_success = 1; compiler_calls = cs_loads = 0;
@@ -1726,12 +1755,27 @@ static int compute_warm_test(void) {
     nvk_prog_warm_save();
     CHECK(s2a_program_cache_drain(5000) == 0, "compute cache write drains");
     rp_shader_reset(); compiler_calls = cs_loads = 0;
+    cs_flight_test = getenv("S2A_TEST_CS_FLIGHT") != NULL;
     CHECK(nvk_prog_warm_load() == 1, "compute program manifest survives session reset");
     struct nvk_prog_rec rec = {0};
     CHECK(nvk_prog_warm_take(&rec) == 1 && rec.stage_mask == 32 && rec.uses == 1 &&
           !memcmp(rec.identity, identity, 32) && !memcmp(rec.keys[0], rp_S.skey[5], 8) && rec.lp_ok == 2,
           "persisted compute manifest retains identity, CS key, use and aligned libpack fact");
-    CHECK(nvk_prog_warm_build(&rec) == 0, "compute program warm builds from prior cache");
+    if (cs_flight_test) {
+        struct cs_warm_job job = { .rec = rec, .rc = -1 };
+        pthread_t worker;
+        if (pthread_create(&worker, NULL, cs_build_job, &job)) return 1;
+        pthread_mutex_lock(&cs_flight_mu);
+        while (!cs_first_entered) pthread_cond_wait(&cs_flight_cv, &cs_flight_mu);
+        pthread_mutex_unlock(&cs_flight_mu);
+        int rc = rp_shader_resolve_compute(&again);
+        cs_signal_owner();
+        pthread_join(worker, NULL);
+        CHECK(job.rc == 0 && rc == 0 && again && compiler_calls == 0 && cs_loads == 1,
+              "first dispatch joins in-flight cache load: module loads=%d (want 1), translations=%d", cs_loads, compiler_calls);
+    } else {
+        CHECK(nvk_prog_warm_build(&rec) == 0, "compute program warm builds from prior cache");
+    }
     CHECK(rp_shader_prog_borrow(rec.identity, &pre) == 1 && pre && pre->is_compute && pre->sh[0],
           "compute warm publishes borrowable CS");
     if (pre) rp_shader_prog_return(rec.identity);

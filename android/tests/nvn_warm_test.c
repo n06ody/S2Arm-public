@@ -13,6 +13,8 @@
 //   NVK_WARM_SLOW_SAVE_US=<微秒>       → 场景 5
 //   NVK_WARM_OFF=1 NVK_WARM_SLOW_SAVE_US=<微秒> → 场景 6（没有预热线程 + 慢落盘）
 // 合同参考 graphics/nvn/gfx/nvn/nvn_mtl.m 的 warm_start（后台清单预热、不挡首帧）与 nvn_warm.h 的 Stop 合同。
+#include "direct/compile_request.h"
+#include "nvn_obj.h"
 #include <assert.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -72,7 +74,32 @@ static int64_t now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-int nvk_prog_warm_load(void) { return g_prog_total; }
+static atomic_int reg_mode, reg_started, reg_resume, reg_reads, reg_known, reg_stale, reg_finish_stage;
+static atomic_uint reg_gen = 1;
+static pthread_t register_thread;
+int s2a_direct_provider_compile_context(struct s2a_direct_compile_context *pc) {
+    pc->session = 7;
+    pc->generation = atomic_load(&reg_gen);
+    return 0;
+}
+void nvk_shader_prefetch_stage(const uint8_t key[8]) {
+    assert(!pthread_equal(pthread_self(), register_thread));
+    if (key[0] == 33) atomic_fetch_add(&reg_known, 1);
+    if (key[0] == 11) atomic_fetch_add(&reg_stale, 1);
+    atomic_fetch_add(&reg_reads, 1);
+    while (!atomic_load(&reg_finish_stage)) usleep(1000);
+}
+int nvk_prog_warm_take_registered(const uint8_t (*keys)[8], int n, struct nvk_prog_rec *out) {
+    (void)keys; (void)n; (void)out;
+    return 0; // No persisted recipe in the registration-only fixture.
+}
+int nvk_prog_warm_load(void) {
+    if (atomic_load(&reg_mode)) {
+        atomic_store(&reg_started, 1);
+        while (!atomic_load(&reg_resume)) usleep(1000);
+    }
+    return g_prog_total;
+}
 int nvk_prog_warm_pending(void) { return g_prog_total - g_prog_taken; }
 int nvk_prog_warm_take(struct nvk_prog_rec *out) {
     if (g_prog_taken >= g_prog_total) return 0;
@@ -96,7 +123,12 @@ void nvk_prog_warm_save(void) {
     if (d > 0) usleep((useconds_t)d);
     atomic_fetch_add(&g_saved, 1);
 }
-int nvk_shader_warm_quiesce(uint32_t budget_ms) { (void)budget_ms; atomic_fetch_add(&g_quiesced, 1); return 0; }
+int nvk_shader_warm_quiesce(uint32_t budget_ms) {
+    (void)budget_ms;
+    atomic_store(&reg_finish_stage, 1);
+    atomic_fetch_add(&g_quiesced, 1);
+    return 0;
+}
 void nvk_prog_warm_stats(struct nvk_prog_warm_stats *o) {
     if (!o) return;
     memset(o, 0, sizeof *o);
@@ -259,7 +291,33 @@ static void t_order_and_counts(void) {
            (unsigned long long)tt.prog_built, (unsigned long long)tt.pipe_built, tt.why);
 }
 
+static void t_register(void) {
+    g_prog_total = g_pipe_total = 0;
+    register_thread = pthread_self();
+    atomic_store(&reg_mode, 1);
+    nvk_warm_start();
+    for (int i = 0; !atomic_load(&reg_started) && i < 3000; i++) usleep(1000);
+    assert(atomic_load(&reg_started));
+    uint8_t keys[1][8] = {{11}};
+    nvn_be_pair_prefetch(keys, 1);
+    atomic_fetch_add(&reg_gen, 1);
+    keys[0][0] = 33;
+    nvn_be_pair_prefetch(keys, 1);
+    nvn_be_pair_prefetch(keys, 1);
+    keys[0][0] = 44; // caller may reuse the array immediately
+    atomic_store(&reg_resume, 1);
+    for (int i = 0; !atomic_load(&reg_reads) && i < 3000; i++) usleep(1000);
+    assert(atomic_load(&reg_reads) == 1);
+    nvn_be_pair_prefetch(keys, 1); // queued behind the blocked read when Stop arrives
+    assert(nvk_warm_stop() == 0);
+    nvn_be_pair_prefetch(keys, 1);
+    assert(atomic_load(&reg_known) == 1 && atomic_load(&reg_reads) == 1);
+    assert(atomic_load(&reg_stale) == 0 && atomic_load(&g_prog_built) == 0);
+    puts("registration: immutable stage prefetched once before first use; stale generation and stopped session skipped");
+}
+
 int main(void) {
+    if (getenv("NVK_TEST_REGISTER")) { t_register(); return 0; }
     setvbuf(stdout, NULL, _IONBF, 0);   // 断言跳 abort 时不丢读数行（负对照要看到真实的 Stop 耗时）
     const char *off = getenv("NVK_WARM_OFF");
     const char *slow = getenv("NVK_WARM_SLOW_SAVE_US");

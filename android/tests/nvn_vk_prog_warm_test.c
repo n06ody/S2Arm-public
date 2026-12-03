@@ -149,6 +149,10 @@ int main(void) {
         memset(a.keys[2], 0, sizeof a.keys[2]);
         nvk_prog_warm_note(&a);
         nvk_prog_warm_save();
+        // All following reads depend on the writer using the closure-specific path.
+        // The one-file mutation must stop here before dereferencing an absent C1.
+        CHECK(exists(file), "manifest file exists after save");
+        if (failures) return 1;
         nvk_prog_warm_reset();
         struct nvk_prog_rec got = {0};
         CHECK(load_now() == 1 && nvk_prog_warm_take(&got) == 1, "tessellation record round-trips");
@@ -156,6 +160,31 @@ int main(void) {
               "tessellation record preserves its five NVN slots");
         CHECK(!got.c1[2] && got.c1[3] && got.c1[4] && got.c1[3][0] == 12 && got.c1[4][255] == 13,
               "tessellation record keeps TCS/TES c1 and the GS hole");
+    }
+
+    // Same stages can have multiple draw identities. Registration only selects
+    // a previously persisted snapshot; it cannot create a new one.
+    {
+        dir_reset();
+        struct nvk_prog_rec hot = mkrec(1, 3), matched = mkrec(2, 3), got = {0};
+        hot.uses = 10; matched.lp_ok = 2;
+        nvk_prog_warm_note(&hot); nvk_prog_warm_note(&matched);
+        nvk_prog_warm_save(); nvk_prog_warm_reset();
+        CHECK(load_now() == 2, "load two frozen registration recipes");
+        uint8_t keys[2][8];
+        memcpy(keys[0], matched.keys[1], 8); memcpy(keys[1], hot.keys[0], 8);
+        CHECK(!nvk_prog_warm_take_registered(keys, 2, &got), "mixed stage keys cannot invent a recipe");
+        memcpy(keys[1], matched.keys[0], 8);
+        keys[0][0]++; keys[1][0]--;
+        CHECK(!nvk_prog_warm_take_registered(keys, 2, &got), "same index hash cannot alias different stage keys");
+        keys[0][0]--; keys[1][0]++;
+        CHECK(nvk_prog_warm_take_registered(keys, 2, &got) && rec_is(&got, 2) &&
+              got.lp_ok == 0 && got.c1_len[1] == matched.c1_len[1] && !memcmp(got.c1[1], matched.c1[1], got.c1_len[1]),
+              "registration prioritizes exact persisted identity and immutable C1");
+        CHECK(!nvk_prog_warm_take_registered(keys, 2, &got) && nvk_prog_warm_pending() == 1,
+              "repeated registration shares work");
+        CHECK(nvk_prog_warm_take(&got) && rec_is(&got, 1) && !nvk_prog_warm_take(&got),
+              "ordinary prewarm consumes each remaining recipe once");
     }
 
     // 2) 记录去重 + uses：同一身份 note 两次 uses=2，不产生两条。
@@ -169,10 +198,10 @@ int main(void) {
         nvk_prog_warm_save();
         nvk_prog_warm_reset();
         CHECK(load_now() == 1, "one identity round-trips through the manifest file");
-        struct nvk_prog_rec got;
+        struct nvk_prog_rec got = {0};
         CHECK(nvk_prog_warm_take(&got) == 1 && rec_is(&got, 1) && got.uses == 2,
               "round-trip keeps identity and uses (2), got uses=%u", (unsigned)got.uses);
-        CHECK(got.c1_ok == 3 && got.c1[0][0] == 3 && got.c1[1][255] == 4, "round-trip keeps c1 bytes per stage");
+        CHECK(got.c1_ok == 3 && got.c1[0] && got.c1[1] && got.c1[0][0] == 3 && got.c1[1][255] == 4, "round-trip keeps c1 bytes per stage");
         CHECK(got.stage_mask == 3 && !memcmp(got.keys[1], a.keys[1], 8), "round-trip keeps stage mask and keys");
         CHECK(nvk_prog_warm_take(&got) == 0, "cursor is exhausted after one take");
     }
@@ -189,7 +218,7 @@ int main(void) {
         nvk_prog_warm_save();
         nvk_prog_warm_reset();
         CHECK(load_now() == 1, "touch adds no entry");
-        struct nvk_prog_rec got;
+        struct nvk_prog_rec got = {0};
         CHECK(nvk_prog_warm_take(&got) == 1 && rec_is(&got, 1) && got.uses == 3, "touch counted two uses (got uses=%u, want 3)", (unsigned)got.uses);
     }
 
@@ -268,11 +297,11 @@ int main(void) {
         nvk_prog_warm_save();
         nvk_prog_warm_reset();
         CHECK(load_now() == 1, "c1-less note keeps exactly one record for the identity");
-        struct nvk_prog_rec got;
+        struct nvk_prog_rec got = {0};
         CHECK(nvk_prog_warm_take(&got) == 1 && rec_is(&got, 1), "c1-less note round-trips the identity");
         CHECK(got.uses == 2, "c1-less note still bumps uses (got %u)", (unsigned)got.uses);
-        CHECK(got.c1_ok == 3 && got.c1[0][0] == 3 && got.c1[1][255] == 4,
-              "c1-less note never erases the recorded c1 (c1_ok=%u, c1[0][0]=%u)", (unsigned)got.c1_ok, (unsigned)got.c1[0][0]);
+        CHECK(got.c1_ok == 3 && got.c1[0] && got.c1[1] && got.c1[0][0] == 3 && got.c1[1][255] == 4,
+              "c1-less note never erases the recorded c1 (c1_ok=%u)", (unsigned)got.c1_ok);
         CHECK(!got.c1[2] && got.c1_len[2] == 0, "c1-less note does not invent c1 for an unrecorded stage");
         CHECK(!memcmp(got.keys[1], a.keys[1], 8) && got.stage_mask == 3, "c1-less note keeps the recorded keys / stage mask");
     }
@@ -289,7 +318,7 @@ int main(void) {
         nvk_prog_warm_save();
         nvk_prog_warm_reset();
         CHECK(load_now() == 3, "frozen: three identities load");
-        struct nvk_prog_rec got;
+        struct nvk_prog_rec got = {0};
         CHECK(nvk_prog_warm_take(&got) == 1 && rec_is(&got, 1), "frozen: first take = hottest A");
         for (int i = 0; i < 20; i++) nvk_prog_warm_note(&b);   // 运行期：B 变最热
         struct nvk_prog_rec d = mkrec(4, 3);
@@ -327,7 +356,7 @@ int main(void) {
         g_warm_max = -1;
         int nloaded = load_now();
         CHECK(nloaded == 3, "bounded manifest keeps exactly the limit, got %d", nloaded);
-        struct nvk_prog_rec got; int order_ok = 1; int expect[3] = {1, 5, 4};   // uses 降序，再按最近使用降序
+        struct nvk_prog_rec got = {0}; int order_ok = 1; int expect[3] = {1, 5, 4};   // uses 降序，再按最近使用降序
         for (int i = 0; i < 3; i++) { if (!nvk_prog_warm_take(&got) || !rec_is(&got, expect[i])) order_ok = 0; }
         CHECK(order_ok, "hot order: uses desc, then most-recently-used (expected 1,5,4)");
         CHECK(nvk_prog_warm_pending() == 0, "take cursor drives pending to 0");
@@ -361,7 +390,7 @@ int main(void) {
         static unsigned char seen[9001];
         memset(seen, 0, sizeof seen);
         int dup = 0, hot_first = 1, taken = 0;
-        struct nvk_prog_rec got;
+        struct nvk_prog_rec got = {0};
         while (nvk_prog_warm_take(&got)) {
             uint32_t n = wide_of(&got);
             if (n < 1 || n > 9000) { dup = -1; break; }
@@ -478,7 +507,7 @@ int main(void) {
             struct stat stb; CHECK(stat(file, &stb) == 0 && (uint64_t)stb.st_size == 60ull + 112ull + 0x100ull + 2304ull + 8ull, "long c1 file size (got %lld)", (long long)stb.st_size);
             nvk_prog_warm_reset();
             CHECK(load_now() == 1, "long c1 manifest loads back");
-            struct nvk_prog_rec got;
+            struct nvk_prog_rec got = {0};
             big[0] ^= 0xff;
             CHECK(nvk_prog_warm_take(&got) == 1 && got.c1_len[1] == 2304 && got.c1[1] && !memcmp(got.c1[1], big, 2304) && got.c1_len[0] == 0x100,
                   "long c1 round-trips whole (len=%u)", (unsigned)got.c1_len[1]);
@@ -556,7 +585,7 @@ int main(void) {
         struct nvk_prog_warm_stats s; stats_now(&s);
         CHECK(s.loaded == 2 && s.rejected == 1, "capacity-dropped entry counts as rejected, loaded=%llu rejected=%llu",
               (unsigned long long)s.loaded, (unsigned long long)s.rejected);
-        struct nvk_prog_rec got;
+        struct nvk_prog_rec got = {0};
         CHECK(nvk_prog_warm_take(&got) == 1 && rec_is(&got, 1), "capacity keeps hottest entry first");
         CHECK(nvk_prog_warm_take(&got) == 1 && rec_is(&got, 2), "capacity keeps second-hottest entry");
         CHECK(!nvk_prog_warm_contains(cold.identity) && nvk_prog_warm_take(&got) == 0, "cold entry excluded from table and plan");

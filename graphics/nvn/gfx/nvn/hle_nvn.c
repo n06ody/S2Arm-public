@@ -1654,7 +1654,11 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
     for (int i = 0; i < npin; i++) prog_pin_add(o->serial, o, &pinrefs[i]);
     prog_pin_release(old_serial, o);   // 新阶段已经 pin 好：旧阶段不再被当前 program 引用，源快照可淘汰
 #endif
-#if !defined(__ANDROID__) && !defined(__OHOS__)
+#if defined(__ANDROID__)
+    for (int i = 0; i < n; i++)
+        if (!(k->ok & (1u << i))) memset(pre_keys[i], 0, sizeof pre_keys[i]);
+#endif
+#if !defined(__OHOS__)
     nvn_be_pair_prefetch((const uint8_t (*)[8])pre_keys, n);   // 这对顶点 / 片元的随包拉取基础管线先在后台取（nvn_mtl.m），首遇直接用拉取管线画
 #endif
     OLOG("ProgramSetShaders %p n=%d data0=%#llx", (void *)p, n, n ? (unsigned long long)sd[0].data : 0ull);

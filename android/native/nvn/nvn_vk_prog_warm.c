@@ -125,6 +125,27 @@ struct slot {
     uint64_t last_use_rank;
 };
 
+// Registration order is guest-defined, while manifest keys use NVN stage slots.
+struct stage_index { uint64_t sum; uint32_t at; };
+
+static uint64_t stage_sum(const uint8_t (*keys)[8], unsigned slots) {
+    uint64_t sum = 0;
+    for (unsigned i = 0; slots; slots >>= 1, i++) {
+        if (slots & 1u) {
+            uint64_t key;
+            memcpy(&key, keys[i], sizeof key);
+            sum += key;
+        }
+    }
+    return sum;
+}
+
+static int stage_index_cmp(const void *left, const void *right) {
+    const struct stage_index *a = left, *b = right;
+    if (a->sum != b->sum) return a->sum < b->sum ? -1 : 1;
+    return (a->at > b->at) - (a->at < b->at);
+}
+
 static struct {
     pthread_mutex_t mu;
     struct slot *v;
@@ -133,7 +154,8 @@ static struct {
     // 只影响下一局清单，**绝不改这份快照**——否则 take 的游标会走在「正在被 qsort / 淘汰的数组」上，同一身份
     // 被取两次、另一个身份永远漏掉（外部复核 prog_order_probe / pipe_order_probe 复现的 A→A）。
     struct nvk_prog_rec *plan;
-    uint32_t plan_n, plan_i;
+    struct stage_index *by_stages;
+    uint32_t plan_n, plan_i, pending;
     uint32_t limit;
     int dirty;                    // 上次落盘以来有变化（save 的快路径）
     int have_facts;               // 载入过本局有效性事实（save 的头需要它）
@@ -181,9 +203,10 @@ static void reset_locked(void) {
     g.reset_seq++;
     free(g.v); g.v = NULL;
     free(g.plan); g.plan = NULL;
+    free(g.by_stages); g.by_stages = NULL;
     g.n = g.cap = 0;
     ix_clear_locked();
-    g.plan_n = g.plan_i = 0;
+    g.plan_n = g.plan_i = g.pending = 0;
     g.limit = 0;   // 下一局（或下一个 load）按当时的 flag 重读上限
     g.dirty = 0; g.have_facts = 0; g.max_rank = 0;
     memset(g.profile_sha, 0, sizeof g.profile_sha); memset(g.closure_sha, 0, sizeof g.closure_sha);
@@ -621,7 +644,16 @@ int nvk_prog_warm_load(void) {
     free(disk);
     free(g.v); g.v = merged; g.n = n; g.cap = cap;
     ix_rebuild_locked();
-    free(g.plan); g.plan = plan; g.plan_n = plan_n; g.plan_i = 0;
+    free(g.by_stages);
+    g.by_stages = plan_n ? malloc((size_t)plan_n * sizeof *g.by_stages) : NULL;
+    if (g.by_stages) {
+        for (uint32_t i = 0; i < plan_n; i++) {
+            unsigned slots = plan[i].stage_mask == 32u ? 1u : plan[i].stage_mask;
+            g.by_stages[i] = (struct stage_index){stage_sum(plan[i].keys, slots), i};
+        }
+        qsort(g.by_stages, plan_n, sizeof *g.by_stages, stage_index_cmp);
+    }
+    free(g.plan); g.plan = plan; g.plan_n = g.pending = plan_n; g.plan_i = 0;
     g.limit = limit; g.max_rank = max_rank;
     g.st.loaded = loaded;
     g.st.rejected = filtered;
@@ -643,15 +675,57 @@ int nvk_prog_warm_load(void) {
 int nvk_prog_warm_take(struct nvk_prog_rec *out) {
     if (!out) return 0;
     pthread_mutex_lock(&g.mu);
+    while (g.plan_i < g.plan_n && !g.plan[g.plan_i].stage_mask) g.plan_i++;
     int have = g.plan_i < g.plan_n;
-    if (have) { *out = g.plan[g.plan_i]; g.plan_i++; }
+    if (have) { *out = g.plan[g.plan_i++]; g.pending--; }
     pthread_mutex_unlock(&g.mu);
     return have;
 }
 
+int nvk_prog_warm_take_registered(const uint8_t (*keys)[8], int n, struct nvk_prog_rec *out) {
+    if (!keys || !out || n < 1 || n > NVK_PROG_REC_STAGES) return 0;
+    for (int j = 0; j < n; j++) if (!memcmp(keys[j], (uint8_t[8]){0}, 8)) return 0;
+    uint64_t sum = stage_sum(keys, (1u << n) - 1u);
+    pthread_mutex_lock(&g.mu);
+    uint32_t lo = 0, hi = g.by_stages && g.pending ? g.plan_n : 0;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (g.by_stages[mid].sum < sum) lo = mid + 1;
+        else hi = mid;
+    }
+    for (; g.by_stages && g.pending && lo < g.plan_n && g.by_stages[lo].sum == sum; lo++) {
+        uint32_t at = g.by_stages[lo].at;
+        if (at < g.plan_i) continue;
+        struct nvk_prog_rec *r = &g.plan[at];
+        unsigned slots = r->stage_mask == 32u ? 1u : r->stage_mask;
+        if (__builtin_popcount(slots) != n) continue;
+        unsigned matched = 0;
+        for (int st = 0; st < NVK_PROG_REC_STAGES; st++) {
+            if (!(slots & (1u << st))) continue;
+            for (int j = 0; j < n; j++) {
+                if (!(matched & (1u << j)) && !memcmp(r->keys[st], keys[j], 8)) {
+                    matched |= 1u << j;
+                    break;
+                }
+            }
+        }
+        if (matched != (1u << n) - 1) continue;
+        *out = *r;
+        // Historical v4 stores no RT output or sampled numeric types for a
+        // fragment stage. Only a full-identity cache result can prebuild it.
+        if (out->stage_mask & 2u) out->lp_ok = 0;
+        r->stage_mask = 0; // leave other recipes in their original priority order
+        g.pending--;
+        pthread_mutex_unlock(&g.mu);
+        return 1;
+    }
+    pthread_mutex_unlock(&g.mu);
+    return 0;
+}
+
 int nvk_prog_warm_pending(void) {
     pthread_mutex_lock(&g.mu);
-    uint32_t pending = g.plan_i < g.plan_n ? g.plan_n - g.plan_i : 0;
+    uint32_t pending = g.pending;
     pthread_mutex_unlock(&g.mu);
     return (int)pending;
 }
@@ -767,7 +841,7 @@ void nvk_prog_warm_stats(struct nvk_prog_warm_stats *out) {
     if (!out) return;
     pthread_mutex_lock(&g.mu);
     *out = g.st;
-    out->pending = g.plan_i < g.plan_n ? g.plan_n - g.plan_i : 0;
+    out->pending = g.pending;
     pthread_mutex_unlock(&g.mu);
 }
 

@@ -1521,15 +1521,18 @@ const char *nvk_shader_cs_lib_note(const uint8_t key[8]) {
 enum { LP_ST_UNSEEN, LP_ST_OPEN, LP_ST_MISSING, LP_ST_BAD };
 static _Atomic int g_lp_state;
 static const char *const k_lp_state[] = {"没查过", "已打开", "不在", "坏"};
+static struct s2a_libpack *g_libpack; // protected by g_lp_mu
+static const struct s2a_libpack *g_lp_memo_lp;
 static struct s2a_libpack *libpack_for_locked(const char *root) {
-    static struct s2a_libpack *lp; static char lp_root[1024], said_root[1024]; static int lp_red;
-    if (!lp || strcmp(lp_root, root)) {
+    static char lp_root[1024], said_root[1024]; static int lp_red;
+    if (!g_libpack || strcmp(lp_root, root)) {
         char dir[1200]; snprintf(dir, sizeof dir, "%s/shaders/direct/b-%s-vk", root, DMSH_CHAIN);
         struct s2a_libpack *np = NULL; int orc = s2a_libpack_open(&np, dir);
-        if (orc == 1) { s2a_libpack_close(lp); lp = np; snprintf(lp_root, sizeof lp_root, "%s", root); atomic_store(&g_lp_state, LP_ST_OPEN);
+        g_lp_memo_lp = NULL; // the allocator may reuse a retired archive address
+        if (orc == 1) { s2a_libpack_close(g_libpack); g_libpack = np; snprintf(lp_root, sizeof lp_root, "%s", root); atomic_store(&g_lp_state, LP_ST_OPEN);
             char b[1300]; snprintf(b, sizeof b, "出包预编库已打开：%s", dir); nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b); }
         else {
-            lp = NULL; lp_root[0] = 0; atomic_store(&g_lp_state, orc < 0 ? LP_ST_BAD : LP_ST_MISSING);
+            s2a_libpack_close(g_libpack); g_libpack = NULL; lp_root[0] = 0; atomic_store(&g_lp_state, orc < 0 ? LP_ST_BAD : LP_ST_MISSING);
             if (orc < 0) { if (!lp_red++) red1("libpack_container_rejected", dir); }
             else if (strcmp(said_root, root)) {   // 不在：每个资源根只说一次（之后每次取程序都还会再试开，不重复打）
                 snprintf(said_root, sizeof said_root, "%s", root);
@@ -1538,8 +1541,17 @@ static struct s2a_libpack *libpack_for_locked(const char *root) {
             }
         }
     }
-    return lp;
+    return g_libpack;
 }
+void nvk_shader_prefetch_stage(const uint8_t key[8]) {
+    const char *root = getenv("S2A_SHADER_REVISION_ROOT");
+    if (!root || nvn_plat_flag("no_libpack", 0) || shader_enter()) return;
+    pthread_mutex_lock(&g_lp_mu);
+    s2a_libpack_prefetch_stage(libpack_for_locked(root), key);
+    pthread_mutex_unlock(&g_lp_mu);
+    shader_leave();
+}
+
 // 库件结果备忘（g_lp_mu 下读写）：整组阶段键、阶段位、SSBO 窗口与片元颜色输出事实，
 //   再核对本局的 direct_abi、profile_hash、翻译器闭包。程序身份另外包含状态档案与源，
 //   同一套着色器换状态就是新身份：11-26 一款大型开放世界游戏室外一局库命中 28580 次，不同整组键只有 475 个（「库键不同」读数），
@@ -1548,7 +1560,7 @@ static struct s2a_libpack *libpack_for_locked(const char *root) {
 //   满了不再新记（照走原路，结果不变）。只记命中：没有 / 坏照旧每次如实取。几何程序（0x7）按输入图元挑变体，不进备忘。
 enum { LP_MEMO_KLEN = 69, LP_MEMO_CAP = 64u << 20 };
 struct lp_memo { uint8_t *json; size_t n; uint32_t abi; char *profile_hash, *closure; };
-static nvn_hmap g_lp_memo; static int g_lp_memo_init; static const struct s2a_libpack *g_lp_memo_lp; static size_t g_lp_memo_bytes;
+static nvn_hmap g_lp_memo; static int g_lp_memo_init; static size_t g_lp_memo_bytes;
 static _Atomic uint64_t g_n_lp_memo_hit, g_n_lp_memo_full;
 static void lp_memo_free(void *v) { struct lp_memo *m = v; free(m->json); free(m->profile_hash); free(m->closure); free(m); }
 static int lp_streq(const char *a, const char *b) { return !strcmp(a ? a : "", b ? b : ""); }
@@ -3204,10 +3216,20 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
         pool_reject_tick();
         return -1;
     }
-    pthread_mutex_lock(&g_progs_mu);
-    struct entry *e = progs_get_locked(rq.identity);
-    if (e && e->prog.lib_bad) e = NULL;   // 绑定核对拒收的出库版：不落命中，下去取现编
-    pthread_mutex_unlock(&g_progs_mu);
+    struct entry *e;
+    int claim;
+    do {
+        pthread_mutex_lock(&g_progs_mu);
+        e = progs_get_locked(rq.identity);
+        if (e && e->prog.lib_bad) e = NULL;
+        claim = e ? 0 : inflight_claim_locked(rq.identity, 0);
+        pthread_mutex_unlock(&g_progs_mu);
+        if (e || claim == 1 || (claim < 0 && !shader_stopped())) break;
+        if (claim < 0 || await_inflight(rq.identity, &e) < 0) {
+            nvk_compute_request_release(&rq);
+            return -1;
+        }
+    } while (!e || e->prog.lib_bad);
     if (!e) {
         if (g_texpool_diag) g_pool_programs++;
         uint8_t *bytes = NULL; size_t len = 0;
@@ -3231,6 +3253,7 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
             enum live_status status = live_compile(rq.session, rq.generation, rq.json, rq.json_bytes, rq.identity, 32u, &oc);
             if (status == LIVE_ABORT) {
                 s2a_compile_outcome_free(&oc);
+                if (claim == 1) inflight_abort(rq.identity);
                 nvk_compute_request_release(&rq);
                 return -1;
             }
@@ -3251,6 +3274,7 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
                     pthread_mutex_unlock(&g_progs_mu);
                     if (have0) free(e);
                 }
+                if (claim == 1) inflight_abort(rq.identity);
                 nvk_compute_request_release(&rq);
                 static int depth;   // 只提交线程进这里；每轮至少多学一个坐标、每份着色器至多 UBO_NEED_COORDS 个，深度有界（图形那条同款）
                 if (!learned || depth >= UBO_NEED_COORDS) return -1;
@@ -3270,6 +3294,7 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
         struct entry *have = progs_get_locked(rq.identity);
         if (have && have->prog.lib_bad) { orphan_note(have); have = NULL; }   // 拒收旧项被现编版顶替：转孤儿表（借用方持有的指针仍有效），put 覆盖登记
         if (!have && e) (void)nvn_hm_put(&g_progs, rq.identity, e);
+        if (claim == 1) inflight_done_locked(rq.identity);
         pthread_mutex_unlock(&g_progs_mu);
         if (have) { entry_free(e); e = have; }
     }
@@ -3350,6 +3375,9 @@ void rp_shader_reset(void) {
     g_inflight_n = g_inflight_bg = 0;
     g_warm_quiesced = 0;   // 下一局重新允许（open 也会清）
     pthread_mutex_unlock(&g_progs_mu);
+    pthread_mutex_lock(&g_lp_mu);
+    s2a_libpack_clear_prefetched(g_libpack);
+    pthread_mutex_unlock(&g_lp_mu);
     g_profile.ok = 0;
     // 快路的表随会话释放：里面存的是 rp_prog*，跨会话留着就是悬空指针。计算程序的快路也存在这张表里
     // （摘要首项是计算专用的域标记），这一次释放一并带走；下一次存项时再按需分配。

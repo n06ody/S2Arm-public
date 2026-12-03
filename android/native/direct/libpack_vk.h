@@ -51,6 +51,8 @@ void s2a_libpack_close(struct s2a_libpack *lp);
 //   mmap 这一段、memcpy 出来、munmap——不像 Apple 段那样常驻映射（每段一份拷贝随取随放，
 //   SPIR-V 建 module / json 解析都要求字节对齐，且安卓侧段小）。
 // 返回 0 hit / 1 miss（键或种类不在）/ -1 reject（容器/分片/越界坏）。
+void s2a_libpack_clear_prefetched(struct s2a_libpack *lp);
+void s2a_libpack_prefetch_stage(const struct s2a_libpack *lp, const uint8_t key[8]);
 int s2a_libpack_get(const struct s2a_libpack *lp, const uint8_t key[8], unsigned kind,
                     uint8_t **bytes, size_t *len, char *why, size_t why_size);
 
