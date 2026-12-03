@@ -125,7 +125,7 @@ VkResult __wrap_vkQueueSubmit(VkQueue q, uint32_t count, const VkSubmitInfo *sub
 int nvn_plat_flag(const char *name, int dflt) {
     if (!name) return dflt;
     if (!strcmp(name, "nvk_host_query_reset")) return g_flag_off ? 0 : dflt;
-    if (!strcmp(name, "nvk_gputime")) return 1;
+    if (!strcmp(name, "nvk_diag")) return 1 << 2; // GPUTIME property bit.
     if (!strcmp(name, "nvk_dq")) return g_dq_on;
     return dflt;
 }

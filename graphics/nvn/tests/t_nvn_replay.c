@@ -5797,14 +5797,20 @@ static void t_gpu_land_merge(void) {
     rp_buf_gpu_write_land(key, id5, 1);                                                                     // 被吞掉那条的登记号迟到落地
     CHECK(g_land_copies == 1 && g_land_copied == 64 && rp_test_gw_live() == 0);
     // 先登记右侧写，再从左侧并入：镜像的原区间保留，两次写的有效前缀都要落地。
-    uint64_t partial = rp_buf_gpu_write_note_prefix(base + 160, 48, 8, &key, &m);
+    uint64_t partial = rp_buf_gpu_write_note_source(base + 160, 48, 8, &key, &m, NVN_GPU_LAND_CS_PREFIX);
     CHECK(partial && !m);
-    CHECK(rp_buf_gpu_write_note_prefix(base + 144, 32, 4, &key, &m) == partial && m);
+    CHECK(rp_buf_gpu_write_note_source(base + 144, 32, 4, &key, &m, NVN_GPU_LAND_IMAGE) == partial && m);
     CHECK(rp_test_gw_get(key, 0, &o, &l) == 1 && o == 144 && l == 64);
     struct rp_gpu_write_ref ref = {.pool_key=key, .id=partial, .index=0};
     nvn_gpu_readback_span staged = {0};
     rp_buf_gpu_write_snapshot(&ref, 1, &staged);
     CHECK(staged.src == b && staged.offset == 144 && staged.bytes == 24);
+    nvn_gpu_readback_span observed = {0};
+    uint8_t sources = 0;
+    rp_buf_gpu_write_snapshot_diag(&ref, 1, &observed, &sources);
+    CHECK(observed.src == staged.src && observed.offset == staged.offset &&
+          observed.bytes == staged.bytes && observed.readback_offset == staged.readback_offset);
+    CHECK(sources == (NVN_GPU_LAND_CS_PREFIX | NVN_GPU_LAND_IMAGE));
     memset(b->cpu + 144, 0xcd, 64);
     g_land_copied = 0;
     rp_buf_gpu_write_land(key, partial, 1);
@@ -5955,6 +5961,67 @@ static void fake_complete_first(int n) {   // 只做完最早交的 n 段
     for (int i = 0; i < n && i < g_npend; i++) { nvn_gpu_done d = {0}; d.signal = g_pend[i].signal; d.status = NVN_GPU_DONE_OK; g_pend[i].fn(g_pend[i].user, &d); g_fdone = g_pend[i].signal; }
     int k = n < g_npend ? n : g_npend; memmove(&g_pend[0], &g_pend[k], (size_t)(g_npend - k) * sizeof g_pend[0]); g_npend -= k;
 }
+static struct {
+    nvn_gpu_buf buf;
+    uint64_t off, len;
+    unsigned count;
+    enum nvn_gpu_shadow_write_kind kind;
+} g_shadow_probe;
+
+struct nvn_gpu_diag_hooks nvn_vk_diag_hooks;
+static void replay_shadow_probe(nvn_gpu_buf buf, uint64_t off, uint64_t len,
+                                enum nvn_gpu_shadow_write_kind kind) {
+    g_shadow_probe.buf = buf;
+    g_shadow_probe.off = off;
+    g_shadow_probe.len = len;
+    g_shadow_probe.kind = kind;
+    g_shadow_probe.count++;
+}
+
+static void t_shadow_veto(void) {
+    pass_fresh();
+    memset(g_pg_gen, 0, sizeof g_pg_gen);
+    g_pg_tracked = g_buf_cpu_auto = 1;
+    g_dirty_now = 100;
+    g_nbw = 0;
+    const uint64_t base = (uintptr_t)g_pmem;
+    nvn_gpu_buf first = NULL, again = NULL;
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    nvn_vk_diag_hooks.shadow_write = replay_shadow_probe;
+
+    g_pmem[0] = 0x61;
+    g_pg_gen[0] = ++g_dirty_now;
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, 16, &first, NULL) && first && first->cpu);
+    nvn_be_sub_commit();
+    CHECK(g_shadow_probe.count == 1 && g_shadow_probe.off == 0 && g_shadow_probe.len == PG);
+    CHECK(g_shadow_probe.kind == NVN_GPU_SHADOW_DIRECT);
+    CHECK(g_nbw == 0 && first->cpu[0] == 0x61);
+    CHECK(nvn_be_last_fence() > g_fdone);
+
+    g_shadow_probe.count = 0;
+    g_pmem[PG] = 0x73;
+    g_pg_gen[1] = ++g_dirty_now;
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + PG, 16, &again, NULL) && again == first);
+    CHECK(g_nbw == 1 && g_bw[0].off == PG && g_bw[0].len == PG && g_bw[0].pre);
+    CHECK(g_shadow_probe.count == 1 && g_shadow_probe.buf == again &&
+          g_shadow_probe.off == PG && g_shadow_probe.len == PG);
+    CHECK(g_shadow_probe.kind == NVN_GPU_SHADOW_VETOED);
+
+    const unsigned before = g_shadow_probe.count;
+    g_pmem[PG] = 0x85;
+    g_pg_gen[1] = ++g_dirty_now;
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + PG, 16, &again, NULL));
+    CHECK(g_nbw == 2 && g_bw[1].off == PG && g_bw[1].len == PG && !g_bw[1].pre);
+    CHECK(g_shadow_probe.count == before && "no second shadow sample after same-submit read");
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+    nvn_vk_diag_hooks.shadow_write = NULL;
+    g_buf_cpu_auto = 0;
+    pass_fresh();
+}
+
 static void t_frame_overlap(void) {
     pass_fresh(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; g_nbw = 0; g_buf_cpu_fake = NULL;
     g_buf_cpu_auto = 1; g_flag_finish_lag = 1;
@@ -9037,6 +9104,11 @@ static void t_ubo_dirty_split(int split, int indirect) {
 
 #endif
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--shadow-veto")) {
+        t_shadow_veto();
+        printf("mirror shadow veto: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--bindless-inc")) {
         t_pool_table_inc();
         printf("bindless incremental: %d checks, %d failures\n", g_checks, g_fail);

@@ -202,7 +202,7 @@ static int cold_guard_scan(nvn_gpu_cmd c, nvn_gpu_pipe a, nvn_gpu_pipe b, const 
     if (!nvn_gpu_ok(nvn_gpu_arena_alloc(c, result_bytes, align > 4 ? align : 4, &result, &err))) return 0;
     VkDescriptorSet set = cold_guard_descriptors(c);
     if (!set) return 0;
-    cmd_ref(c, d->buf, REF_BUF);
+    cmd_ref_read(c, d->buf, read_off, read_bytes, 0);
     if (!rc_is(c->sticky, NVN_GPU_OK)) return 0;
 
     const VkDescriptorBufferInfo buffers[] = {

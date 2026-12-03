@@ -27,6 +27,7 @@ static uint64_t afbc_generation(void) { return rp_tex_afbc_generation ? rp_tex_a
 #include "nvn_fmt_info.h"
 #include "nvn_dirty.h"   // 写跟踪：暂存片的逐页写代号（nvk_slc_gen 用）
 #include "nvn_first_use.h"   // iOS pso_pend 语义共用件：fresh/seen 历史 / 帧预算 / wait_decide
+#include "nvn_longframe.h"
 #include "nvn_pso_retry.h"   // iOS 暂时性建管线失败的退避节奏（图形管线失败表用）
 #include <stddef.h>
 #include <stdio.h>
@@ -526,6 +527,16 @@ static nvn_gpu_rc rp_draw_pipe_async(const nvn_gpu_pipe_desc *pd, const p_set_rt
     uint32_t unsafe_ms = nvk_fu_unsafe_ms ? nvk_fu_unsafe_ms() : 10000;
     int64_t left = s2a_fu_budget_left_ms(&g_fu_budget, frame, frame_ms);
     struct s2a_fu_verdict v = s2a_fu_wait_decide(0, late, stuck, may_skip, item_ms, frame_ms, left, unsafe_ms);
+#if NVN_LONGFRAME_DIAG
+    const int measure = nvn_longframe_on();
+    const enum nvn_lf_event event = measure ? nvn_longframe_wait_event(v.timeout) : NVN_LF_FU_LATE;
+    if (measure && v.action == S2A_FU_SKIP) {
+        (void)nvn_longframe_begin(event, 1);
+        nvn_longframe_note(event, 0, 1);
+    }
+    const int traced = measure && v.action == S2A_FU_WAIT ? nvn_longframe_begin(event, 0) : 0;
+    uint64_t total_waited = 0;
+#endif
     if (v.action == S2A_FU_SKIP) { *skip = v.timeout; return rp_fu_ok(); }
     // wait_ms == 0 = 不设限（nvn_first_use.h；fu_unsafe_ms = 0）：按 250 ms 分片一直等到有结果，分片超时不当终局。
     const uint32_t slice = v.wait_ms ? v.wait_ms : 250;
@@ -534,8 +545,17 @@ static nvn_gpu_rc rp_draw_pipe_async(const nvn_gpu_pipe_desc *pd, const p_set_rt
         uint64_t t0 = rp_fu_now();
         w = nvn_vk_pipe_demand_wait(pd, ident, slice, out, err ? err->why : NULL, err ? sizeof err->why : 0);
         uint64_t waited = rp_fu_now() - t0;
+#if NVN_LONGFRAME_DIAG
+        if (measure) total_waited += waited;
+#endif
         if (may_skip) s2a_fu_budget_spend(&g_fu_budget, frame, waited);
     } while (w == 1 && !v.wait_ms);
+#if NVN_LONGFRAME_DIAG
+    if (measure) {
+        nvn_longframe_end(traced);
+        nvn_longframe_note(event, total_waited, w == 1);
+    }
+#endif
     if (w == 0) return rp_fu_ok();
     if (w == 2 || w == 3)   // 后台失败 / 待定项消失：回退现场建（拿真实结果/错误，不丢笔，也不按未实现报红）
         return nvn_gpu_pipe_get(pd, NVN_GPU_PIPE_SYNC, out, err);
@@ -1246,6 +1266,8 @@ static int compute_read_view(nvn_gpu_view v) {
 // Optional backend reflection for the final compute module. Zero means no proven endpoint.
 uint64_t nvn_gpu_shader_write_end(nvn_gpu_shader, unsigned, unsigned, unsigned, uint32_t) __attribute__((weak));
 int rp_post_gpu_write_prefix(uint64_t, uint64_t, uint64_t) __attribute__((weak));
+// 弱链接[replay]：rp_post_gpu_write_source
+int rp_post_gpu_write_source(uint64_t, uint64_t, unsigned) __attribute__((weak));
 // 首个会话直接派发；退出时只清缓存，以便下个会话使用自己的属性值。
 static int g_land_bound = -1;
 static int land_bound_on(void) {
@@ -1436,6 +1458,8 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
                         if (end > padding && end - padding < bytes) copy_bytes = end - padding;
                     }
                     if (copy_bytes < bytes) rp_post_gpu_write_prefix(sb->addr, bytes, copy_bytes);
+                    else if (rp_post_gpu_write_source)
+                        rp_post_gpu_write_source(sb->addr, bytes, st == NVN_GPU_SH_CS ? NVN_GPU_LAND_CS_SSBO : NVN_GPU_LAND_OTHER);
                     else rp_post_gpu_write(sb->addr, bytes); }
                 o->u.b.buf = gb; o->u.b.off = go; o->u.b.len = wl; break; }
             case NVN_RB_UBOA: {   // 计算存储缓冲来自「用户 UBO 槽 r 内 src_off 处的 8 字节 guest 裸指针」（map 3，NVK_STORAGE_UBO_ADDRESS）：
@@ -2819,7 +2843,11 @@ static const char *image_tbuf_resolve(nvn_gpu_cmd c, const struct rp_prog *pg, i
     const int write = (e->access & NVN_GPU_ACC_W) != 0;
     const char *why = texel_bind(c, buf, off, bytes, base.bytes, vfmt, gfx ? 2 : 1, write, out);
     if (why) return why;
-    if (write) rp_post_gpu_write((uint64_t)(uintptr_t)t.mem, bytes);
+    if (write) {
+        const uint64_t addr = (uint64_t)(uintptr_t)t.mem;
+        if (rp_post_gpu_write_source) rp_post_gpu_write_source(addr, bytes, NVN_GPU_LAND_IMAGE);
+        else rp_post_gpu_write(addr, bytes);
+    }
     return NULL;
 }
 void rp_dispatch(nvn_gpu_cmd c, const p_dispatch *dp, const void *rec) {

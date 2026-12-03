@@ -2,15 +2,35 @@
 // 实际 SPIR-V、直连派发、GPU fence 后的客体回写。测试钩子只计量真实 memcpy。
 #define main barrier_fixture_main
 #define nvn_plat_flag barrier_fixture_flag
+#define REPLAY_DISPATCH_GUEST_BYTES (512 * 1024)
 #include "t_replay_dispatch_barrier.c"
 #undef nvn_plat_flag
 #undef main
 
-static int force_off;
+#include "nvn_diag.h"
+
+static int force_off, diag_mask;
 static size_t copied_bytes;
+static void *expected_spv;
+static size_t expected_spv_bytes;
+static unsigned original_modules, rewritten_modules;
+VkResult __real_vkCreateShaderModule(VkDevice, const VkShaderModuleCreateInfo *,
+                                    const VkAllocationCallbacks *, VkShaderModule *);
+VkResult __wrap_vkCreateShaderModule(VkDevice dev, const VkShaderModuleCreateInfo *ci,
+                                    const VkAllocationCallbacks *alloc, VkShaderModule *out) {
+  if (expected_spv) {
+    if (ci->codeSize == expected_spv_bytes && !memcmp(ci->pCode, expected_spv, ci->codeSize))
+      original_modules++;
+    else
+      rewritten_modules++;
+  }
+  return __real_vkCreateShaderModule(dev, ci, alloc, out);
+}
 int nvn_plat_flag(const char* name, int fallback) {
   if (force_off && !strcmp(name, "nvk_land_bound"))
     return 0;
+  if (!strcmp(name, "nvk_diag"))
+    return diag_mask;
   return barrier_fixture_flag(name, fallback);
 }
 int rp_post_gpu_write_prefix(uint64_t addr, uint64_t len, uint64_t copy_len) {
@@ -32,6 +52,8 @@ static void run_arm(const char* shaders, const char* arm) {
   copied_bytes = 0;
   force_off = !strcmp(arm, "off");
   const int dynamic = !strcmp(arm, "dynamic"), atomic_write = !strcmp(arm, "atomic");
+  const int shift = !strcmp(arm, "shift");
+  diag_mask = dynamic || atomic_write || shift ? NVN_DIAG_WRITEBOUND : 0;
   const int over_bound = !strcmp(arm, "over-bound");
   const int translated = over_bound || !strcmp(arm, "translated");
   const int indirect = !strcmp(arm, "indirect");
@@ -58,7 +80,8 @@ static void run_arm(const char* shaders, const char* arm) {
     prog.nent[0]++;
   }
   layout.nent = prog.nent[0];
-  prog.sh[0] = shader(shaders, translated ? "translated" : dynamic || atomic_write ? arm : "linear", &layout);
+  prog.sh[0] = shader(shaders, translated ? "translated" :
+                      dynamic || atomic_write || shift ? arm : "linear", &layout);
 
   uint32_t expected[sizeof guest / sizeof(uint32_t)];
   for (unsigned i = 0; i < sizeof expected / sizeof *expected; ++i)
@@ -107,11 +130,79 @@ static void run_arm(const char* shaders, const char* arm) {
   REQUIRE(copied_bytes == want);
 }
 
+static void run_probe_arm(const char *shaders, const char *arm) {
+  const int linear = !strcmp(arm, "probe-static");
+  const char *stage = linear ? "probe-static" : "probe-dynamic";
+  const uint32_t bound = linear ? sizeof guest : 384 * 1024;
+  const uint32_t copied = linear ? 127 * 4096 + 64 : bound;
+  const int enabled = strcmp(arm, "probe-off") != 0;
+  diag_mask = !strcmp(arm, "probe-all") ? NVN_DIAG_ALL : (enabled ? NVN_DIAG_DIRTY_PROBE : 0);
+  nw = copied_bytes = 0;
+  struct s2a_vk_device dev;
+  char why[256];
+  REQUIRE(!s2a_vk_device_create(&dev, why, sizeof why));
+  nvn_gpu_open_desc od = {.host_device = &dev};
+  GPU(nvn_gpu_open(&od, &err));
+  prog.is_compute = 1;
+  prog.nent[0] = 1;
+  nvn_gpu_layout_ent *e = &prog.ent[0][0];
+  *e = (nvn_gpu_layout_ent) {
+    .cls = NVN_GPU_RES_SSBO, .src_kind = NVN_RB_SBUFP, .src_reg2 = UINT16_MAX,
+    .access = NVN_GPU_ACC_RW, .count = 1, .stages = 1u << NVN_GPU_SH_CS
+  };
+  nvn_gpu_layout layout = {.ent = e, .nent = 1};
+  char path[1024];
+  REQUIRE(snprintf(path, sizeof path, "%s/%s.spv", shaders, stage) < (int)sizeof path);
+  FILE *f = fopen(path, "rb");
+  REQUIRE(f && !fseek(f, 0, SEEK_END));
+  long size = ftell(f);
+  REQUIRE(size > 0 && !fseek(f, 0, SEEK_SET));
+  expected_spv_bytes = (size_t)size;
+  expected_spv = malloc(expected_spv_bytes);
+  REQUIRE(expected_spv && fread(expected_spv, 1, expected_spv_bytes, f) == expected_spv_bytes);
+  fclose(f);
+  original_modules = rewritten_modules = 0;
+  prog.sh[0] = shader(shaders, stage, &layout);
+  free(expected_spv);
+  expected_spv = NULL;
+
+  static uint32_t expected[sizeof guest / 4];
+  for (unsigned i = 0; i < sizeof expected / sizeof *expected; ++i) expected[i] = 0xa5a50000u + i;
+  const uint32_t pages[] = {0, 7, 70};
+  for (unsigned i = 0; i < 32; ++i) expected[100 + i] = pages[i % 3] * 1024 + i;
+  memcpy(guest, expected, sizeof guest);
+  if (linear)
+    for (unsigned lane = 0; lane < 128; lane += 4) expected[1024 * lane + 15] = lane + 1;
+  rp_state_reset();
+  nvn_unimpl_reset();
+  rp_S.ssbo[5][0].addr = (uintptr_t)guest;
+  rp_S.ssbo[5][0].size = bound;
+  GPU(nvn_gpu_cmd_begin(NULL, &active, &err));
+  p_dispatch dp = {.x = linear ? 8 : 2, .y = 1, .z = 1};
+  rp_dispatch(active, &dp, NULL);
+  REQUIRE(nw == 1 && nvn_unimpl_kinds() == 0);
+  GPU(nvn_gpu_cmd_commit(active, 1, done, NULL, &err));
+  GPU(nvn_gpu_fence_wait(1, 5000000000ull, &err));
+  rp_buf_gpu_write_land(wkey[0], wid[0], 1);
+  REQUIRE(!memcmp(guest, expected, sizeof guest));
+  REQUIRE(copied_bytes == copied);
+  rp_draw_reset();
+  rp_buf_reset();
+  nvn_gpu_shader_release(prog.sh[0]);
+  GPU(nvn_gpu_close(5000000000ull, &err));
+  REQUIRE(!s2a_vk_device_destroy(&dev, 1));
+  REQUIRE(original_modules == 1 && rewritten_modules == (unsigned)enabled);
+  printf("land-bound %s copied=%zu all_guest_bytes_match=1 original_module_bytes_match=1 variants=%u\n",
+         arm, copied_bytes, rewritten_modules);
+}
+
 int main(int argc, char** argv) {
   REQUIRE(argc == 3);
   if (!strcmp(argv[2], "reopen")) {
     run_arm(argv[1], "off");
     run_arm(argv[1], "default");
+  } else if (!strncmp(argv[2], "probe-", 6)) {
+    run_probe_arm(argv[1], argv[2]);
   } else {
     run_arm(argv[1], argv[2]);
   }

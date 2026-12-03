@@ -198,6 +198,11 @@ int nvn_gpu_readback_enabled(void) __attribute__((weak));
 int nvn_gpu_readback_cmd_enabled(nvn_gpu_cmd c) __attribute__((weak));
 // 弱链接[replay]：nvn_gpu_readback_record
 uint64_t nvn_gpu_readback_record(nvn_gpu_cmd c, nvn_gpu_readback_span *spans, uint32_t count) __attribute__((weak));
+// 弱链接[replay]：nvn_vk_diag_hooks
+// 弱链接[replay]：rp_buf_gpu_write_snapshot_diag
+void rp_buf_gpu_write_snapshot_diag(const struct rp_gpu_write_ref *, uint32_t, nvn_gpu_readback_span *, uint8_t *) __attribute__((weak));
+// 弱链接[replay]：rp_buf_gpu_write_note_source
+uint64_t rp_buf_gpu_write_note_source(uint64_t, uint64_t, uint64_t, uint64_t *, int *, unsigned) __attribute__((weak));
 
 static int compare_write_ref(const void *a, const void *b) {
     const struct rp_gpu_write_ref *x = a, *y = b;
@@ -215,15 +220,24 @@ static void sub_record_readback(struct sub *s, nvn_gpu_cmd c) {
     nvn_gpu_readback_span *spans = count <= 16 ? local_spans : calloc(count, sizeof *spans);
     if (!refs || !spans) red("%s", "回写暂存：复制表分配失败，使用镜像回写");
     else {
+        uint8_t local_sources[16], *sources = NULL;
+        if (&nvn_vk_diag_hooks && nvn_vk_diag_hooks.land_span && rp_buf_gpu_write_snapshot_diag) {
+            sources = count <= 16 ? local_sources : malloc(count * sizeof *sources);
+            if (sources) memset(sources, 0, count * sizeof *sources);
+        }
         for (uint32_t i = 0; i < count; i++)
             refs[i] = (struct rp_gpu_write_ref){s->gw[i].pool_key, s->gw[i].id, i};
         qsort(refs, count, sizeof *refs, compare_write_ref);
-        rp_buf_gpu_write_snapshot(refs, count, spans);
+        if (sources) rp_buf_gpu_write_snapshot_diag(refs, count, spans, sources);
+        else rp_buf_gpu_write_snapshot(refs, count, spans);
         s->readback_bytes = nvn_gpu_readback_record(c, spans, count);
         if (s->readback_bytes)
             for (uint32_t i = 0; i < count; i++)
-                if (spans[i].src && spans[i].readback_offset != UINT64_MAX)
+                if (spans[i].src && spans[i].readback_offset != UINT64_MAX) {
                     s->gw[i].readback_plus_one = spans[i].readback_offset + 1;
+                    if (sources) nvn_vk_diag_hooks.land_span(c, sources[i], spans[i].bytes);
+                }
+        if (sources && sources != local_sources) free(sources);
     }
     if (spans != local_spans) free(spans);
     if (refs != local_refs) free(refs);
@@ -632,7 +646,11 @@ static int g_wrote_since_wait;   // 本轮等待之后有没有「显卡写游�
 int nvn_be_wait(uint64_t fence, uint64_t timeout_ns) {
     if (!fence) return 1;
     uint64_t t0 = now_ns();
-    if (rp_fence_done(fence)) { uint64_t w = now_ns() - t0; pf_add(RP_PERF_WAIT_NS, w); pf_add(RP_PERF_WAIT_N, 1); pf_add(RP_PERF_WAIT_ALREADY_N, 1); fl_fence(w); return 1; }
+    if (rp_fence_done(fence)) {
+        uint64_t w = now_ns() - t0; pf_add(RP_PERF_WAIT_NS, w); pf_add(RP_PERF_WAIT_N, 1); pf_add(RP_PERF_WAIT_ALREADY_N, 1); fl_fence(w);
+        if (&nvn_vk_diag_hooks && nvn_vk_diag_hooks.guest_fast) nvn_vk_diag_hooks.guest_fast(fence, t0, w, 0);
+        return 1;
+    }
     {   // 开关 debug.s2a.nvk_sync_lag（缺省 0 = 旧行为：真等）：
         //   1 = 允许「最多一次提交还在显卡上飞」：等的时候若这一栅栏只领先已完成值一格就不真等（返回已满足），
         //       下一次提交前换一份池镜像（照 nvk_finish_lag 的做法，见 rp_buf_frame_flip），让 CPU 回放与显卡执行重叠。
@@ -666,7 +684,12 @@ int nvn_be_wait(uint64_t fence, uint64_t timeout_ns) {
                 }
                 allow = 0;
             }
-            if (allow) { rp_buf_frame_flip(); uint64_t w = now_ns() - t0; pf_add(RP_PERF_WAIT_NS, w); pf_add(RP_PERF_WAIT_N, 1); pf_add(RP_PERF_WAIT_FAKED_N, 1); fl_fence(w); return 1; }
+            if (allow) {
+                rp_buf_frame_flip();
+                uint64_t w = now_ns() - t0; pf_add(RP_PERF_WAIT_NS, w); pf_add(RP_PERF_WAIT_N, 1); pf_add(RP_PERF_WAIT_FAKED_N, 1); fl_fence(w);
+                if (&nvn_vk_diag_hooks && nvn_vk_diag_hooks.guest_fast) nvn_vk_diag_hooks.guest_fast(fence, t0, w, 1);
+                return 1;
+            }
         } }
     const uint64_t c0 = thr_cpu_ns();
     nvn_gpu_rc r = nvn_gpu_fence_wait(fence, timeout_ns, NULL);
@@ -688,7 +711,8 @@ static void post_event(volatile uint32_t *val, uint32_t mode, uint32_t v) {
 // 仅登记真正写到的行，不把行间 / 片间填充覆盖回游戏内存。
 // 数据相关重叠（nvk_sync_lag=4）：这一栅栏之后是否有「显卡会写游戏缓冲」的活。有 → 真等（游戏接下来要读它）；
 // 没有（只画不写）→ 放行，让 CPU 回放与显卡执行重叠。计算派发写存储缓冲 / 存储图像时走 rp_post_gpu_write* 登记，这里就是信号源。
-static int post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t copy_bytes, uint64_t row, uint64_t image, uint32_t rows, uint32_t images) {
+static int post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t copy_bytes, uint64_t row, uint64_t image,
+                               uint32_t rows, uint32_t images, unsigned source) {
     __atomic_store_n(&g_wrote_since_wait, 1, __ATOMIC_RELEASE);
     struct sub *s = g_sub; uint64_t count = (uint64_t)rows * images;
     if (!s || !bytes || !count || count > (uint64_t)(INT_MAX - s->ngw)) return 0;
@@ -704,8 +728,13 @@ static int post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t copy_byte
     }
     // 只有单笔（存储缓冲写）才允许并进本次提交里已有的登记：多行的失败回滚只能撤掉「这一次新记的」，已有那条被扩大后缩不回去
     // （扩出去的字节从没被显卡写过，落地会拿镜像里可能偏旧的内容盖掉游戏内存）。
+    const int tag_source = &nvn_vk_diag_hooks && nvn_vk_diag_hooks.land_span && rp_buf_gpu_write_note_source;
     for (uint32_t z = 0; z < images; z++) for (uint32_t y = 0; y < rows; y++) {
-        int merged = 0; uint64_t key = 0, id = rp_buf_gpu_write_note_prefix(addr + (uint64_t)z * image + (uint64_t)y * row, bytes, copy_bytes, &key, count == 1 ? &merged : NULL);
+        int merged = 0;
+        uint64_t key = 0, at = addr + (uint64_t)z * image + (uint64_t)y * row;
+        int *merge = count == 1 ? &merged : NULL;
+        uint64_t id = tag_source ? rp_buf_gpu_write_note_source(at, bytes, copy_bytes, &key, merge, source)
+                                 : rp_buf_gpu_write_note_prefix(at, bytes, copy_bytes, &key, merge);
         if (!id) {
             while (s->ngw > start) { struct gw_ev v = s->gw[--s->ngw]; rp_buf_gpu_write_land(v.pool_key, v.id, 0); }
             return 0;
@@ -716,12 +745,15 @@ static int post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t copy_byte
     return 1;
 }
 int rp_post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t row, uint64_t image, uint32_t rows, uint32_t images) {
-    return post_gpu_write_rows(addr, bytes, bytes, row, image, rows, images);
+    return post_gpu_write_rows(addr, bytes, bytes, row, image, rows, images, NVN_GPU_LAND_IMAGE);
 }
 int rp_post_gpu_write_prefix(uint64_t addr, uint64_t len, uint64_t copy_len) {
-    return post_gpu_write_rows(addr, len, copy_len, len, len, 1, 1);
+    return post_gpu_write_rows(addr, len, copy_len, len, len, 1, 1, NVN_GPU_LAND_CS_PREFIX);
 }
-int rp_post_gpu_write(uint64_t addr, uint64_t len) { return rp_post_gpu_write_rows(addr, len, len, len, 1, 1); }
+int rp_post_gpu_write_source(uint64_t addr, uint64_t len, unsigned source) {
+    return post_gpu_write_rows(addr, len, len, len, len, 1, 1, source);
+}
+int rp_post_gpu_write(uint64_t addr, uint64_t len) { return rp_post_gpu_write_source(addr, len, NVN_GPU_LAND_COPY); }
 
 static void post_report(uint64_t addr, uint32_t type) {
     struct sub *s = g_sub; if (!s || !addr) return;

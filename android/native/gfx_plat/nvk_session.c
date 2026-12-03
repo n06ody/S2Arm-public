@@ -2,6 +2,7 @@
 #include "nvn_backend.h"
 #include "nvn_unimpl.h"
 #include "nvn_plat.h"
+#include "nvn_longframe.h"
 #include "rp_exec.h"
 #include "direct/vk_device.h"
 #include "direct/compile_worker.h"
@@ -97,6 +98,9 @@ int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why
         pthread_mutex_unlock(&g_mu);
         return -1;
     }
+#if NVN_LONGFRAME_DIAG
+    nvn_longframe_open();
+#endif
     nvn_unimpl_reset();
     // 写跟踪的保护分块：64 页（256 KB）。3D 那款场景里（同一手机，11-11 量，每帧约 2000 笔）：
     //   逐 4 KB 页  每帧缺页 3240 次、改保护 145 毫秒、回放 83 毫秒，7.7 帧
@@ -167,6 +171,9 @@ int nvk_session_close(void) {
         pthread_mutex_unlock(&g_mu);
         return 1;
     }
+#if NVN_LONGFRAME_DIAG
+    nvn_longframe_close();
+#endif
     g_ready = 0; g_window = NULL; g_window_gen = 0; g_win_w = g_win_h = 0;
     pthread_mutex_unlock(&g_mu);
     return 0;

@@ -7,9 +7,25 @@ layout(set = 0, binding = 1, std140) uniform Driver { uvec4 table[50]; } driver;
 #endif
 void main() {
     uint lane = gl_GlobalInvocationID.x;
+#ifdef PROBE_STATIC
+    if ((lane & 3u) == 0)
+        result.words[1024u * lane + 15u] = lane + 1u;
+#elif defined(PROBE_DYNAMIC)
+    // 所有下面的写都保留原值，位图不能靠比对回写内容求出来。
+    uint index = result.words[100u + lane];
+    result.words[index] = result.words[index];
+    if (lane == 0u) {
+        uint old = result.words[73u * 1024u];
+        atomicCompSwap(result.words[73u * 1024u], old, old);
+        atomicCompSwap(result.words[80u * 1024u], 0u, 1u);
+        atomicAdd(result.words[75u * 1024u], 0u);
+    }
+#else
 #ifdef DRIVER_BASE
     uint base = driver.table[49].x;
     uint index = (lane * 80u + 60u + base - (base & ~63u)) >> 2u;
+#elif defined(SIGNED_SHIFT)
+    uint index = uint(int(40u * lane + 30u) >> 1);
 #else
     uint index = 20u * lane + 15u;
 #endif
@@ -24,5 +40,6 @@ void main() {
     atomicAdd(result.words[index], lane + 1u);
 #else
     result.words[index] = lane + 1u;
+#endif
 #endif
 }
