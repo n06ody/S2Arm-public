@@ -167,7 +167,7 @@ static void depth_blit(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *sv, const
     }
     nvn_gpu_pass_end(c); image_barrier(c, d, VK_IMAGE_LAYOUT_GENERAL); full_barrier(c);
     // 抽象绑定/动态状态仍属于调用方；物理命令缓冲被辅助绘制改过，下一笔须全部重发。
-    es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); c->desc_point = 0;
+    es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); desc_invalidate(c, 0);
 }
 
 // 调用者持 g_dsb_mu；三个槽分别对应单平面 D32F / D16 / D24 的 MSAA -> 1x sample0 深度 resolve。
@@ -279,5 +279,5 @@ static void depth_resolve_msaa(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *s
     vkCmdPushConstants(c->cb, g_dsb.ms_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 36, &push);
     vkCmdDraw(c->cb, 3, 1, 0, 0);
     nvn_gpu_pass_end(c); image_barrier(c, d, VK_IMAGE_LAYOUT_GENERAL); full_barrier(c);
-    es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); c->desc_point = 0;
+    es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); desc_invalidate(c, 0);
 }
