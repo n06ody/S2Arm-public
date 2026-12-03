@@ -5324,6 +5324,7 @@ static void t_pass_layered(void) {
 //   W bX R → 2，X = ORDER_PRIMITIVES 1 / ORDER_FRAGMENTS 2 / ORDER_FRAGMENTS_TILED 4 / ORDER_INDIRECT_DATA 8；
 //   W b1 b20 R、W b20 b1 R → 2（两次屏障合起来只拆一次，位并起来 0x21，顺序位在前在后都算）；W b1 R b1 R → 2（拆开后新通道里没有写，第二次屏障不再拆）；W b1 W b1 R → 3（每个写后面的屏障各拆一次）。
 //   同一张表跑两种「写」：img = 0 顶点阶段的存储缓冲（NVN_RB_SBUFP，槽没绑 → 64 KiB 空缓冲照画，见 t_storage_null_binding）；img = 1 片元阶段的存储图像（NVN_RB_IMG，见 t_graphics_image）。
+static int g_index_store_facts;
 struct sw_op { char k; int32_t bits; };   // k：'W' / 'R' 一笔绘制，'b' 一次游戏屏障
 static void sw_run(int img, const struct sw_op *ops, int n, int *passes, uint64_t *cuts, uint32_t *bar_bits, int *bar_at, int *draws) {
     static struct rp_prog wp, rd; static tex_t it;
@@ -5334,6 +5335,11 @@ static void sw_run(int img, const struct sw_op *ops, int n, int *passes, uint64_
     rd = wp; rd.ent[img][0].access = NVN_GPU_ACC_R;   // 同一布局、只读：两种程序除了写访问位一模一样
     pass_fresh(); g_resolve_rc = 0; g_gdraws = 0;
     if (img) { it = mk_tex(669, 0, NVN_FORMAT_RGBA8, 8, 8, 1, NVN_TEXTURE_FLAGS_IMAGE); nvn_be_reg_tex(3, &it, NULL); nvn_be_set_tex_pool_n(8); memset(rp_S.img[1], 0, sizeof rp_S.img[1]); rp_S.img[1][2] = 3; }   // pass_fresh 会清登记：在它之后登
+    static struct rp_draw_layout write_layout, read_layout;
+    if (g_index_store_facts) {
+        rp_prog_index_draw_layout(&wp, &write_layout);
+        rp_prog_index_draw_layout(&rd, &read_layout);
+    }
     int nd = 0; for (int i = 0; i < n; i++) if (ops[i].k != 'b') { CHECK(nd < 4); g_resolve_seq[nd++] = ops[i].k == 'W' ? &wp : &rd; }
     g_resolve_seq_n = nd; g_resolve_seq_i = 0;
     uint64_t pf[RP_PERF_N]; rp_perf_take(pf);
@@ -5366,6 +5372,12 @@ static void vsw_run(const char *seq, int *passes, uint64_t *cuts, uint32_t *bar_
     pass_fresh(); g_resolve_rc = 0; g_gdraws = 0;
     memset(g_pmem, 0, sizeof g_pmem); nvn_be_pool_add(g_pmem, sizeof g_pmem);
     const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+    static struct rp_draw_layout read_layout, write_layout, fragment_layout;
+    if (g_index_store_facts) {
+        rp_prog_index_draw_layout(&pr, &read_layout);
+        rp_prog_index_draw_layout(&pw, &write_layout);
+        rp_prog_index_draw_layout(&pf, &fragment_layout);
+    }
     int nd = 0; for (const char *k = seq; *k; k += 2) { CHECK(nd < 4); g_resolve_seq[nd++] = k[0] == 'R' ? &pr : k[0] == 'W' ? &pw : &pf; }
     g_resolve_seq_n = nd; g_resolve_seq_i = 0;
     uint64_t pfc[RP_PERF_N]; rp_perf_take(pfc);
@@ -7555,6 +7567,7 @@ static void t_draw_ind_binst(void) {
 static void t_draw_mdi_binst(void) {
     uint64_t base = (uint64_t)(uintptr_t)g_pmem, ind = base + 4 * PG, cnt = base + 5 * PG;
     struct rp_prog saved = g_fprog;
+    struct rp_draw_layout layout;
     tex_t rtt = mk_tex(94, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
     g_caps_extra = NVN_GPU_CAP_INDIRECT_COUNT;
     g_flag_binst_hoist = 0; rp_draw_reset();   // 逐笔拷（count 组本来就不进批量拷）
@@ -7574,6 +7587,7 @@ static void t_draw_mdi_binst(void) {
     for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
         rp_draw_reset();
         for (int st = 0; st < 2; st++) { g_fprog.nent[st] = 1; nvn_gpu_layout_ent *e = &g_fprog.ent[st][0]; memset(e, 0, sizeof *e); e->src_reg2 = UINT16_MAX; e->cls = NVN_GPU_RES_UBO; e->src_kind = NVN_RB_DRV0; e->count = 1; }
+        rp_prog_index_draw_layout(&g_fprog, &layout);
         g_fprog.binst_unread = cases[k].unread; g_arena_used = 0;
         int c0 = g_ncopy4, p0 = g_npd, d0 = g_gdraws; g_nc4 = g_ndd = 0; g_dd_on = 1;
         uint64_t sk0 = nvn_unimpl_count("draw", "indirect_count_driver_base_instance"), br0 = nvn_unimpl_count("draw", "indirect_count_group_broken");
@@ -9339,7 +9353,11 @@ static void t_draw_layout_wide(void) {
     tess[1].ent[64].src_kind = NVN_RB_TEXP;
     tess[1].ent[127].src_kind = NVN_RB_SAMPP;
     struct rp_draw_layout layout;
+    tess[1].ent[63].access = NVN_GPU_ACC_W;
+    tess[1].ent[126].src_kind = NVN_RB_DRV0;
     rp_prog_index_draw_layout(&p, &layout);
+    CHECK(layout.writes_storage && layout.pre_raster_image_or_global_write);
+    CHECK(layout.drv0_stages == (1u << NVN_GPU_SH_TES));
     struct rp_draw_ent_mask m = rp_prog_draw_mask(&p, NVN_GPU_SH_TES, RP_DRAW_LAYOUT_VIEW);
     CHECK(m.word[0] == UINT64_C(0x8000000000000000) && m.word[1] == UINT64_C(0x8000000000000001));
     if ((m.word[0] | m.word[1]) != 0) CHECK(rp_draw_ent_pop(&m) == 63);
@@ -9454,6 +9472,10 @@ int main(int argc, char **argv) {
         t_draw_layout(1);
         t_draw_layout(0);
         t_draw_layout_wide();
+        g_index_store_facts = 1;
+        t_vtx_store_war();
+        t_shader_write_barrier_split();
+        g_index_store_facts = 0;
         printf("t_draw_layout：%d 项检查，%d 项红\n", g_checks, g_fail);
         return g_fail ? 1 : 0;
     }

@@ -39,6 +39,7 @@ struct rp_draw_ent_mask { uint64_t word[2]; };
 _Static_assert(RP_PROG_ENT_MAX == 128, "draw layout mask covers exactly one stage");
 struct rp_draw_layout {
     struct rp_draw_ent_mask stage[RP_PROG_STAGES][RP_DRAW_LAYOUT_KINDS];
+    uint8_t writes_storage, pre_raster_image_or_global_write, drv0_stages;
 };
 struct rp_prog {
     nvn_gpu_shader sh[RP_PROG_STAGES];                        // 0 顶点 1 片元 2 几何 3 细分控制 4 细分求值
@@ -94,7 +95,20 @@ static inline void rp_prog_index_draw_layout(struct rp_prog *p, struct rp_draw_l
     for (unsigned st = 0; st < RP_PROG_STAGES; st++) {
         for (unsigned i = 0; i < p->nent[st] && i < RP_PROG_ENT_MAX; i++) {
             enum rp_draw_layout_kind kind;
-            switch (rp_prog_ent(p, st)[i].src_kind) {
+            const nvn_gpu_layout_ent *e = &rp_prog_ent(p, st)[i];
+            if (e->src_kind == NVN_RB_DRV0) layout->drv0_stages |= 1u << st;
+            if (e->access & NVN_GPU_ACC_W) {
+                switch (e->src_kind) {
+                    case NVN_RB_IMG: case NVN_RB_IMGU: case NVN_RB_IMGA: case NVN_RB_GMEM:
+                        if (st != NVN_GPU_SH_FS) layout->pre_raster_image_or_global_write = 1;
+                        layout->writes_storage = 1;
+                        break;
+                    case NVN_RB_SBUFP:
+                        layout->writes_storage = 1;
+                        break;
+                }
+            }
+            switch (e->src_kind) {
                 case NVN_RB_SBUFP: case NVN_RB_UBOP:
                     kind = RP_DRAW_LAYOUT_MIRROR; break;
                 case NVN_RB_CBUF:

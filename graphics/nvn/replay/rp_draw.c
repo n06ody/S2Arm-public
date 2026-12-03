@@ -240,8 +240,13 @@ static void sbo_add(uint64_t lo, uint64_t n, int w) {
     g_sbo_lo[g_sbo_n] = lo; g_sbo_hi[g_sbo_n] = lo + n; g_sbo_w[g_sbo_n] = (uint8_t)(w != 0); g_sbo_n++;
 }
 static void pass_store_order(nvn_gpu_cmd c, uint32_t streams) {
-    g_sbo_n = 0; g_sbo_wany = 0; int any_w = 0;
-    for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
+    g_sbo_n = 0;
+    g_sbo_wany = g_prog->draw_layout && g_prog->draw_layout->pre_raster_image_or_global_write;
+    int any_w = 0;
+    for (int st = 0; st < RP_PROG_STAGES; st++)
+    for (struct rp_draw_ent_mask mask = rp_prog_draw_mask(g_prog, st, RP_DRAW_LAYOUT_MIRROR);
+         mask.word[0] || mask.word[1];) {
+        const unsigned i = rp_draw_ent_pop(&mask);
         const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
         const int pre_w = st != NVN_GPU_SH_FS && (e->access & NVN_GPU_ACC_W);
         if (e->src_kind == NVN_RB_SBUFP) {
@@ -264,12 +269,26 @@ static void pass_store_note(void) { for (int k = 0; k < g_sbo_n; k++) rp_pass_sb
 // 游戏随后发顺序屏障时据此在下一笔绘制前拆通道（rp_pass.c rp_pass_barrier）。
 static int prog_shader_writes(const struct rp_prog *pg) {
     if (!pg) return 0;
+    if (pg->draw_layout) return pg->draw_layout->writes_storage;
     for (int st = 0; st < RP_PROG_STAGES; st++)
         for (uint32_t i = 0; i < pg->nent[st]; i++) {
             const nvn_gpu_layout_ent *e = &rp_prog_ent(pg, st)[i];
             if ((e->access & NVN_GPU_ACC_W) && (e->src_kind == NVN_RB_IMG || e->src_kind == NVN_RB_IMGU || e->src_kind == NVN_RB_IMGA || e->src_kind == NVN_RB_SBUFP || e->src_kind == NVN_RB_GMEM)) return 1;
         }
     return 0;
+}
+static uint8_t driver_base_instance_stages(const struct rp_prog *pg) {
+    if (pg->draw_layout) return pg->draw_layout->drv0_stages & ~pg->binst_unread;
+    uint8_t stages = 0;
+    for (unsigned st = 0; st < RP_PROG_STAGES; st++) {
+        if (pg->binst_unread & (1u << st)) continue;
+        for (unsigned i = 0; i < pg->nent[st]; i++) {
+            if (rp_prog_ent(pg, st)[i].src_kind != NVN_RB_DRV0) continue;
+            stages |= 1u << st;
+            break;
+        }
+    }
+    return stages;
 }
 // iOS skip_safe：无 storage 写 + 每个颜色/深度目标本帧 fresh + 近两帧 steady。任一不满足就不许跳。
 // 出库版程序（lib_sourced）在绑定核对里发现声明与实际绑定不符：身份标坏（rp_shader_lib_reject），按当前状态取现编版。
@@ -2190,12 +2209,9 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     // 仅拒绝绑定 DRV0 且未证明不读 base instance 的已解码 count 组；单条间接/#941 和 OP_MULTI_DRAW 保持原路径。
     // 组大小 1（max_draws = 1）只有一条命令，没有「别的命令的 firstInstance 被第一条顶替」的问题，语义与单条间接绘制相同：
     //   不跳，走下面单条间接的那次 4 字节拷贝（firstInstance 取这一条记录的）。组大小 ≥ 2 照旧具名跳（#1787 第二处）。
-    if (g_decoded_count_n > 1) {
-        for (int st = 0; st < RP_PROG_STAGES; st++)
-            for (uint32_t i = 0; i < g_prog->nent[st]; i++)
-                if (rp_prog_ent(g_prog, st)[i].src_kind == NVN_RB_DRV0 && !(g_prog->binst_unread >> st & 1)) {
-                    skip("indirect_count_driver_base_instance", rec); return;
-                }
+    const uint8_t base_instance_stages = ind ? driver_base_instance_stages(g_prog) : 0;
+    if (g_decoded_count_n > 1 && base_instance_stages) {
+        skip("indirect_count_driver_base_instance", rec); return;
     }
     DT(RP_PERF_D_PROG);
     // 先把这笔要用的资源都取好：池镜像同步、贴图上传是传输，不能出现在通道里，必须在开通道之前做完
@@ -2396,9 +2412,7 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     } else a.first = (uint32_t)dr->first;
     if (ind || g_hz_mask) {
         // 要拷的阶段：用驱动段、编译器没证明不读 c0 + 0x644
-        uint8_t need = 0;
-        if (ind) for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st]; i++)
-            if (rp_prog_ent(g_prog, st)[i].src_kind == NVN_RB_DRV0 && !(g_prog->binst_unread >> st & 1)) need |= (uint8_t)(1u << st);
+        const uint8_t need = base_instance_stages;
         const int hz = hz_on() && rec && rec == rp_draw_stream && !mdi_n;
         if (hz) {
             g_hz_mask |= need;
