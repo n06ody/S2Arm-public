@@ -33,7 +33,9 @@ src=(
 )
 cc -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 \
-    "${inc[@]}" "${src[@]/#/$repo/}" -Wl,--gc-sections -lvulkan -lpthread -lm -o "$out/test"
+    -DS2A_GPU_LAND_TEST=1 "${inc[@]}" "${src[@]/#/$repo/}" -Wl,--gc-sections \
+    -Wl,--wrap=vkGetBufferMemoryRequirements,--wrap=vkAllocateMemory,--wrap=vkMapMemory,--wrap=vkFreeMemory \
+    -Wl,--wrap=vkFlushMappedMemoryRanges,--wrap=vkInvalidateMappedMemoryRanges,--wrap=vkQueueSubmit -lvulkan -lpthread -lm -o "$out/test"
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 if [ -z "${VK_LAYER_SETTINGS_PATH:-}" ]; then
     export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
@@ -43,16 +45,55 @@ fi
 failed=0
 for dq in 0 1; do
     if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; else unset S2A_TEST_NVK_DQ; fi
-    for arm in cpu inline gpu inline-gpu compute compute-inline repeat-rewrite writable; do
-        log="$out/dq$dq-$arm.log"
+    for case in cpu inline gpu inline-gpu compute compute-inline repeat-rewrite writable \
+                noncoherent:cpu noncoherent:gpu noncoherent:compute-inline noncoherent:same-atom \
+                noncoherent:different-atom noncoherent:partial-atom noncoherent:guest-zero noncoherent:cache-ownership \
+                force-staging:gpu allocation-failure:cpu coherent-cached:gpu; do
+        arm=${case##*:}
+        profile=${case%:*}
+        unset S2A_FIXTURE_FORCE_STAGING S2A_FIXTURE_MIRROR_PROFILE
+        case $profile in
+            noncoherent|allocation-failure|coherent-cached) export S2A_FIXTURE_MIRROR_PROFILE=$profile ;;
+            force-staging) export S2A_FIXTURE_MIRROR_PROFILE=noncoherent S2A_FIXTURE_FORCE_STAGING=1 ;;
+        esac
+        log="$out/dq$dq-${case//:/-}.log"
         rc=0
         timeout 30 "$out/test" "$out/shaders" "$arm" > "$log" 2>&1 || rc=$?
         grep '^UBOA ' "$log" || true
         if [ "$rc" -ne 0 ] || ! grep -q '^device: llvmpipe' "$log" ||
            ! grep -Eq "^UBOA $arm .* bad=0$" "$log" || grep -Eq 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then
-            echo "【红】间接 SSBO 指针 DQ=$dq arm=$arm rc=$rc" >&2
+            echo "【红】间接 SSBO 指针 DQ=$dq case=$case rc=$rc" >&2
             cat "$log" >&2
             failed=1
+        fi
+        if [ "$arm" = cache-ownership ]; then
+            diag='trylock_fallback_KiB=0\.000 busy_fallback_KiB=1\.000 flush_count=2 flush_ns=[1-9][0-9]* invalidate_count=1 invalidate_ns=[1-9][0-9]*'
+            if ! grep -E "$diag" "$log"; then
+                echo "【红】缓存镜像诊断 DQ=$dq"
+                failed=1
+            fi
+        fi
+    done
+    unset S2A_FIXTURE_FORCE_STAGING
+    export S2A_FIXTURE_MIRROR_PROFILE=noncoherent
+    for fault in FLUSH INVALIDATE; do
+        log="$out/dq$dq-no-${fault,,}.log"
+        rc=0
+        # Select a failing byte assertion, not a crash, timeout or validation error.
+        if [ "$fault" = FLUSH ]; then
+            S2A_FIXTURE_DROP_FLUSH=1 timeout 30 "$out/test" "$out/shaders" cpu > "$log" 2>&1 || rc=$?
+            pattern='^UBOA cpu expected=17,34,51,255 .*bad=[1-9][0-9]*$'
+        else
+            S2A_FIXTURE_DROP_INVALIDATE=1 timeout 30 "$out/test" "$out/shaders" gpu > "$log" 2>&1 || rc=$?
+            pattern='^UBOA gpu expected=71,190,93,255 actual=17,34,51,255 .*bad=64$'
+        fi
+        if [ "$rc" -ne 1 ] || ! grep -E "$pattern" "$log" ||
+           grep -Eq 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then
+            echo "【红】缓存内存负控 DQ=$dq fault=$fault rc=$rc" >&2
+            cat "$log" >&2
+            failed=1
+        else
+            echo "缓存内存负控 DQ=$dq fault=$fault 命中字节断言"
         fi
     done
 done

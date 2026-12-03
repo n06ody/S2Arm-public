@@ -144,6 +144,9 @@ struct nvn_gpu_buf_s {
     uint64_t va;
     int mem_kind;
     VkMemoryPropertyFlags memory_flags;   // 实际分配的类型，回写按这个判断直接读或暂存
+    VkDeviceSize mirror_allocation;       // 非一致池镜像专用的持久映射分配长度
+    uint64_t mirror_use;                  // g_mu：最后一次 GPU 使用
+    struct mirror_land *mirror_land;     // g_mu：仍被完成回调读取的原子
     int released;
     int refs;
     nvn_gpu_retired_fn retired;
@@ -152,6 +155,16 @@ struct nvn_gpu_buf_s {
     struct nvn_gpu_buf_s *retire_next;   // 退休队列就地链接，队列本身不再分配
 };
 
+struct mirror_land {
+    nvn_gpu_buf buf;
+    VkMappedMemoryRange range;
+    uint64_t signal;
+    struct mirror_land *next, **link;
+};
+struct mirror_write {
+    nvn_gpu_buf buf;
+    VkDeviceSize lo, hi;
+};
 struct vk_land_slot { nvn_gpu_buf buf; int busy; };
 
 struct nvn_gpu_tex_s {
@@ -403,6 +416,10 @@ struct nvn_gpu_cmd_s {
     uint64_t land_eligible_bytes;
     struct vk_land_slot *land_slot;
     VkDeviceSize land_bytes, land_invalidate_bytes;
+    struct mirror_land *mirror_land;
+    struct mirror_write *mirror_writes;
+    uint32_t mirror_land_count, mirror_write_count, mirror_write_cap;
+    const struct nvn_gpu_pipe_s *mirror_pipe[2];
     const struct nvn_gpu_pipe_s *loss_programs[LOSS_PROGRAMS_PER_SEGMENT], *loss_last_pipe;
     uint8_t loss_nprograms, loss_programs_truncated;
     VkCommandBuffer cb;
@@ -652,6 +669,13 @@ struct nvn_gpu_vk {
     int land_readback, land_auto;
     _Atomic int land_reported;
     unsigned land_prior_live, land_live_count;
+    uint32_t mirror_types;
+    _Atomic int mirror_allocated;
+    VkResult mirror_error;    // g_mu：同步失败后拒绝执行剩余客体段
+    int mirror_diag_on;
+    _Atomic uint64_t mirror_trylock_bytes, mirror_busy_bytes;
+    _Atomic uint64_t mirror_flush_count, mirror_flush_ns;
+    _Atomic uint64_t mirror_invalidate_count, mirror_invalidate_ns;
     struct la_trial land_trial;
     int vbuf_batch;                 // 会话内固定；debug.s2a.nvk_replay_cpu_cuts 缺省开启
     int xfer_batch;                 // 会话内固定；debug.s2a.nvk_xfer_batch 缺省 1
@@ -854,6 +878,12 @@ static int g_plcw_busy;                      // 后台写在飞（进程级，�
 static int g_plcw_failed;                    // 最近一次后台写失败了：收尾时即使大小没变也再写一次。原子读写
 static uint64_t g_plcw_started, g_plcw_ok, g_plcw_fail, g_plcw_same;   // 读数（进程累计，不随会话清零）：交给后台写的次数 / 成功 / 失败 / 与上次一致没写
 static uint64_t g_plcw_get_ns;   // 触发线程上「查大小 + 取数据 + 拷字节」的累计纳秒（后台写盘不算；长帧归因读它）
+// Guest signals stay ordered even when a cache ownership wait yields the Vulkan
+// queue to an independent WSI submission.
+static pthread_mutex_t g_guest_submit_mu = PTHREAD_MUTEX_INITIALIZER;
+// Cache maintenance and pre-submit reservations share this lock. Neither
+// Vulkan queue submission nor a wait for a landing callback holds it.
+static pthread_mutex_t g_mirror_access_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_submit_mu = PTHREAD_MUTEX_INITIALIZER; // 提交串行化：校验 signal、vkQueueSubmit、入队
 static pthread_cond_t g_cv;
 static int g_cv_ready;
@@ -2111,6 +2141,7 @@ static void dtx_cmd_free(struct nvn_gpu_cmd_s *c);   // backend_vulkan_draw_tex.
 
 #include "backend_vulkan_bc_time.inc"
 #include "backend_vulkan_land_auto.inc"
+#include "backend_vulkan_mirror.inc"
 
 static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
     if (!c) return;
@@ -2134,6 +2165,7 @@ static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
         free(f);
     }
     pthread_mutex_lock(&g_mu);
+    mirror_retire_locked(c);
     for (uint32_t i = 0; i < c->n_newimg; i++) {   // 段没执行：图像还是 UNDEFINED，放回待转表（放不回就留给下面的归还：没人再用它）
         if (!executed && !c->newimg[i]->released) newimg_add_locked(c->newimg[i]);
         unref_locked(&g, c->newimg[i], REF_TEX);
@@ -2407,9 +2439,10 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
 
     char land_failure[112];
     if (!s->internal && !failed) {
-        const VkResult r = land_readback_invalidate(vk, s->cmd, s->signal);
+        VkResult r = mirror_land_invalidate(vk, s->cmd);
+        if (r == VK_SUCCESS) r = land_readback_invalidate(vk, s->cmd, s->signal);
         if (r != VK_SUCCESS) {
-            snprintf(land_failure, sizeof land_failure, "回写暂存失效操作失败（VkResult %d）", (int)r);
+            snprintf(land_failure, sizeof land_failure, "回写缓存失效操作失败（VkResult %d）", (int)r);
             pthread_mutex_lock(&g_mu);
             if (!vk->failed || s->signal < vk->failed) vk->failed = s->signal;
             vk->stats[STAT_LAND_INVALIDATE]++;
@@ -2829,6 +2862,9 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     memset(g_sh_ht, 0, sizeof g_sh_ht);
     g_sh_shared = g_sh_made = 0;
     g.dev = dev;
+    g.mirror_types = mirror_memory_bits(dev);
+    g.mirror_diag_on = g.mirror_types && nvn_plat_flag("nvk_gputime", 0);
+    atomic_init(&g.mirror_allocated, 0);
     if (s2a_vk_effective_api(dev->properties.apiVersion) >= VK_API_VERSION_1_1)
         g.image_requirements2 = (PFN_vkGetImageMemoryRequirements2)vkGetDeviceProcAddr(dev->device, "vkGetImageMemoryRequirements2");
     g.dedicated_rt_alloc = g.image_requirements2 && nvn_plat_flag("nvk_dedicated_rt_alloc", 1) == 1;
@@ -3226,7 +3262,7 @@ static void pipe_call_test_gate(void) {
 // prefer_cached：主机可见的缓冲优先挑 HOST_CACHED 的显存类型（本机有 DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT|HOST_CACHED，类型 6）。
 // 暂存缓冲（每帧约 9 MB 常量缓冲 + 顶点镜像落盘）是 CPU 反复小段写的：写在缓存内存上比写在不缓存映射上快数倍，
 // 且该类型带 coherent 位、不需要显式 flush（见坑记录续 21 的带宽争用读数）。
-enum { BUF_COHERENT, BUF_PREFER_CACHED, BUF_READBACK_CACHED };
+enum { BUF_COHERENT, BUF_PREFER_CACHED, BUF_READBACK_CACHED, BUF_MIRROR_CACHED };
 static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int memory_policy, nvn_gpu_buf *out, nvn_gpu_err *err);
 nvn_gpu_rc nvn_gpu_buf_create(uint64_t bytes, int mem, const void *init, nvn_gpu_buf *out, nvn_gpu_err *err) {
     // 开关 nvk_mem_cached：所有主机可见缓冲（含池镜像）也走 HOST_CACHED 类型。缺省跟随重叠档（nvk_sync_lag≠0 时开）：
@@ -3235,6 +3271,23 @@ nvn_gpu_rc nvn_gpu_buf_create(uint64_t bytes, int mem, const void *init, nvn_gpu
     static int all_cached = -1; static unsigned k;
     if (all_cached < 0 || !(++k & 255)) all_cached = nvn_plat_flag("nvk_mem_cached", nvn_plat_flag("nvk_sync_lag", 0) != 0) != 0;
     return buf_create_impl(bytes, mem, init, all_cached, out, err);
+}
+
+uint64_t nvn_vk_mirror_create(uint64_t bytes, nvn_gpu_buf *out) {
+    // Leave the existing coherent policy alone on devices with 0x0f.
+    if (!g_open || !g.mirror_types) return 0;
+    nvn_gpu_err err = {0};
+    if (!nvn_gpu_ok(buf_create_impl(bytes, NVN_GPU_MEM_SHARED, NULL, BUF_MIRROR_CACHED, out, &err))) {
+        nvn_plat_log(NVN_PLAT_LOG_WARN, "mirror-memory", err.why);
+        return 0;
+    }
+    atomic_store_explicit(&g.mirror_allocated, 1, memory_order_relaxed);
+    const uint64_t atom = g.dev->properties.limits.nonCoherentAtomSize;
+    char message[144];
+    snprintf(message, sizeof message, "池镜像 %llu 字节，实际标志 0x%x，非一致粒度 %llu",
+             (unsigned long long)bytes, (unsigned)(*out)->memory_flags, (unsigned long long)atom);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "mirror-memory", message);
+    return atom;
 }
 static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int memory_policy, nvn_gpu_buf *out, nvn_gpu_err *err) {
     if (!out) return fail(err, NVN_GPU_E_ARG, "out 为空");
@@ -3273,10 +3326,16 @@ static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int
     VkMemoryPropertyFlags want = is_shared(mem) ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
                                                 : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     uint32_t type = UINT32_MAX;
-    if (readback) want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    const int mirror = memory_policy == BUF_MIRROR_CACHED;
+    if (mirror) want = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                        VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    else if (readback) want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     else if (memory_policy == BUF_PREFER_CACHED && is_shared(mem))
         type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, want | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, NULL);
-    if (type == UINT32_MAX) type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, want, NULL);
+    if (type == UINT32_MAX) {
+        const uint32_t bits = mirror ? req.memoryTypeBits & g.mirror_types : req.memoryTypeBits;
+        type = s2a_vk_memory_type(g.dev, bits, want, NULL);
+    }
     if (type == UINT32_MAX) {
         vkDestroyBuffer(g.d, b->buffer, NULL);
         free(b);
@@ -3302,6 +3361,7 @@ static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int
     b->bytes = bytes;
     b->mem_kind = mem;
     b->memory_flags = g.dev->memory.memoryTypes[type].propertyFlags;
+    if (mirror) b->mirror_allocation = req.size;
     if (is_shared(mem)) {
         if (vkMapMemory(g.d, b->memory, 0, VK_WHOLE_SIZE, 0, (void **)&b->mapped) != VK_SUCCESS) {
             vkDestroyBuffer(g.d, b->buffer, NULL);
@@ -3355,6 +3415,8 @@ void nvn_gpu_buf_release(nvn_gpu_buf bh, nvn_gpu_retired_fn retired, void *user)
 void nvn_gpu_buf_use(nvn_gpu_cmd ch, nvn_gpu_buf bh) {
     if (!ch || !bh) return;
     cmd_ref((struct nvn_gpu_cmd_s *)ch, bh, REF_BUF);
+    // An indirect address use declares no narrower footprint.
+    if (bh->mirror_allocation) mirror_gpu_write(ch, bh, 0, bh->bytes);
 }
 
 // ---------------------------------------------------------------- arena
@@ -3584,10 +3646,13 @@ static int compare_land_src(const void *a, const void *b) {
 }
 
 int nvn_gpu_readback_enabled(void) { return g_open && g.land_readback && !g.land_auto; }
-int nvn_gpu_readback_cmd_enabled(nvn_gpu_cmd c) { return c && (c->land_mode || c->land_observe); }
+int nvn_gpu_readback_cmd_enabled(nvn_gpu_cmd c) { return c && (c->land_mode || c->land_observe || mirror_available()); }
 
 uint64_t nvn_gpu_readback_record(nvn_gpu_cmd c, nvn_gpu_readback_span *spans, uint32_t count) {
     if (!nvn_gpu_readback_cmd_enabled(c) || c->in_pass || c->land_slot || !rc_is(c->sticky, NVN_GPU_OK)) return 0;
+
+    mirror_land_record(c, spans, count);
+    if (!rc_is(c->sticky, NVN_GPU_OK) || (!c->land_mode && !c->land_observe)) return 0;
 
     const VkMemoryPropertyFlags direct = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     const VkDeviceSize atom = g.dev->properties.limits.nonCoherentAtomSize;
@@ -3602,6 +3667,7 @@ uint64_t nvn_gpu_readback_record(nvn_gpu_cmd c, nvn_gpu_readback_span *spans, ui
         nvn_gpu_readback_span *s = &spans[i];
         s->readback_offset = UINT64_MAX;
         if (!s->src) continue;
+        if (s->src->mirror_allocation) { cached++; continue; }
         int use_direct = s->src->mapped && (s->src->memory_flags & direct) == direct;
 #ifdef S2A_LAND_READBACK_TEST
         if (g_land_test_gate) use_direct = 0;   // A software ICD can expose only cached mappings.
@@ -3743,6 +3809,7 @@ void nvn_gpu_buf_write(nvn_gpu_cmd ch, nvn_gpu_buf bh, uint64_t off, const void 
     if (!buf_range(b, off, bytes)) { set_sticky(c, NVN_GPU_E_ARG, "buf_write 越界 off=%llu bytes=%llu size=%llu",
                                                    (unsigned long long)off, (unsigned long long)bytes, (unsigned long long)b->bytes); return; }
     if (bytes == 0) return;
+    mirror_gpu_write(c, b, off, bytes);
     // 暂存按标准块切开（见 stg_chunk 一节）：一笔写要的暂存超过一个标准块时，整块新建的非标准大小块回收表不收，每次都是新的
     // 一段映射内存，memcpy 逐页缺页；切成标准块之后走回收表，页一直是驻留的。
     __atomic_add_fetch(&g_stg_wr[0], 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_stg_wr[1], bytes, __ATOMIC_RELAXED);
@@ -3836,6 +3903,7 @@ void nvn_gpu_fill_buf(nvn_gpu_cmd ch, nvn_gpu_buf bh, uint64_t off, uint64_t byt
                                                   (unsigned long long)off, (unsigned long long)bytes); return; }
     if (bytes == 0) return;
     full_barrier(c);
+    mirror_gpu_write(c, b, off, bytes);
     vkCmdFillBuffer(c->cb, b->buffer, off, bytes, value);
     c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补全屏障（见 nvn_gpu_dispatch）
     cmd_ref(c, b, REF_BUF);
@@ -3855,6 +3923,7 @@ void nvn_gpu_copy_buf(nvn_gpu_cmd ch, nvn_gpu_buf src, uint64_t soff, nvn_gpu_bu
     if (bytes & 3) { set_sticky(c, NVN_GPU_E_ARG, "copy_buf 需 4 字节长度（本段实现限制）bytes=%llu", (unsigned long long)bytes); return; }
     if (bytes == 0) return;
     full_barrier(c);
+    mirror_gpu_write(c, d, doff, bytes);
     VkBufferCopy bc = {soff, doff, bytes};
     vkCmdCopyBuffer(c->cb, s->buffer, d->buffer, 1, &bc);
     c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补全屏障（见 nvn_gpu_dispatch）
@@ -3889,6 +3958,8 @@ void nvn_gpu_copy_bufs_uniform(nvn_gpu_cmd ch, const nvn_gpu_buf_copy *v, uint32
     for (uint32_t i = 0; i < n;) {
         struct nvn_gpu_buf_s *s = v[i].src, *d = v[i].dst; uint32_t k = 0;
         while (i < n && k < RUN && v[i].src == s && v[i].dst == d) { r[k].srcOffset = v[i].soff; r[k].dstOffset = v[i].doff; r[k].size = v[i].bytes; k++; i++; }
+        if (d->mirror_allocation)
+            for (uint32_t j = 0; j < k; j++) mirror_gpu_write(c, d, r[j].dstOffset, r[j].size);
         vkCmdCopyBuffer(c->cb, s->buffer, d->buffer, k, r);
         cmd_ref(c, s, REF_BUF); cmd_ref(c, d, REF_BUF);
         if (g.cold_enabled) for (uint32_t j = 0; j < k; j++)
@@ -7232,6 +7303,7 @@ void nvn_gpu_bind(nvn_gpu_cmd ch, nvn_gpu_stage st, const nvn_gpu_binding *b, ui
         c->fb_sample_binds[st] = samples;
         c->fb_image_binds[st] = images;
     }
+    c->mirror_pipe[st == NVN_GPU_SH_CS] = NULL;
 }
 
 // 测试读数：各类状态命令实际录了几次（下标同 ES_*：管线、视口、裁剪、混合常量、模板、深度偏移、顶点缓冲、索引缓冲、push）
@@ -7521,6 +7593,11 @@ static int bind_descriptor_groups(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_
     }
     // A descriptor-free pipeline ignores bindings left by the previous pipeline.
     if (!p->nset) return 1;
+    if (g.mirror_types && c->mirror_pipe[compute] != p && mirror_available()) {
+        mirror_storage_writes(c, p, compute);
+        if (!rc_is(c->sticky, NVN_GPU_OK)) return 0;
+        c->mirror_pipe[compute] = p;
+    }
     uint32_t pool_mask = 0; struct pool_set_info pinfo[4] = {0};   // 各池绑定（绑定号, 快照序号）的混合和，进备忘 / 回收的键
     if (c->pool_active && !pool_set_mask(c, p, compute, &pool_mask, pinfo)) return 0;
     uint32_t dirty = ds->dirty & ((1u << p->nset) - 1u);
@@ -9252,6 +9329,12 @@ void nvn_gpu_copy_tex_buf(nvn_gpu_cmd ch, nvn_gpu_tex th, uint32_t level, uint32
     bc.imageSubresource = (VkImageSubresourceLayers){copy_face_aspect(t), level, t->target == NVN_TEXTURE_TARGET_3D ? 0 : layer, 1};   // 深度模板贴图只回读深度面（#1581 K）
     bc.imageOffset = o;
     bc.imageExtent = e;
+    if (b->mirror_allocation) {
+        const uint64_t packed = ((uint64_t)e.width + blk_w - 1) / blk_w * blk;
+        const uint32_t rows = (e.height + blk_h - 1) / blk_h;
+        const uint64_t pitch = (uint64_t)(bc.bufferRowLength / blk_w) * blk;
+        mirror_write_rows(c, b, off, packed, pitch, rows, bc.bufferImageHeight / blk_h, e.depth);
+    }
     vkCmdCopyImageToBuffer(c->cb, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b->buffer, 1, &bc);
     c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补全屏障（见 nvn_gpu_dispatch）
     image_barrier(c, t, VK_IMAGE_LAYOUT_GENERAL);
@@ -9452,6 +9535,7 @@ static void bc_readback(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, uint32
     uint64_t src = loff + (uint64_t)slice * sp + (uint64_t)(o.y / 4) * rp + (uint64_t)(o.x / 4) * (uint32_t)bb;
     for (uint64_t y = 0; y < bh; y++) rg[y] = (VkBufferCopy){src + y * rp, off + y * row_bytes, packed_row};
     full_barrier(c);
+    mirror_write_rows(c, b, off, packed_row, row_bytes, (uint32_t)bh, (uint32_t)bh, 1);
     vkCmdCopyBuffer(c->cb, t->bc_sbuf, b->buffer, (uint32_t)bh, rg);
     c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补全屏障（见 nvn_gpu_dispatch）
     free(rg);
@@ -10447,6 +10531,7 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
 
     pthread_mutex_lock(&g_mu);
     int closing = g.closing, lost = g.device_lost, inject = g.fault_inject, failed_state = g.failed != 0;
+    VkResult mirror_error = g.mirror_error;
     if (inject) g.fault_inject = 0;
     uint64_t last = g.last_signal;
     pthread_mutex_unlock(&g_mu);
@@ -10471,6 +10556,25 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
     }
 
     if (c->in_pass) set_sticky(c, NVN_GPU_E_ORDER, "commit 时通道还开着");
+    if (c->mirror_write_count && rc_is(c->sticky, NVN_GPU_OK) &&
+        !closing && !lost && !inject && !failed_state && mirror_error == VK_SUCCESS) {
+        const uint64_t dependency = mirror_landing_dependency(c);
+        if (dependency) {
+            nvn_gpu_err wait_err = {0};
+            pthread_mutex_unlock(&g_submit_mu);
+            const nvn_gpu_rc waited = nvn_gpu_fence_wait(dependency, 5000000000ull, &wait_err);
+            pthread_mutex_lock(&g_submit_mu);
+            if (!nvn_gpu_ok(waited)) set_sticky(c, waited.code, "等待缓存镜像原子回写失败：%s", wait_err.why);
+            pthread_mutex_lock(&g_mu);
+            closing = g.closing;
+            lost = g.device_lost;
+            failed_state = g.failed != 0;
+            mirror_error = g.mirror_error;
+            pthread_mutex_unlock(&g_mu);
+        }
+    }
+    if (mirror_error != VK_SUCCESS)
+        set_sticky(c, NVN_GPU_E_FAILED, "缓存镜像主机可见性操作失败（VkResult %d）", (int)mirror_error);
     nvn_gpu_rc sticky = c->sticky;
     if (!rc_is(sticky, NVN_GPU_OK) || closing || lost || inject || failed_state) {
         nvn_gpu_rc code = !rc_is(sticky, NVN_GPU_OK) ? sticky
@@ -10515,6 +10619,7 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
             si.pCommandBuffers = cbs;
             r = VK_ERROR_OUT_OF_HOST_MEMORY;
             if (si.commandBufferCount) {
+                if (mirror_available()) mirror_reserve(c, signal);
                 atomic_store(&g.submitting, s);
                 c->gt_commit_ns = now_ns();   // 逐帧 GPU 时间：本段在 GPU 上不可能早于此刻开始（gpu_time_take 的上限）
                 r = vkQueueSubmit(g.queue, 1, &si, fence);
@@ -10574,7 +10679,10 @@ nvn_gpu_rc nvn_gpu_cmd_commit(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
     g.commit_active++;
     pthread_mutex_unlock(&g_mu);
     const uint64_t segc_t0 = now_ns();
+    const int ordered_mirror_access = g.mirror_types != 0;
+    if (ordered_mirror_access) pthread_mutex_lock(&g_guest_submit_mu);
     nvn_gpu_rc r = commit_impl(ch, signal, done, user, err);
+    if (ordered_mirror_access) pthread_mutex_unlock(&g_guest_submit_mu);
     __atomic_fetch_add(&g_segc[SEGC_COMMIT_N], 1, __ATOMIC_RELAXED); __atomic_fetch_add(&g_segc[SEGC_COMMIT_NS], now_ns() - segc_t0, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_mu);
     g.commit_active--;
