@@ -46,7 +46,10 @@ typedef struct { uint32_t op, size; VkCommandBuffer cb; } dq_rec_hdr;   // size:
 static uint8_t *g_dq_ring; static uint64_t g_dq_w;   // the producer's write position
 static _Atomic uint64_t g_dq_pub, g_dq_rd;           // published end, the recorder's read position
 static _Atomic int g_dq_sleeping;   // the recorder is (about to be) asleep on g_dq_cv
-static _Atomic int g_dq_draining;   // how many threads wait in vk_dq_drain's slow path (a count, not a flag: threads drain concurrently and the one that leaves first must not erase the others' mark, or the recorder skips the wake-up and they sit out the 1 s timeout)
+static int g_dq_wake_sent;   // Protected by g_dq_mu. Rearmed before each actual wait.
+struct dq_drain_waiter { uint64_t target; struct dq_drain_waiter *next; };
+static struct dq_drain_waiter *g_dq_waiters;   // Pending targets in order, protected by g_dq_mu.
+static _Atomic uint64_t g_dq_drain_target = UINT64_MAX;   // Earliest pending target, or none.
 static pthread_spinlock_t g_dq_pl;   // the producers' lock, from dq_rec_begin to dq_rec_end
 static pthread_mutex_t g_dq_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_dq_cv, g_dq_dcv = PTHREAD_COND_INITIALIZER;   // g_dq_cv 在 vk_dq_init 里按单调时钟初始化（录制线程定时醒要用）；录制线程起来之前没有人睡在它上面，也没有人叫它
 static _Atomic int g_dq_on;   // 开关：dq_poll 在提交处改，各生产者线程读（relaxed：切换点之后的调用走新路径即可）
@@ -58,7 +61,7 @@ static pthread_t g_dq_rec_th;                          // 录制线程（读它�
 // 录制线程怎么等活（调试开关，开会话时读、之后每 64 次提交再读；缺省都是原行为）：
 //   nvk_dq_spin     没活时先 sched_yield 自旋几次再睡。缺省 200；0 = 直接睡。
 //   nvk_dq_poll_us  睡法：0 = 睡到被叫醒；>0 = 定时醒（起始间隔这么多微秒，醒来没活就翻倍退避，封顶 DQ_POLL_MAX_US），靠定时醒把积压的活取走。
-//   nvk_dq_wake_kb  生产者何时叫醒睡着的录制线程：0 = 每发布一条记录都叫；>0 = 积压不到这么多 KB 不叫（清空、环满、定时醒不受此限，积压最多等到下一次定时醒 / 过线 / 清空）。
+//   nvk_dq_wake_kb  生产者何时叫醒睡着的录制线程：0 = 第一条发布即可叫；>0 = 积压不到这么多 KB 不叫（清空、环满、定时醒不受此限，积压最多等到下一次定时醒 / 过线 / 清空）。
 static _Atomic int g_dq_spin = 200;
 static _Atomic int g_dq_poll_us;
 static _Atomic uint64_t g_dq_wake_bytes;
@@ -100,7 +103,45 @@ static DQ_U void dq_lat_line(char *b, size_t n) {
         (unsigned long long)dt, dt ? g_dq_hb_name[dq_hist_pct(d, dt, 50)] : "-", dt ? g_dq_hb_name[dq_hist_pct(d, dt, 99)] : "-", (double)dm / 1000.0);
 }
 
-static void dq_wake(void) { if (atomic_load(&g_dq_sleeping)) { DQ_ST(DQS_WAKE, 1); pthread_mutex_lock(&g_dq_mu); pthread_cond_signal(&g_dq_cv); pthread_mutex_unlock(&g_dq_mu); } }
+static void dq_wake_locked(void) {
+    if (!atomic_load(&g_dq_sleeping) || g_dq_wake_sent) return;
+    g_dq_wake_sent = 1;
+    DQ_ST(DQS_WAKE, 1);
+    pthread_cond_signal(&g_dq_cv);
+}
+
+static void dq_wake(void) {
+    if (!atomic_load(&g_dq_sleeping)) return;
+    pthread_mutex_lock(&g_dq_mu);
+    dq_wake_locked();
+    pthread_mutex_unlock(&g_dq_mu);
+}
+
+static void dq_drain_publish_locked(void) {
+    atomic_store(&g_dq_drain_target, g_dq_waiters ? g_dq_waiters->target : UINT64_MAX);
+}
+
+static void dq_drain_remove_locked(struct dq_drain_waiter *waiter) {
+    struct dq_drain_waiter **link = &g_dq_waiters;
+    while (*link && *link != waiter) link = &(*link)->next;
+    if (!*link) return;   // The recorder already detached it before broadcasting.
+    *link = waiter->next;
+    if (link == &g_dq_waiters) dq_drain_publish_locked();
+}
+
+static void dq_notify_drainers(uint64_t rd) {
+    if (rd < atomic_load(&g_dq_drain_target)) return;
+    pthread_mutex_lock(&g_dq_mu);
+    struct dq_drain_waiter *pending = g_dq_waiters;
+    while (pending && pending->target <= rd) pending = pending->next;
+    if (pending != g_dq_waiters) {
+        g_dq_waiters = pending;
+        dq_drain_publish_locked();
+        pthread_cond_broadcast(&g_dq_dcv);
+    }
+    pthread_mutex_unlock(&g_dq_mu);
+}
+
 static void vk_dq_drain(void) {
     if (!g_dq_ring) return;
     uint64_t w = atomic_load(&g_dq_pub);   // 到此刻已经写完的记录（原文在自旋锁里读写位置；这里读已发布的位置，免得开关关着时每个调用都过一次锁。别的线程正写到一半的那条不算，它那次调用还没返回）
@@ -109,13 +150,23 @@ static void vk_dq_drain(void) {
     __atomic_fetch_add(&g_dq_drains, 1, __ATOMIC_RELAXED); dq_wake();
     for (int i = 0; i < 2000 && atomic_load_explicit(&g_dq_rd, memory_order_acquire) < w; i++) sched_yield();   // the recorder is usually a few calls behind
     if (atomic_load_explicit(&g_dq_rd, memory_order_acquire) >= w) goto done;
-    pthread_mutex_lock(&g_dq_mu); atomic_fetch_add(&g_dq_draining, 1);
-    while (atomic_load_explicit(&g_dq_rd, memory_order_acquire) < w) { pthread_cond_signal(&g_dq_cv);
+    pthread_mutex_lock(&g_dq_mu);
+    struct dq_drain_waiter waiter = {.target = w};
+    struct dq_drain_waiter **link = &g_dq_waiters;
+    while (*link && (*link)->target <= w) link = &(*link)->next;
+    waiter.next = *link;
+    *link = &waiter;
+    if (link == &g_dq_waiters) dq_drain_publish_locked();
+    // Publish the target before rechecking rd. The recorder publishes rd
+    // before reading the target. The seq_cst pair prevents a missed completion.
+    while (atomic_load(&g_dq_rd) < w) {
+        dq_wake_locked();
         struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 1;
         if (pthread_cond_timedwait(&g_dq_dcv, &g_dq_mu, &dl)) { uint64_t rd = atomic_load(&g_dq_rd); static _Atomic int n; unsigned cur = atomic_load_explicit(&g_dq_cur_op, memory_order_relaxed);
             if (atomic_fetch_add_explicit(&n, 1, memory_order_relaxed) < 20) VKLOG("[RED] two-stage replay: a drain waits over 1 s: written %llu, published %llu, read %llu; the recorder is at op %u (%s)",
                 (unsigned long long)w, (unsigned long long)atomic_load(&g_dq_pub), (unsigned long long)rd, cur, cur < OP_N ? g_dq_names[cur] : "?"); } }
-    atomic_fetch_sub(&g_dq_draining, 1); pthread_mutex_unlock(&g_dq_mu);
+    dq_drain_remove_locked(&waiter);
+    pthread_mutex_unlock(&g_dq_mu);
 done:
     if (t0) { const uint64_t ns = dq_now_ns() - t0; DQ_ST(DQS_DRAIN_WAIT, 1); DQ_ST(DQS_DRAIN_NS, ns); dq_hist_add(g_dq_hd, &g_dq_hd_max, ns); }
 }
@@ -316,10 +367,10 @@ static void *dq_recorder_main(void *arg) {
             if (pub == r) {
                 int wait_us = 0, tmo = 0;   // wait_us：这一觉的定时醒间隔，每次进睡眠从 nvk_dq_poll_us 起，醒来没活就翻倍
                 pthread_mutex_lock(&g_dq_mu);
-                if (atomic_load(&g_dq_draining)) pthread_cond_broadcast(&g_dq_dcv);
                 atomic_store_explicit(&g_dq_t0, 0, memory_order_relaxed);   // 上一觉遗留的时间戳（生产者在我醒来之后才落下的）作废；下一行的 seq_cst 存储把它排在「睡着」标志之前
                 atomic_store(&g_dq_sleeping, 1); DQ_ST(DQS_SLEEP, 1);
                 while ((pub = atomic_load(&g_dq_pub)) == r) {
+                    g_dq_wake_sent = 0;
                     const int poll_us = atomic_load_explicit(&g_dq_poll_us, memory_order_relaxed);   // 每圈都读：开关变了，dq_tune 叫醒一下，这里就按新的睡
                     if (poll_us <= 0) { wait_us = 0; pthread_cond_wait(&g_dq_cv, &g_dq_mu); continue; }
                     if (wait_us <= 0) wait_us = poll_us;
@@ -332,8 +383,14 @@ static void *dq_recorder_main(void *arg) {
                 if (atomic_load_explicit(&g_dq_stat, memory_order_relaxed)) { const uint64_t t0 = atomic_exchange_explicit(&g_dq_t0, 0, memory_order_relaxed); if (t0) dq_hist_add(g_dq_hw, &g_dq_hw_max, dq_now_ns() - t0); }   // 读数：睡着后第一条记录等了多久
             }
         }
-        while (r != pub) { const dq_rec_hdr *h = (const dq_rec_hdr *)(g_dq_ring + r % dq_RING); atomic_store_explicit(&g_dq_cur_op, h->op, memory_order_relaxed); dq_run(h); r += h->size; atomic_store(&g_dq_rd, r); }   // seq_cst (a plain stlr on arm64): the read position is stored, then g_dq_draining is read, against the drainer's "count it, then read the position"
-        if (atomic_load(&g_dq_draining)) { pthread_mutex_lock(&g_dq_mu); pthread_cond_broadcast(&g_dq_dcv); pthread_mutex_unlock(&g_dq_mu); }
+        while (r != pub) {
+            const dq_rec_hdr *h = (const dq_rec_hdr *)(g_dq_ring + r % dq_RING);
+            atomic_store_explicit(&g_dq_cur_op, h->op, memory_order_relaxed);
+            dq_run(h);
+            r += h->size;
+            atomic_store(&g_dq_rd, r);
+            dq_notify_drainers(r);
+        }
     }
     return NULL;
 }

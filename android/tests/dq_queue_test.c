@@ -23,6 +23,8 @@
 //      a 每轮由测试线程量墙钟，读数必须不长于它、贴近它，桶与百分位按规格重算后对照；b 清空等待进直方图；c 读数行与直方图一致且取走清零；d 百分位取整的合成用例。
 //   C8 暂存填充的代拷：a 代拷新票号时水位不越过还没拷完的旧票号、录制线程跳过被代拷的；b 与正在拷的录制线程抢同一笔只拷一次、等它拷完才返回；
 //      c 旁挂表复用前先代拷槽里没开始的；d 按票号等的老路径；e 两级回放关着就地拷；f 并发抢的压力（每笔恰好拷一次、返回时内容对）。
+//   C9 同一批两个排空目标：扣住 R2 时等 R1 的 A 必须返回，等 R2 的 B 必须继续等。
+//   C10 两轮真实条件等待：首轮加四个并发生产者，通知只发一次；下一轮单条发布仍能唤醒。
 //   C1b / C1c 同 C1，但录制线程用定时醒 + 按批叫（C1b 无清空噪声：积压只靠定时醒 / 过线 / 末尾清空取走）。
 // 任何一处卡住由看门狗在 TEST_TIMEOUT_S 秒后以退出码 3 收场（队列死锁不会让 CI 挂着）。
 // 带一个参数时只跑那一组（如 `dq_queue_test C6`），变异负控用它直奔被测的阶段。
@@ -105,6 +107,11 @@ static _Atomic int g_unexpected;                // 桩被调到没登记的调�
 static _Atomic int g_c5_entered, g_c5_waiters, g_c5_a_done, g_c5_remaining;
 static int c5_drainer_count(void);
 static _Thread_local int g_c5_role;
+static _Thread_local unsigned g_c9_role;
+static _Atomic unsigned g_c9_entered, g_c9_release, g_c9_waits[2], g_c9_done[2], g_c9_broadcasts;
+static _Atomic int g_c9_track;
+static _Atomic unsigned g_c10_waits, g_c10_signals, g_c10_parked;
+static _Atomic int g_c10_track, g_c10_hold;
 static int g_slow_ns;                           // 录制每条额外耗时（制造背压）；改它只在队列清空之后
 
 static uint64_t mix(uint64_t h, uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); h *= 0xff51afd7ed558ccdull; return h ^ (h >> 29); }
@@ -141,6 +148,10 @@ static VKAPI_ATTR void VKAPI_CALL rec_dispatch(VkCommandBuffer cb, uint32_t x, u
         while (!atomic_load(&g_c5_a_done)) sched_yield();
         // R2尚未完成，B不能退出；A已返回，所以真实在等者必须恰为1。
         atomic_store(&g_c5_remaining, c5_drainer_count());
+    } else if (z >= 0x5900u && z <= 0x5902u) {
+        const unsigned step = z - 0x5900u + 1;
+        atomic_store(&g_c9_entered, step);
+        while (atomic_load(&g_c9_release) < step) sched_yield();
     }
     rec_note(cb, 5, x, y, z, 0);
 }
@@ -156,12 +167,29 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice d, const c
 }
 
 // ---- 被测：队列本体（包含之后，vkCmd* / vkEndCommandBuffer 等名字走它的包装）----
-// 只观察真实条件等待的进入，不伪造返回或唤醒，也不读取被测计数作期望。
-static int c5_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu, const struct timespec *dl) {
+// 记录真实等待与通知。C10 允许真实等待已醒但尚未重新取得队列锁的调度顺序。
+static int test_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu, const struct timespec *dl) {
     if (g_c5_role) atomic_fetch_or(&g_c5_waiters, g_c5_role);
+    if (g_c9_role) atomic_fetch_add(&g_c9_waits[g_c9_role - 1], 1);
     return pthread_cond_timedwait(cond, mu, dl);
 }
-#define pthread_cond_timedwait c5_timedwait
+static int test_wait(pthread_cond_t *cond, pthread_mutex_t *mu) {
+    if (atomic_load(&g_c10_track) && atomic_load(&g_executed[0])) atomic_fetch_add(&g_c10_waits, 1);
+    const int rc = pthread_cond_wait(cond, mu);
+    if (rc == 0 && atomic_load(&g_c10_hold)) {
+        pthread_mutex_unlock(mu);
+        atomic_store(&g_c10_parked, 1);
+        while (atomic_load(&g_c10_hold)) sched_yield();
+        pthread_mutex_lock(mu);
+    }
+    return rc;
+}
+static int test_signal(pthread_cond_t *cond);
+static int test_broadcast(pthread_cond_t *cond);
+#define pthread_cond_timedwait test_timedwait
+#define pthread_cond_wait test_wait
+#define pthread_cond_signal test_signal
+#define pthread_cond_broadcast test_broadcast
 // C8 的钩子：录制线程认领一笔填充（状态 0 → 1）之后、开拷之前。记下它拷了哪一笔（按票号计数）；票号等于 g_c8_pause 时停在这里，
 // 直到用例放行——这时这一笔的状态是「录制线程正在拷」，录制线程后面的记录也都没做
 enum { C8_MAXT = 1 << 16 };
@@ -173,9 +201,30 @@ static void c8_rec_hook(uint64_t seq) {
     if (seq && seq == atomic_load(&g_c8_pause)) { atomic_store(&g_c8_paused, 1); while (!atomic_load(&g_c8_release)) sched_yield(); atomic_store(&g_c8_paused, 0); }
 }
 #define DQ_FILL_REC_HOOK(a) c8_rec_hook((a)->seq)
+#include "nvn_vk_pass_dep.h"
+// 夹具的合成命令缓冲未注册到写可见性表，等同后端 pd_slot 找不到该缓冲。
+static _Thread_local int g_pd_replay_dispatch;
+static void pd_note_cb(VkCommandBuffer cb, uint32_t writes) { (void)cb; (void)writes; }
 #include "nvn_vk_dq.inc"
 #undef pthread_cond_timedwait
-static int c5_drainer_count(void) { return atomic_load(&g_dq_draining); }
+#undef pthread_cond_wait
+#undef pthread_cond_signal
+#undef pthread_cond_broadcast
+static int test_signal(pthread_cond_t *cond) {
+    if (cond == &g_dq_cv && atomic_load(&g_c10_track)) atomic_fetch_add(&g_c10_signals, 1);
+    return pthread_cond_signal(cond);
+}
+static int test_broadcast(pthread_cond_t *cond) {
+    if (cond == &g_dq_dcv && atomic_load(&g_c9_track)) atomic_fetch_add(&g_c9_broadcasts, 1);
+    return pthread_cond_broadcast(cond);
+}
+static int c5_drainer_count(void) {
+    int count = 0;
+    pthread_mutex_lock(&g_dq_mu);
+    for (const struct dq_drain_waiter *p = g_dq_waiters; p; p = p->next) count++;
+    pthread_mutex_unlock(&g_dq_mu);
+    return count;
+}
 
 // ---- 检查计数 ----
 static int g_checks, g_bad;
@@ -678,6 +727,106 @@ static void run_fill_steal_phase(void) {
     printf("  %-38s 代拷 %d 笔、撞上录制线程正在拷 %d 次、录制线程已拷完 %d 次（共 %d 笔，每笔恰好拷一次）\n", "C8 暂存填充代拷", n1, n2, n0, C8F_N);
 }
 
+static int wait_unsigned(_Atomic unsigned *value, unsigned want, unsigned timeout_ms) {
+    const uint64_t deadline = now_ns() + (uint64_t)timeout_ms * 1000000ull;
+    while (atomic_load(value) < want) {
+        if (now_ns() >= deadline) return 0;
+        usleep(200);
+    }
+    return 1;
+}
+
+static void *c9_drain(void *arg) {
+    g_c9_role = *(const unsigned *)arg;
+    vkEndCommandBuffer(cb_of(g_c9_role));
+    atomic_store(&g_c9_done[g_c9_role - 1], 1);
+    return NULL;
+}
+
+static void run_same_batch_drainers(void) {
+    phase("C9 同批两个排空目标");
+    set_dq(1);
+    reset_sinks();
+    pthread_t a, b;
+    const unsigned a_role = 1, b_role = 2;
+
+    // While R0 is held, publish R1 and R2 so both appear in the next recorder batch.
+    vkCmdDispatch(cb_of(0), 1, 1, 0x5900u);
+    while (atomic_load(&g_c9_entered) < 1) sched_yield();
+    atomic_store(&g_c9_track, 1);
+    vkCmdDispatch(cb_of(0), 1, 1, 0x5901u);
+    pthread_create(&a, NULL, c9_drain, (void *)&a_role);
+    while (!atomic_load(&g_c9_waits[0])) sched_yield();
+    vkCmdDispatch(cb_of(0), 1, 1, 0x5902u);
+    pthread_create(&b, NULL, c9_drain, (void *)&b_role);
+    while (!atomic_load(&g_c9_waits[1])) sched_yield();
+
+    atomic_store(&g_c9_release, 1);
+    while (atomic_load(&g_c9_entered) < 2) sched_yield();
+    // The old recorder broadcasts after R0. Let those waiters settle again
+    // before R1 completes so the earlier broadcast cannot satisfy A by chance.
+    if (atomic_load(&g_c9_broadcasts)) {
+        while (atomic_load(&g_c9_waits[0]) < 2 || atomic_load(&g_c9_waits[1]) < 2) sched_yield();
+    }
+    atomic_store(&g_c9_release, 2);
+    while (atomic_load(&g_c9_entered) < 3) sched_yield();
+
+    const int a_returned = wait_unsigned(&g_c9_done[0], 1, 500);
+    const unsigned b_returned = atomic_load(&g_c9_done[1]);
+    CHECK(a_returned, "C9：R2 扣住时 A 等 R1 仍未返回");
+    CHECK(!b_returned && atomic_load(&g_executed[0]) == 2, "C9：R2 尚未执行完，B 已返回或执行数错");
+    printf("C9 R2 held: A=%d B=%u\n", a_returned, b_returned);
+    atomic_store(&g_c9_release, 3);
+    pthread_join(a, NULL);
+    pthread_join(b, NULL);
+    atomic_store(&g_c9_track, 0);
+    CHECK(g_cnt[0] == 3 && atomic_load(&g_c9_done[1]), "C9：放行 R2 后缺执行或完成通知");
+}
+
+static void run_sleep_signal_coalescing(void) {
+    phase("C10 同轮并发叫醒");
+    set_dq(1);
+    set_wait(0, 0, 0);
+    reset_sinks();
+    atomic_store(&g_c10_track, 1);
+    issue_draws(0, 1);   // 先让当前睡眠结束，等本阶段可观测的新一轮等待。
+    while (!atomic_load(&g_c10_waits) || !atomic_load(&g_executed[0])) sched_yield();
+    const unsigned round = atomic_load(&g_c10_waits);
+    const unsigned before = atomic_load(&g_c10_signals);
+    atomic_store(&g_c10_hold, 1);
+    issue_draws(0, 1);
+    while (!atomic_load(&g_c10_parked)) sched_yield();
+
+    enum { PRODUCERS = 4, RECORDS = 4 };
+    pthread_t threads[PRODUCERS];
+    prod_t work[PRODUCERS];
+    for (unsigned i = 0; i < PRODUCERS; i++) {
+        work[i] = (prod_t){.cb = i + 1, .seed = i + 1, .n = RECORDS, .only_dispatch = 1};
+        pthread_create(&threads[i], NULL, producer_main, &work[i]);
+    }
+    for (unsigned i = 0; i < PRODUCERS; i++) pthread_join(threads[i], NULL);
+
+    const unsigned signals = atomic_load(&g_c10_signals) - before;
+    CHECK(signals == 1, "C10：首轮 17 条发布实际 signal %u 次，期望 1", signals);
+    atomic_store(&g_c10_hold, 0);
+    while (atomic_load(&g_c10_waits) <= round) sched_yield();
+    issue_draws(0, 1);   // 不用 drain 唤醒，验证下一轮单条发布能单独走完。
+    const int rearmed = wait_executed(0, 3, 500) >= 0;
+    CHECK(rearmed, "C10：下一轮单条发布没有唤醒录制线程");
+    printf("C10 publications=17 signals=%u next-round=%d\n", signals, rearmed);
+    atomic_store(&g_c10_track, 0);
+    if (!rearmed) {
+        pthread_mutex_lock(&g_dq_mu);
+        pthread_cond_signal(&g_dq_cv);   // 负控失败后也解开，先让夹具退出。
+        pthread_mutex_unlock(&g_dq_mu);
+    }
+    vkEndCommandBuffer(cb_of(MAXCB - 1));
+    for (unsigned i = 0; i < PRODUCERS; i++) {
+        CHECK(g_cnt[i + 1] == RECORDS && g_hash[i + 1] == work[i].hash, "C10：生产者 %u 条数或序列哈希不符", i);
+    }
+    set_wait(200, 0, 0);
+}
+
 int main(int argc, char **argv) {
     const char *only = argc > 1 ? argv[1] : NULL;
 #define WANT(id) (!only || !strcmp(only, id))
@@ -700,6 +849,8 @@ int main(int argc, char **argv) {
     if (WANT("C7")) run_latency_phase();
     if (WANT("C1b")) { set_wait(0, 100, 4); run_seq_phase("C1b 多生产者序列（定时醒 + 按批叫，无清空噪声）", 4, 160000, 0, 0); set_wait(200, 0, 0); }
     if (WANT("C8")) run_fill_steal_phase();
+    if (WANT("C9")) run_same_batch_drainers();
+    if (WANT("C10")) run_sleep_signal_coalescing();
     if (WANT("C1c")) { set_wait(0, 0, 16); run_seq_phase("C1c 多生产者序列（只按批叫 + 清空噪声）", 4, 160000, 1, 0); set_wait(200, 0, 0); }
     CHECK(atomic_load(&g_red_logs) == 0, "队列自己报过 %d 次红", atomic_load(&g_red_logs));
     printf("dq_queue_test：%d 项检查，%d 项红（交给录制线程 %llu 条，直调 %llu 次）\n", g_checks, g_bad, (unsigned long long)nvn_vk_dbg_dq_recs(), (unsigned long long)g_dq_direct);

@@ -28,6 +28,8 @@
 #     M19 代拷完不置「拷完」                 → C8a（录制线程 / 再次代拷一直等「正在拷」，看门狗超时）
 #     M20 录制线程不认代拷、照拷             → C8a（被代拷的记录又拷一遍，把改过的来源带进暂存）
 #     M21 旁挂表复用槽前不先拷旧的那笔       → C8c（旧那笔被录制线程当成已代拷跳过，暂存没拷）
+#     M22 退回批末才通知                   → C9（R1 已完成却在等同批 R2）
+#     M23 同一轮等待反复通知                → C10（并发发布 17 条时发出 17 次 signal）
 set -euo pipefail
 ulimit -c 0 2> /dev/null || true   # 变异用例可能崩溃（M1 常见）：不留 core 文件
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -129,9 +131,10 @@ mutate M3 'while (g_dq_w + need - atomic_load_explicit(&g_dq_rd, memory_order_ac
 neg M3 '【红】(C[13] .*(条数不符|序列哈希不符|没登记)|C[13]：|超时)' 'C[13]' 1
 mutate M4 'h->op = OP_WRAP; h->size = (uint32_t)(dq_RING - off);' 'h->op = OP_WRAP; h->size = (uint32_t)(dq_RING - off - 16);   /* M4：跳过的长度写错 */'
 neg M4 '【红】(C1 .*(条数不符|序列哈希不符|没登记)|超时)' 'C1' 1
-mutate M5 'dq_run(h); r += h->size; atomic_store(&g_dq_rd, r); }' 'const uint32_t sz_ = h->size; r += sz_; atomic_store(&g_dq_rd, r); dq_run(h); }   /* M5：先报已读 */'
+mutate M5 $'            dq_run(h);\n            r += h->size;\n            atomic_store(&g_dq_rd, r);' \
+          $'            r += h->size;\n            atomic_store(&g_dq_rd, r);\n            dq_run(h);   /* M5：先报已读 */'
 neg M5 '【红】(C2：|C[13] .*条数不符)' 'C[123]'
-mutate M6 'atomic_fetch_sub(&g_dq_draining, 1);' 'atomic_store(&g_dq_draining, 0);   /* M6：先走的抹掉别人的「在等」标记 */'
+mutate M6 'dq_drain_remove_locked(&waiter);' 'dq_drain_remove_locked(&waiter); g_dq_waiters = NULL; dq_drain_publish_locked();   /* M6：先走的抹掉其他目标 */'
 neg M6 '【红】C5：(先到的清空已返回、后到的尚未完成|后到的清空等了)' 'C5'
 # ---- 录制线程等活的开关：五种变异，只跑 C6 那一组（每种直奔被测的阶段，不用等前面的阶段）
 anchor_wake='if (!wb || (w > rd && w - rd >= wb)) dq_wake();'
@@ -152,7 +155,7 @@ anchor_full='while (g_dq_w + need - atomic_load_explicit(&g_dq_rd, memory_order_
 mutate M13 "$anchor_full" 'while (g_dq_w + need - atomic_load_explicit(&g_dq_rd, memory_order_acquire) > dq_RING) { sched_yield(); }   /* M13：环满不叫醒 */'
 neg M13 '【红】超时' 'C6' 1 C6
 mutate M14 '__atomic_fetch_add(&g_dq_drains, 1, __ATOMIC_RELAXED); dq_wake();' '__atomic_fetch_add(&g_dq_drains, 1, __ATOMIC_RELAXED);   /* M14：清空不叫醒 */' \
-           'while (atomic_load_explicit(&g_dq_rd, memory_order_acquire) < w) { pthread_cond_signal(&g_dq_cv);' 'while (atomic_load_explicit(&g_dq_rd, memory_order_acquire) < w) {   /* M14：等待圈里也不叫 */'
+           $'while (atomic_load(&g_dq_rd) < w) {\n        dq_wake_locked();' 'while (atomic_load(&g_dq_rd) < w) {   /* M14：等待圈里也不叫 */'
 neg M14 '【红】超时' 'C6' 1 C6
 mutate M15 'dq_hist_add(g_dq_hd, &g_dq_hd_max, ns);' '/* M15：清空等待不进直方图 */'
 neg M15 '【红】C7b：' 'C7' 0 C7
@@ -171,4 +174,8 @@ mutate M20 'if (atomic_compare_exchange_strong_explicit(w, &e, FILL_W(a->seq, FI
 neg M20 '【红】C8a：' 'C8' 0 C8
 mutate M21 'if ((ow >> 2) && (ow & 3) != FILL_DONE) dq_fill_take(ow >> 2);' '(void)ow;   /* M21：复用槽不先拷旧的 */'
 neg M21 '【红】C8c：' 'C8' 0 C8
-echo "两级回放队列宿主用例：正控全绿，二十一种变异都红在预期处"
+mutate M22 'dq_notify_drainers(r);' 'if (r == pub) dq_notify_drainers(r);   /* M22：批末才通知 */'
+neg M22 '【红】C9：R2 扣住时 A' 'C9' 0 C9
+mutate M23 'if (!atomic_load(&g_dq_sleeping) || g_dq_wake_sent) return;' 'if (!atomic_load(&g_dq_sleeping)) return;   /* M23：同一轮反复通知 */'
+neg M23 '【红】C10：首轮 17 条发布实际 signal 17 次' 'C10' 0 C10
+echo "两级回放队列宿主用例：正控全绿，二十三种变异都红在预期处"
