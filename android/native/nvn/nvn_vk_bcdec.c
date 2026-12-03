@@ -345,7 +345,6 @@ cleanup:
 
 void nvn_vk_bcdec_rec_free(struct s2a_vk_device *d, struct nvn_vk_bcdec_rec *rec) {
     if (!rec) return;
-    if (rec->pool) vkDestroyDescriptorPool(d->device, rec->pool, NULL);   // 连带释放其中的描述符集
     if (rec->out_view) vkDestroyImageView(d->device, rec->out_view, NULL);
     if (rec->in_view) vkDestroyImageView(d->device, rec->in_view, NULL);
     if (rec->in) vkDestroyImage(d->device, rec->in, NULL);
@@ -353,9 +352,9 @@ void nvn_vk_bcdec_rec_free(struct s2a_vk_device *d, struct nvn_vk_bcdec_rec *rec
     memset(rec, 0, sizeof *rec);
 }
 
-// 描述符池每次一个：段完成前集不能回收，模块共用的 8 个集的池会被同一段里的多次拷贝用光。
+VkDescriptorSetLayout nvn_vk_bcdec_layout(const struct nvn_vk_bcdec *bc) { return bc->dsl; }
 int nvn_vk_bcdec_prepare(struct nvn_vk_bcdec *bc, struct s2a_vk_device *d, VkImage dst, uint32_t nvn_format,
-                         uint32_t w, uint32_t h, uint32_t mip, uint32_t layer, struct nvn_vk_bcdec_rec *rec, char *why, size_t why_size) {
+                         uint32_t w, uint32_t h, VkDescriptorSet set, struct nvn_vk_bcdec_rec *rec, char *why, size_t why_size) {
     memset(rec, 0, sizeof *rec);
     VkFormat view_fmt; const char *family; int bb;
     if (!bc || !nvn_vk_bcdec_route(nvn_format, &view_fmt, NULL, NULL, &family, &bb)) {
@@ -383,15 +382,9 @@ int nvn_vk_bcdec_prepare(struct nvn_vk_bcdec *bc, struct s2a_vk_device *d, VkIma
     if (vkCreateImageView(d->device, &vci, NULL, &rec->in_view) != VK_SUCCESS) goto fail;
     VkImageViewCreateInfo ovci = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
     ovci.image = dst; ovci.viewType = VK_IMAGE_VIEW_TYPE_2D; ovci.format = view_fmt;
-    ovci.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, layer, 1};
+    ovci.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     if (vkCreateImageView(d->device, &ovci, NULL, &rec->out_view) != VK_SUCCESS) goto fail;
-    VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1 }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 } };
-    VkDescriptorPoolCreateInfo dpi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    dpi.maxSets = 1; dpi.poolSizeCount = 2; dpi.pPoolSizes = ps;
-    if (vkCreateDescriptorPool(d->device, &dpi, NULL, &rec->pool) != VK_SUCCESS) goto fail;
-    VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-    dai.descriptorPool = rec->pool; dai.descriptorSetCount = 1; dai.pSetLayouts = &bc->dsl;
-    if (vkAllocateDescriptorSets(d->device, &dai, &rec->ds) != VK_SUCCESS) goto fail;
+    rec->ds = set;
     VkDescriptorImageInfo oi = { VK_NULL_HANDLE, rec->out_view, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo ii = { VK_NULL_HANDLE, rec->in_view, VK_IMAGE_LAYOUT_GENERAL };
     VkWriteDescriptorSet wr[2] = {0};

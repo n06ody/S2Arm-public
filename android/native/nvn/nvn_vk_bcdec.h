@@ -34,14 +34,14 @@ int nvn_vk_bcdec_decode(struct nvn_vk_bcdec *bc, struct s2a_vk_device *d,
                         char *why, size_t why_size);
 
 // BC 贴图的段内解码（#697 缓冲 → BC 起用，CPU 字节 → BC 也走这条）：解码排进调用方的命令段，和段里前后的命令按 GPU 顺序生效，
-// 不单独提交、不等 fence。这里只建资源（输入图、视图、描述符集，挑好管线），**不录命令**：
+// 不单独提交、不等 fence。这里只建输入图和视图，写入调用方提供的段内描述符集，**不录命令**：
 // 命令由调用方用自己的 vkCmd* 录（后端开两级回放时 vkCmd* 走包装进录制线程，模块里直接调会和段里其它命令乱序）。
 // 输入图 8 字节块用 RG32_UINT、16 字节块用 RGBA32_UINT（一个纹素一块；S3TC / RGTC 的 8 字节块着色器只读 .xy）。
-// 调用方要录的：in 从 UNDEFINED 转 TRANSFER_DST → 源（16 字节对齐的紧凑块）CopyBufferToImage 到 in（bw×bh）→ in 转 GENERAL
-// → dst 子资源 UNDEFINED 转 GENERAL → 绑 pipe / ds（布局 pl）→ 推 {w, h} 8 字节 → Dispatch((w+7)/8, (h+7)/8, 1)。
+// 首笔从 UNDEFINED 开始，后续在同一段借用图和已写好的组。重用前须等原输入的计算读取和原输出的拷贝读取。
+VkDescriptorSetLayout nvn_vk_bcdec_layout(const struct nvn_vk_bcdec *bc);
 // 资源要等段执行完才能 nvn_vk_bcdec_rec_free；返回非 0 时 rec 已清空。
-struct nvn_vk_bcdec_rec { VkImage in; VkDeviceMemory in_mem; VkImageView in_view, out_view; VkDescriptorPool pool;
+struct nvn_vk_bcdec_rec { VkImage in; VkDeviceMemory in_mem; VkImageView in_view, out_view;
                           VkDescriptorSet ds; VkPipeline pipe; VkPipelineLayout pl; uint32_t bw, bh; };
 int nvn_vk_bcdec_prepare(struct nvn_vk_bcdec *bc, struct s2a_vk_device *d, VkImage dst, uint32_t nvn_format,
-                         uint32_t w, uint32_t h, uint32_t mip, uint32_t layer, struct nvn_vk_bcdec_rec *rec, char *why, size_t why_size);
+                         uint32_t w, uint32_t h, VkDescriptorSet set, struct nvn_vk_bcdec_rec *rec, char *why, size_t why_size);
 void nvn_vk_bcdec_rec_free(struct s2a_vk_device *d, struct nvn_vk_bcdec_rec *rec);

@@ -23,14 +23,20 @@ cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-p
     -Wl,--wrap=vkGetDeviceProcAddr -Wl,--wrap=vkAllocateMemory -lvulkan -lpthread -lm -o "$out/test"
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
-set +e
-S2A_VK_BC_DECODE=force timeout 180 "$out/test" "$out" 2>&1 | tee "$out/run.log"
-rc=${PIPESTATUS[0]}
-set -e
-if [ "$rc" -ne 0 ] || ! grep -q '^device: llvmpipe' "$out/run.log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/run.log"; then
-    echo "【红】3D BC 解码夹具 rc=$rc" >&2
-    exit 1
-fi
+for dq in 0 1; do
+    log="$out/dq$dq.log"
+    command=(env -u S2A_TEST_NVK_DQ)
+    if [ "$dq" = 1 ]; then command=(env S2A_TEST_NVK_DQ=1); fi
+    rc=0
+    S2A_VK_BC_DECODE=force "${command[@]}" timeout 180 "$out/test" "$out" > "$log" 2>&1 || rc=$?
+    cat "$log"
+    if [ "$rc" -ne 0 ] || ! grep -q '^device: llvmpipe' "$log" ||
+       ! grep -qx 'BC3D formats=16/16 failures=0' "$log" ||
+       grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then
+        echo "【红】3D BC 解码夹具 DQ=$dq rc=$rc" >&2
+        exit 1
+    fi
+done
 
 # 采样故意换成同一 mip 的下一片。命令合法，压缩影子仍匹配，只有纹素断言应报红。
 mkdir -p "$out/wrong-slice"
