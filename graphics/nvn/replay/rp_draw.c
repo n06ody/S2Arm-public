@@ -2291,36 +2291,30 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
         if (!rp_buf_resolve(c, di->ibuf, (uint64_t)count * isz, &a.ibuf, &a.ioff)) { skip("index_buffer_unresolved", rec); return; }
         a.itype = (uint32_t)di->itype; a.base_vertex = di->base_vertex; index_bytes = (uint64_t)count * isz;
     } else a.first = (uint32_t)dr->first;
-    if (ind || g_hz_mask) {
-        // 要拷的阶段：用驱动段、编译器没证明不读 c0 + 0x644
-        const uint8_t need = base_instance_stages;
-        const int hz = hz_on() && rec && rec == rp_draw_stream && !mdi_n;
-        if (hz) {
-            g_hz_mask |= need;
-            // 通道还没开（这一笔会开它）：开之前前瞻一遍，本通道里后面的间接绘制一起拷
-            int built = 0;
-            if (rp_pass_is_open && !rp_pass_is_open() && g_hz_mask) { hz_build(c, rec, g_hz_mask); built = 1; }
-            if (need) {
-                struct hz_ent *e = hz_take(c, rec, ind, di != NULL, a.ind, a.ind_off, need);
-                if (!e && !built) {   // 表里没有（前瞻停在前面 / 作废了 / 阶段不够）：收通道，从这一笔重新前瞻；刚建过还没有就走下面的逐笔拷
-                    if (!rp_pass_is_open || rp_pass_is_open()) rp_perf_add(RP_PERF_BINST_CUT, 1);
-                    rp_pass_flush(c); hz_build(c, rec, g_hz_mask);
-                    e = hz_take(c, rec, ind, di != NULL, a.ind, a.ind_off, need);
-                    if (e) rp_perf_add(RP_PERF_BINST_ONE, 1);
-                } else if (e) rp_perf_add(RP_PERF_BINST_HZ, 1);
-                if (e) for (int st = 0; st < RP_PROG_STAGES; st++) if (need >> st & 1) {
-                    g_ind_drv[st] = e->sl[st];
-                    // 只初始化本笔实绑的切片，避开已预留给 GPU 拷贝的 firstInstance。
-                    uint8_t *cpu = g_ind_drv[st].cpu;
-                    const size_t tail = DRV0_BASE_INSTANCE + sizeof(uint32_t);
-                    const uint64_t t = g_btm ? dt_now() : 0;
-                    memset(cpu, 0, DRV0_BASE_INSTANCE);
-                    memset(cpu + tail, 0, DRV0_BYTES - tail);
-                    if (t) g_bt[7] += dt_now() - t;
-                    fill_graphics_drv(&g_ind_drv[st], st);
-                    g_ind_drv_ok[st] = 1; g_lb[st].ok = 0;
-                }
-            }
+    const uint8_t need = base_instance_stages;
+    if (need && hz_on() && rec && rec == rp_draw_stream && !mdi_n) {
+        // 只在当前间接绘制需要 firstInstance 时建表；批内仍按历史阶段并集预留。
+        g_hz_mask |= need;
+        const int built = rp_pass_is_open && !rp_pass_is_open();
+        if (built) hz_build(c, rec, g_hz_mask);
+        struct hz_ent *e = hz_take(c, rec, ind, di != NULL, a.ind, a.ind_off, need);
+        if (!e && !built) {   // 表里没有（前瞻停在前面 / 作废了 / 阶段不够）：收通道，从这一笔重新前瞻；刚建过还没有就走下面的逐笔拷
+            if (!rp_pass_is_open || rp_pass_is_open()) rp_perf_add(RP_PERF_BINST_CUT, 1);
+            rp_pass_flush(c); hz_build(c, rec, g_hz_mask);
+            e = hz_take(c, rec, ind, di != NULL, a.ind, a.ind_off, need);
+            if (e) rp_perf_add(RP_PERF_BINST_ONE, 1);
+        } else if (e) rp_perf_add(RP_PERF_BINST_HZ, 1);
+        if (e) for (int st = 0; st < RP_PROG_STAGES; st++) if (need >> st & 1) {
+            g_ind_drv[st] = e->sl[st];
+            // 只初始化本笔实绑的切片，避开已预留给 GPU 拷贝的 firstInstance。
+            uint8_t *cpu = g_ind_drv[st].cpu;
+            const size_t tail = DRV0_BASE_INSTANCE + sizeof(uint32_t);
+            const uint64_t t = g_btm ? dt_now() : 0;
+            memset(cpu, 0, DRV0_BASE_INSTANCE);
+            memset(cpu + tail, 0, DRV0_BYTES - tail);
+            if (t) g_bt[7] += dt_now() - t;
+            fill_graphics_drv(&g_ind_drv[st], st);
+            g_ind_drv_ok[st] = 1; g_lb[st].ok = 0;
         }
     }
     if (ind) {

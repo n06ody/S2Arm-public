@@ -7571,9 +7571,51 @@ static void t_draw_ind_binst(void) {
         const uint8_t need = (uint8_t)(3u & ~cases[k].unread);
         if (!binst_slices_ok(3, need, ro, md, cases[k].what)) CHECK(0);
     }
+    // 第一段学到 VS/FS 都要 firstInstance。第二段重放相同的间接记录，
+    // 两阶段已证明不读：仍要发出绘制，不能凭历史掩码扫描或提交 GPU 拷贝。
+    {
+        g_flag_binst_hoist = 2;
+        rp_draw_reset();
+        g_arena_used = 0;
+        stream s = {0};
+        mdi_prelude(&s, &rtt);
+        p_draw_idx *di = put(&s, OP_DRAW_IDX, sizeof *di);
+        di->prim = 4; di->itype = 1; di->instances = 1;
+        di->ibuf = base + 3 * PG; di->ind = ind;
+        end(&s);
+        g_fprog.binst_unread = 0;
+        const int calls = g_ncopyv;
+        submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_ncopyv == calls + 1);
+
+        uint64_t perf[RP_PERF_N];
+        rp_perf_take(perf);
+        const int draws = g_gdraws, batches = g_ncopyv, copies = g_ncopy4;
+        g_fprog.binst_unread = 3;
+        submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        rp_perf_take(perf);
+        printf("unread firstInstance: draws=%d scans=%llu batches=%d copies=%d\n",
+               g_gdraws - draws, (unsigned long long)perf[RP_PERF_BINST_SCAN], g_ncopyv - batches, g_ncopy4 - copies);
+        CHECK(g_gdraws == draws + 1 && perf[RP_PERF_BINST_SCAN] == 0);
+        CHECK(g_ncopyv == batches && g_ncopy4 == copies);
+
+        // 首个预留切片分配失败，仍应逐阶段从本笔记录拷到实际绑定的切片。
+        g_fprog.binst_unread = 0;
+        fail_driver_allocation = 1;
+        g_dd_on = 1;
+        g_ndd = g_nc4 = 0;
+        g_barrier_bits = 0;
+        const int singles = g_ncopy1, before_oom = g_ncopyv;
+        submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        g_dd_on = 0;
+        const uint32_t order = NVN_BARRIER_ORDER_INDIRECT_DATA_BIT | NVN_BARRIER_INVALIDATE_SHADER_BIT;
+        CHECK(!fail_driver_allocation && g_ncopy1 == singles + 2 && g_ncopyv == before_oom);
+        CHECK((g_barrier_bits & order) == order);
+        CHECK(binst_slices_ok(1, 3, (uint64_t[]){4 * PG}, (int[]){0}, "driver allocation fallback"));
+    }
     // 批量拷的边界（开关缺省）：每段 3 笔间接绘制的记录 i 在 ind + 20 i，两阶段都要拷
     static const struct { int kind, passes, copies, calls; int min_draw[3]; const char *what; } edge[] = {
-        { 0, 1, 6, 1, {0, 0, 0}, "a direct draw opens the pass: the indirect draws after it are hoisted with it, no cut" },
+        { 0, 2, 6, 1, {1, 1, 1}, "a direct draw opens the pass: first indirect use cuts once and batches all three records" },
         { 1, 2, 6, 2, {0, 0, 2}, "UPDATE_UB writes between draw 1 and 2: the scan stops there, draw 2 cuts and copies after the write" },
         { 2, 2, 10, 2, {0, 1, 1}, "a main-stream mirror write while draw 0 records: the hoisted table is dropped, draw 1 cuts and copies draws 1-2 again" },
     };
@@ -7582,7 +7624,7 @@ static void t_draw_ind_binst(void) {
         g_fprog.binst_unread = 0; g_arena_used = 0;
         int c0 = g_ncopy4, p0 = g_npd, d0 = g_gdraws, v0 = g_ncopyv; g_nc4 = g_ndd = 0; g_dd_on = 1; g_hz_bump_at = edge[k].kind == 2 ? 0 : -1;
         stream s = {0}; mdi_prelude(&s, &rtt);
-        if (edge[k].kind == 0) {   // 新会话先学阶段掩码（一段里一笔要拷的间接绘制），再让一笔普通绘制开通道：它开之前前瞻
+        if (edge[k].kind == 0) {   // 新会话先学阶段掩码（一段里一笔要拷的间接绘制），再由普通绘制开通道；随后首次需要时收通道
             stream l = {0}; mdi_prelude(&l, &rtt); p_draw_idx *li = put(&l, OP_DRAW_IDX, sizeof *li); li->prim = 4; li->itype = 1; li->instances = 1; li->ibuf = base + 3 * PG; li->ind = ind; end(&l);
             submit1(&l); fake_complete(NVN_GPU_DONE_OK);
             c0 = g_ncopy4; p0 = g_npd; d0 = g_gdraws; v0 = g_ncopyv; g_nc4 = g_ndd = 0;
