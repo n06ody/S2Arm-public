@@ -95,23 +95,23 @@ int main(int argc, char **argv) {
     CHECK(page != MAP_FAILED);
     nvn_dirty_add_range((const void *)page, len);
 
-    char line[1024], small[64];
+    struct nvn_lf_sample readings[NVN_LF_NUM];
     g_nvn_diag = NVN_DIAG_GPUTIME;
     nvn_longframe_open();
     CHECK(!nvn_longframe_on());
     write_paths(page, len);
-    CHECK(!nvn_vk_diag_longframe_json(line, sizeof line) && !begins && !counters && faults == 1);
+    CHECK(!nvn_vk_diag_longframe_take(readings) && !begins && !counters && faults == 1);
     nvn_longframe_close();
 
     g_nvn_diag = negative ? NVN_DIAG_GPUTIME : NVN_DIAG_LONGFRAME;
     nvn_longframe_open();
     write_paths(page, len);
     CHECK(faults == 2);
-    CHECK(nvn_vk_diag_longframe_json(line, sizeof line) > 0);
-    CHECK(strstr(line, "\"mp_fault\":{\"n\":1,") && fault_counter == 1);
-    CHECK(strstr(line, "\"mp_proactive\":{\"n\":1,") && strstr(line, "\"mp_rearm\":{\"n\":2,"));
+    CHECK(nvn_vk_diag_longframe_take(readings) == NVN_LF_NUM);
+    CHECK(readings[NVN_LF_MP_FAULT].n == 1 && fault_counter == 1);
+    CHECK(readings[NVN_LF_MP_PROACTIVE].n == 1 && readings[NVN_LF_MP_REARM].n == 2);
     CHECK(begins == 3 && ends == 3);   // 缺页不在信号上下文调用任何 ATrace
-    CHECK(!nvn_vk_diag_longframe_json(line, sizeof line));
+    CHECK(!nvn_vk_diag_longframe_take(readings));
 
     first_use();
     uint8_t key[16] = {1}, different[16] = {2};
@@ -124,19 +124,17 @@ int main(int argc, char **argv) {
     nvn_longframe_note(NVN_LF_CACHE_MISS, 23, 0);
     nvn_longframe_note(NVN_LF_IDENTITY_DRIFT, 47, 1);
     const unsigned before = counters;
-    CHECK(!nvn_vk_diag_longframe_json(small, sizeof small) && counters == before);
-    const size_t bytes = nvn_vk_diag_longframe_json(line, sizeof line);
-    CHECK(bytes && bytes == strlen(line) && counters == before + NVN_LF_NUM);
-    CHECK(strstr(line, "\"fu_late\":{\"n\":1,\"ns\":0,\"failed\":1}"));
-    CHECK(strstr(line, "\"fu_stuck\":{\"n\":1,\"ns\":0,\"failed\":1}"));
-    CHECK(strstr(line, "\"fu_budget\":{\"n\":1,\"ns\":123,\"failed\":0}"));
-    CHECK(strstr(line, "\"cache_miss\":{\"n\":1,\"ns\":23,\"failed\":0}"));
-    CHECK(strstr(line, "\"identity_drift\":{\"n\":1,\"ns\":47,\"failed\":1}"));
-    CHECK(!nvn_vk_diag_longframe_json(line, sizeof line) && begins == ends);
+    CHECK(nvn_vk_diag_longframe_take(readings) == NVN_LF_NUM && counters == before + NVN_LF_NUM);
+    CHECK(readings[NVN_LF_FU_LATE].n == 1 && readings[NVN_LF_FU_LATE].failed == 1);
+    CHECK(readings[NVN_LF_FU_STUCK].n == 1 && readings[NVN_LF_FU_STUCK].failed == 1);
+    CHECK(readings[NVN_LF_FU_BUDGET].n == 1 && readings[NVN_LF_FU_BUDGET].ns == 123);
+    CHECK(readings[NVN_LF_CACHE_MISS].n == 1 && readings[NVN_LF_CACHE_MISS].ns == 23);
+    CHECK(readings[NVN_LF_IDENTITY_DRIFT].n == 1 && readings[NVN_LF_IDENTITY_DRIFT].failed == 1);
+    CHECK(!nvn_vk_diag_longframe_take(readings) && begins == ends);
     nvn_longframe_close();
     nvn_longframe_open();
     CHECK(nvn_longframe_identity(3, key, b) == NVN_LF_CACHE_MISS);
-    CHECK(!nvn_vk_diag_longframe_json(line, sizeof line) && nvn_longframe_on());
+    CHECK(!nvn_vk_diag_longframe_take(readings) && nvn_longframe_on());
     nvn_longframe_close();
 
     nvn_dirty_remove_range((const void *)page);

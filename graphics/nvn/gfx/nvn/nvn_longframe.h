@@ -9,6 +9,10 @@ enum nvn_lf_event {
     NVN_LF_MP_FAULT, NVN_LF_MP_PROACTIVE, NVN_LF_MP_REARM,
     NVN_LF_CACHE_MISS, NVN_LF_IDENTITY_DRIFT, NVN_LF_IDENTITY_UNKNOWN, NVN_LF_NUM,
 };
+struct nvn_lf_sample {
+    const char *event;
+    uint64_t n, ns, failed;
+};
 #if (defined(__ANDROID__) && defined(S2A_ANDROID_DEBUG_ENV)) || defined(S2A_LONGFRAME_TEST)
 #define NVN_LONGFRAME_DIAG 1
 #include <stdatomic.h>
@@ -30,7 +34,7 @@ void nvn_longframe_end(int traced);
 void nvn_longframe_note(enum nvn_lf_event, uint64_t ns, int failed);
 enum nvn_lf_event nvn_longframe_identity(uint32_t stages, const uint8_t *stage_keys,
                                          const uint8_t identity[32]);
-size_t nvn_vk_diag_longframe_json(char *out, size_t cap);
+unsigned nvn_vk_diag_longframe_take(struct nvn_lf_sample out[NVN_LF_NUM]);
 #else
 #define NVN_LONGFRAME_DIAG 0
 #endif

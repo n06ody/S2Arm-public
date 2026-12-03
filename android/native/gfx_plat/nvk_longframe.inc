@@ -104,8 +104,8 @@ enum nvn_lf_event nvn_longframe_identity(uint32_t stages, const uint8_t *stage_k
     return NVN_LF_IDENTITY_UNKNOWN;
 }
 
-size_t nvn_vk_diag_longframe_json(char *out, size_t cap) {
-    if (!nvn_longframe_on() || !out || cap < 3) return 0;
+unsigned nvn_vk_diag_longframe_take(struct nvn_lf_sample out[NVN_LF_NUM]) {
+    if (!nvn_longframe_on()) return 0;
     pthread_mutex_lock(&g_lf_report_mu);
     struct lf_cost snapshot[NVN_LF_NUM];
     int any = 0;
@@ -113,32 +113,15 @@ size_t nvn_vk_diag_longframe_json(char *out, size_t cap) {
         snapshot[i].n = atomic_load_explicit(&g_lf_cost[i].n, memory_order_acquire);
         snapshot[i].ns = atomic_load_explicit(&g_lf_cost[i].ns, memory_order_relaxed);
         snapshot[i].failed = atomic_load_explicit(&g_lf_cost[i].failed, memory_order_relaxed);
-        any |= snapshot[i].n != g_lf_reported[i].n || snapshot[i].ns != g_lf_reported[i].ns ||
-               snapshot[i].failed != g_lf_reported[i].failed;
+        out[i] = (struct nvn_lf_sample){
+            g_lf_fields[i], snapshot[i].n - g_lf_reported[i].n,
+            snapshot[i].ns - g_lf_reported[i].ns, snapshot[i].failed - g_lf_reported[i].failed,
+        };
+        any |= out[i].n || out[i].ns || out[i].failed;
     }
-    size_t used = 0;
-    if (any) {
-        out[used++] = '{';
-        for (unsigned i = 0; i < NVN_LF_NUM; i++) {
-            int n = snprintf(out + used, cap - used, "%s\"%s\":{\"n\":%llu,\"ns\":%llu,\"failed\":%llu}",
-                             i ? "," : "", g_lf_fields[i],
-                             (unsigned long long)(snapshot[i].n - g_lf_reported[i].n),
-                             (unsigned long long)(snapshot[i].ns - g_lf_reported[i].ns),
-                             (unsigned long long)(snapshot[i].failed - g_lf_reported[i].failed));
-            if (n < 0 || (size_t)n >= cap - used - 2) {
-                used = 0;
-                break;
-            }
-            used += (size_t)n;
-        }
-        if (used) {
-            out[used++] = '}';
-            out[used] = 0;
-            memcpy(g_lf_reported, snapshot, sizeof snapshot);
-        }
-    }
+    if (any) memcpy(g_lf_reported, snapshot, sizeof snapshot);
     pthread_mutex_unlock(&g_lf_report_mu);
-    if (used && ATrace_isEnabled())
+    if (any && ATrace_isEnabled())
         for (unsigned i = 0; i < NVN_LF_NUM; i++) ATrace_setCounter(g_lf_trace_count[i], (int64_t)snapshot[i].n);
-    return used;
+    return any ? NVN_LF_NUM : 0;
 }

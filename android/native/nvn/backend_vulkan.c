@@ -1006,7 +1006,7 @@ void nvn_gpu_seg_cost_take(uint64_t out[SEGC_DIAG_FIRST]);
 void nvn_gpu_seg_cost_take(uint64_t out[SEGC_DIAG_FIRST]) {
     for (int i = 0; i < SEGC_DIAG_FIRST; i++) out[i] = __atomic_exchange_n(&g_segc[i], 0, __ATOMIC_RELAXED);
 }
-// 弱链接[androiddraw]：nvn_vk_diag_longframe_json
+// 弱链接[androiddraw]：nvn_vk_diag_longframe_take
 #include "backend_vulkan_diag.inc"
 static uint64_t now_ns(void);
 static int seg_take_cmd(VkCommandPool *pool, VkCommandBuffer *cb, VkCommandBuffer *init_cb) {

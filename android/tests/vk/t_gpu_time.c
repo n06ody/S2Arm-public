@@ -23,6 +23,7 @@
 #include "nvn_plat.h"
 #include "vk_device.h"
 #include "rp_gpu_time.h"
+#include "nvn_diag.h"
 
 extern void __real_vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice, uint32_t *, VkQueueFamilyProperties *);
 enum { W = 256, H = 256, FRAMES = 4, SEGS = 2, FIRST_FRAME = 100 };
@@ -77,18 +78,32 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_gpu_time")) return g_flag_off ? 0 : dflt;
     if (!strcmp(name, "nvk_diag")) {
         if (g_debug_ts) return 1 << 2; // GPUTIME
-        if (g_sync_diag) return 1 << 0; // SYNC
+        if (g_sync_diag) return NVN_DIAG_SYNC | NVN_DIAG_LAND;
         return g_legacy_mode ? 1 << 1 : 0; // LAND alone must leave GPUTIME off.
     }
     if (!strcmp(name, "nvk_dq")) return g_dq_on;
     return dflt;
 }
-static char diag_window[4096];
+static unsigned long long diag_id;
+static unsigned diag_oversize, diag_mismatch, diag_sync_n, diag_land_n;
+static int diag_joined;
 extern void nvn_vk_diag_report_window(void) __attribute__((weak));
 void nvn_plat_log(int level, const char *cls, const char *text) {
     (void)level;
     if (cls && text && strstr(text, "GPU 时间")) printf("[%s] %s\n", cls, text);
-    if (cls && text && !strcmp(cls, "diag")) snprintf(diag_window, sizeof diag_window, "%s", text);
+    if (cls && text && !strncmp(cls, "diag_v1_", 8)) {
+        unsigned long long id = 0;
+        diag_oversize += strlen(text) + strlen(cls) + 64 > 800;
+        const int decoded = sscanf(text, "{\"v\":1,\"win_id\":%llu,", &id);
+        if (!strcmp(cls, "diag_v1_core")) diag_id = id;
+        diag_mismatch += decoded != 1 || !id || id != diag_id || level == NVN_PLAT_LOG_RED;
+        if (!strcmp(cls, "diag_v1_land")) diag_land_n++;
+        if (!strcmp(cls, "diag_v1_sync")) {
+            diag_sync_n++;
+            if (strstr(text, "\"fence\":2,\"commit_n\":1,\"guest_n\":1,")) diag_joined = 1;
+        }
+        printf("gpu-time %s %s\n", cls, text);
+    }
 }
 
 #define REQUIRE(cond) do { \
@@ -216,12 +231,10 @@ int main(int argc, char **argv) {
     nvn_gpu_shader_release(fs);
     if (nvn_vk_diag_report_window) nvn_vk_diag_report_window();
     if (g_sync_diag) {
-        printf("gpu-time SYNC window %s\n", diag_window[0] ? diag_window : "missing");
-        REQUIRE(strstr(diag_window, "\"v\":1") && strstr(diag_window, "\"sync\":"));
-        const char *joined = strstr(diag_window, "\"fence\":2,\"commit_n\":1,\"guest_n\":1,");
-        REQUIRE(joined != NULL);
+        REQUIRE(diag_oversize == 0 && "diagnostic payload fits 800 bytes");
+        REQUIRE(!diag_mismatch && diag_id && diag_sync_n == 8 && diag_land_n == 1 && diag_joined);
     } else if (!g_debug_ts && !g_legacy_mode) {
-        REQUIRE(!diag_window[0]);
+        REQUIRE(!diag_id);
     }
     GPU(nvn_gpu_close(5000000000ull, &err));
     s2a_vk_device_destroy(&dev, 1);

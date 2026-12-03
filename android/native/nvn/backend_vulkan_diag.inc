@@ -5,7 +5,9 @@
 #include <android/trace.h>
 #endif
 
-enum { DIAG_FENCES = 8 };
+#include "nvn_longframe.h"
+
+enum { DIAG_FENCES = 8, DIAG_LINE_CAP = 720 };
 
 struct diag_fence_sample {
     uint64_t fence, commit_begin_ns, commit_ns, guest_begin_ns, guest_ns, published_ns;
@@ -24,7 +26,35 @@ static struct {
     struct diag_land_cost land;
 } g_diag_win;
 struct nvn_gpu_diag_hooks nvn_vk_diag_hooks;
-extern size_t nvn_vk_diag_longframe_json(char *, size_t) __attribute__((weak));
+extern unsigned nvn_vk_diag_longframe_take(struct nvn_lf_sample out[NVN_LF_NUM]) __attribute__((weak));
+
+// Serialize window emission across present and close. IDs are process-wide.
+static pthread_mutex_t g_diag_report_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_diag_win_id;
+struct diag_window_key { uint64_t id; int final; };
+
+static void diag_emit(const char *kind, struct diag_window_key window, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+static void diag_emit(const char *kind, struct diag_window_key window, const char *fmt, ...) {
+    char line[DIAG_LINE_CAP];
+    const int head = snprintf(line, sizeof line, "{\"v\":1,\"win_id\":%llu,\"final\":%d,",
+                              (unsigned long long)window.id, window.final);
+    const size_t cap = sizeof line - (size_t)head;
+    va_list args;
+    va_start(args, fmt);
+    const int body = vsnprintf(line + head, cap, fmt, args);
+    va_end(args);
+    if (body < 0 || (size_t)body >= cap - 1) {
+        char error[128];
+        snprintf(error, sizeof error, "{\"v\":1,\"win_id\":%llu,\"final\":%d,\"kind\":\"%s\"}",
+                 (unsigned long long)window.id, window.final, kind);
+        nvn_plat_log(NVN_PLAT_LOG_RED, "diag_v1_oversize", error);
+        return;
+    }
+    line[head + body] = '}';
+    line[head + body + 1] = '\0';
+    nvn_plat_log(NVN_PLAT_LOG_INFO, kind, line);
+}
 
 static void diag_land_span(nvn_gpu_cmd cmd, unsigned sources, uint64_t bytes) {
     unsigned bucket = DIAG_LAND_BUCKETS - 1;
@@ -146,6 +176,8 @@ static void diag_open(void) {
 
 static void diag_report_window(int final) {
     if (!g_nvn_diag) return;
+    pthread_mutex_lock(&g_diag_report_mu);
+    const struct diag_window_key window = {++g_diag_win_id, final};
     uint64_t seg[SEGC_N - SEGC_DIAG_FIRST];
     for (unsigned i = SEGC_DIAG_FIRST; i < SEGC_N; i++)
         seg[i - SEGC_DIAG_FIRST] = __atomic_exchange_n(&g_segc[i], 0, __ATOMIC_RELAXED);
@@ -159,15 +191,15 @@ static void diag_report_window(int final) {
     memset(&g_diag_win, 0, sizeof g_diag_win);
     pthread_mutex_unlock(&g_diag_mu);
 
+    struct nvn_lf_sample longframe[NVN_LF_NUM];
+    const unsigned longframe_n = diag_on(NVN_DIAG_LONGFRAME) && nvn_vk_diag_longframe_take
+        ? nvn_vk_diag_longframe_take(longframe) : 0;
 #define DIAG_SEG(index) (unsigned long long)seg[(index) - SEGC_DIAG_FIRST]
-    char line[3840];
-    int used = snprintf(line, sizeof line,
-        "{\"v\":1,\"mask\":%u,\"final\":%d,\"submit_mu_ns\":%llu,"
-        "\"qsubmit_ns\":%llu,\"sync_omitted\":%llu,"
-        "\"land_invalidate_n\":%llu,\"land_invalidate_bytes\":%llu,\"land_invalidate_ns\":%llu,\"land\":{",
-        g_nvn_diag, final, DIAG_SEG(SEGC_SUBMIT_MU_NS),
-        DIAG_SEG(SEGC_QSUBMIT_NS), (unsigned long long)omitted,
-        (unsigned long long)land.n, (unsigned long long)land.bytes, (unsigned long long)land.ns);
+    diag_emit("diag_v1_core", window,
+              "\"mask\":%u,\"submit_mu_ns\":%llu,\"qsubmit_ns\":%llu,"
+              "\"sync_omitted\":%llu,\"sync_n\":%u,\"longframe_n\":%u",
+              g_nvn_diag, DIAG_SEG(SEGC_SUBMIT_MU_NS), DIAG_SEG(SEGC_QSUBMIT_NS),
+              (unsigned long long)omitted, count, longframe_n);
 #ifdef __ANDROID__
     if (diag_on(NVN_DIAG_SYNC) && ATrace_isEnabled()) {
         ATrace_setCounter("S2A.NVN.SubmitMutexNs", (int64_t)DIAG_SEG(SEGC_SUBMIT_MU_NS));
@@ -177,44 +209,34 @@ static void diag_report_window(int final) {
         ATrace_setCounter("S2A.NVN.LandInvalidateBytes", (int64_t)land.bytes);
 #endif
 #undef DIAG_SEG
-    static const char *const sources[DIAG_LAND_BUCKETS] = {"cs_ssbo", "cs_prefix", "copy", "image", "other", "mixed"};
-    for (unsigned i = 0; i < DIAG_LAND_BUCKETS; i++) {
-        if (used < 0 || (size_t)used >= sizeof line - 120) return;
-        used += snprintf(line + used, sizeof line - (size_t)used, "%s\"%s\":{\"bytes\":%llu,\"ns_prorated\":%llu}",
-                         i ? "," : "", sources[i], (unsigned long long)land.bucket_bytes[i],
-                         (unsigned long long)land.bucket_ns[i]);
+    if (diag_on(NVN_DIAG_LAND)) {
+#define DIAG_LAND_FMT(source) "\"" source "\":{\"bytes\":%llu,\"ns_prorated\":%llu}"
+#define DIAG_LAND_ARG(i) (unsigned long long)land.bucket_bytes[i], (unsigned long long)land.bucket_ns[i]
+        diag_emit("diag_v1_land", window,
+                  "\"land_invalidate_n\":%llu,\"land_invalidate_bytes\":%llu,\"land_invalidate_ns\":%llu,\"land\":{"
+                  DIAG_LAND_FMT("cs_ssbo") "," DIAG_LAND_FMT("cs_prefix") "," DIAG_LAND_FMT("copy") ","
+                  DIAG_LAND_FMT("image") "," DIAG_LAND_FMT("other") "," DIAG_LAND_FMT("mixed") "}",
+                  (unsigned long long)land.n, (unsigned long long)land.bytes, (unsigned long long)land.ns,
+                  DIAG_LAND_ARG(0), DIAG_LAND_ARG(1), DIAG_LAND_ARG(2), DIAG_LAND_ARG(3), DIAG_LAND_ARG(4), DIAG_LAND_ARG(5));
+#undef DIAG_LAND_ARG
+#undef DIAG_LAND_FMT
     }
-    if (used < 0 || (size_t)used >= sizeof line - 12) return;
-    used += snprintf(line + used, sizeof line - (size_t)used, "},\"sync\":[");
     for (unsigned i = 0; i < count; i++) {
-        if (used < 0 || (size_t)used >= sizeof line - 355) return;
         const struct diag_fence_sample *s = &fences[i];
-        used += snprintf(line + used, sizeof line - (size_t)used,
-            "%s{\"fence\":%llu,\"commit_n\":%u,\"guest_n\":%u,\"commit_begin_ns\":%llu,"
-            "\"commit_ns\":%llu,\"guest_begin_ns\":%llu,\"guest_ns\":%llu,\"guest_rc\":%d,"
-            "\"guest_already_n\":%u,\"guest_overlap_n\":%u,\"published_ns\":%llu}",
-            i ? "," : "", (unsigned long long)s->fence, s->commit_n, s->guest_n,
-            (unsigned long long)s->commit_begin_ns, (unsigned long long)s->commit_ns,
-            (unsigned long long)s->guest_begin_ns, (unsigned long long)s->guest_ns, s->guest_rc,
-            s->guest_already_n, s->guest_overlap_n,
-            (unsigned long long)s->published_ns);
+        diag_emit("diag_v1_sync", window,
+                  "\"fence\":%llu,\"commit_n\":%u,\"guest_n\":%u,\"commit_begin_ns\":%llu,"
+                  "\"commit_ns\":%llu,\"guest_begin_ns\":%llu,\"guest_ns\":%llu,\"guest_rc\":%d,"
+                  "\"guest_already_n\":%u,\"guest_overlap_n\":%u,\"published_ns\":%llu",
+                  (unsigned long long)s->fence, s->commit_n, s->guest_n,
+                  (unsigned long long)s->commit_begin_ns, (unsigned long long)s->commit_ns,
+                  (unsigned long long)s->guest_begin_ns, (unsigned long long)s->guest_ns, s->guest_rc,
+                  s->guest_already_n, s->guest_overlap_n, (unsigned long long)s->published_ns);
     }
-    if (used < 0 || (size_t)used >= sizeof line - 2) return;
-    line[used++] = ']';
-    static const char longframe_key[] = ",\"longframe\":";
-    if (diag_on(NVN_DIAG_LONGFRAME) && nvn_vk_diag_longframe_json &&
-        (size_t)used + sizeof longframe_key + 2 < sizeof line) {
-        const size_t offset = (size_t)used + sizeof longframe_key - 1;
-        const size_t cap = sizeof line - offset - 1;
-        const size_t size = nvn_vk_diag_longframe_json(line + offset, cap);
-        if (size && size < cap) {
-            memcpy(line + used, longframe_key, sizeof longframe_key - 1);
-            used = (int)(offset + size);
-        }
-    }
-    line[used++] = '}';
-    line[used] = '\0';
-    nvn_plat_log(NVN_PLAT_LOG_INFO, "diag", line);
+    for (unsigned i = 0; i < longframe_n; i++)
+        diag_emit("diag_v1_longframe", window, "\"event\":\"%s\",\"n\":%llu,\"ns\":%llu,\"failed\":%llu",
+                  longframe[i].event, (unsigned long long)longframe[i].n,
+                  (unsigned long long)longframe[i].ns, (unsigned long long)longframe[i].failed);
+    pthread_mutex_unlock(&g_diag_report_mu);
 }
 
 void nvn_vk_diag_report_window(void) { diag_report_window(0); }
