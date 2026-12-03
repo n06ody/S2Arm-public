@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 S2Arm contributors
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Maps { uint words[]; } maps;
+layout(set = 0, binding = 1, std430) readonly buffer Source { uint words[]; } source;
+layout(set = 0, binding = 2, std430) writeonly buffer Staged { uint words[]; } staged;
+layout(push_constant) uniform Copy {
+    uint list_word;
+    uint list_count;
+    uint source_word;
+    uint staged_word;
+    uint words;
+    uint page_bias;
+} copy;
+shared bool dirty;
+
+void main() {
+    const uint pages = (copy.page_bias + copy.words + 1023u) >> 10u;
+    for (uint page = gl_WorkGroupID.x; page < pages; page += gl_NumWorkGroups.x) {
+        if (gl_LocalInvocationIndex == 0u) {
+            dirty = false;
+            for (uint i = 0u; i < copy.list_count; i++) {
+                const uint at = copy.list_word + 4u * i;
+                const uint first = maps.words[at];
+                if (page < first || page - first >= maps.words[at + 1u])
+                    continue;
+                const uint bit = maps.words[at + 3u] + page - first;
+                if ((maps.words[maps.words[at + 2u] + (bit >> 5u)] & (1u << (bit & 31u))) != 0u) {
+                    dirty = true;
+                    break;
+                }
+            }
+        }
+        barrier();
+        if (dirty) {
+            const uint begin = page == 0u ? 0u : (page << 10u) - copy.page_bias;
+            const uint end = min(copy.words, ((page + 1u) << 10u) - copy.page_bias);
+            for (uint i = begin + gl_LocalInvocationIndex; i < end; i += gl_WorkGroupSize.x)
+                staged.words[copy.staged_word + i] = source.words[copy.source_word + i];
+        }
+        barrier();
+    }
+}

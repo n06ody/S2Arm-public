@@ -11290,7 +11290,7 @@ static void test_land_readback(int fail_invalidate, int automatic) {
         // Force an eligible candidate even on a software ICD with only cached mappings.
         nvn_gpu_vk_test_land_gate(land_wait_for_later_gpu);
         nvn_gpu_cmd r0 = begin_cmd();
-        nvn_gpu_readback_span probe = {mirror, 5, 19, UINT64_MAX};
+        nvn_gpu_readback_span probe = {.src = mirror, .offset = 5, .bytes = 19, .readback_offset = UINT64_MAX};
         CHECK(nvn_gpu_readback_cmd_enabled(r0), "auto R0 must collect candidate ranges");
         CHECK(nvn_gpu_readback_record(r0, &probe, 1) == 0 &&
               nvn_gpu_vk_test_land_eligible_bytes(r0) == 19,
@@ -11312,7 +11312,8 @@ static void test_land_readback(int fail_invalidate, int automatic) {
         nvn_gpu_cmd a = begin_cmd();
         nvn_gpu_fill_buf(a, mirror, 0, 128, 0x11111111u);
         // 两个同一源的不相邻字节范围，第二个目标起点不对齐缓存粒度。
-        nvn_gpu_readback_span spans[] = {{mirror, 5, 37, UINT64_MAX}, {mirror, 73, 19, UINT64_MAX}};
+        nvn_gpu_readback_span spans[] = {{.src = mirror, .offset = 5, .bytes = 37, .readback_offset = UINT64_MAX},
+                                          {.src = mirror, .offset = 73, .bytes = 19, .readback_offset = UINT64_MAX}};
         land_force_failure = fail_invalidate;
         atomic_store(&land_gate_release, 0);
         nvn_gpu_vk_test_land_gate(land_wait_for_later_gpu);

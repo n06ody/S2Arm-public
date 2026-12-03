@@ -435,7 +435,16 @@ void nvn_gpu_set_vbuf(nvn_gpu_cmd c, uint32_t stream, nvn_gpu_buf b, uint64_t of
 typedef struct {
     uint16_t ent; uint8_t cls, _rsv;
     uint32_t elem;           // 数组项的元素号
-    union { struct { nvn_gpu_buf buf; uint64_t off, len; } b; nvn_gpu_view view; nvn_gpu_samp samp; struct { nvn_gpu_view view; nvn_gpu_samp samp; } ts; uint64_t va; } u;
+    union {
+        struct {
+            nvn_gpu_buf buf; uint64_t off, len;
+            uint32_t land_skip, land_bytes;   // 已登记的计算 SSBO 回写范围，相对描述符；0 长度无登记
+        } b;
+        nvn_gpu_view view;
+        nvn_gpu_samp samp;
+        struct { nvn_gpu_view view; nvn_gpu_samp samp; } ts;
+        uint64_t va;
+    } u;
 } nvn_gpu_binding;
 // 按池 ID 的资源快照：两个表分别存采样贴图和采样器；调用方区分真正空项和已登记但资源未构建。
 // 空项、类型不符和界外项使用调用方提供的同类型零资源；已登记但不可用的资源必须拒绝，不能换 dummy 报成功。
@@ -497,11 +506,39 @@ typedef struct { nvn_gpu_buf src; uint64_t soff; nvn_gpu_buf dst; uint64_t doff;
 void nvn_gpu_copy_bufs_uniform(nvn_gpu_cmd c, const nvn_gpu_buf_copy *v, uint32_t n, uint32_t stages);
 // 可选的后端自管回写暂存。只对不适合直接 CPU 回读的源录拷贝，未暂存项返回 offset=UINT64_MAX。
 // [提交]，在通道外调用，最后一段里所有源写之后。返回 0 表示未录复制，仍可走原镜像回写；已录制的副作用只通过 done 交付。
-typedef struct { nvn_gpu_buf src; uint64_t offset, bytes, readback_offset; } nvn_gpu_readback_span;
+typedef struct {
+    nvn_gpu_buf src;
+    uint64_t offset, bytes, readback_offset;
+    int compute_writes_only;
+} nvn_gpu_readback_span;
+// 回调借用的页掩码。NULL bits 代表搬原范围；全零掩码代表整段跳过。
+typedef struct { const uint32_t *bits; uint32_t page_bias; } nvn_gpu_readback_mask;
+static inline int nvn_gpu_readback_next(const nvn_gpu_readback_mask *mask, uint64_t bytes,
+                                        uint64_t *cursor, uint64_t *start, uint64_t *end) {
+    if (*cursor >= bytes) return 0;
+    if (!mask || !mask->bits) {
+        *start = *cursor; *cursor = *end = bytes;
+        return 1;
+    }
+    const uint64_t bias = mask->page_bias;
+    const uint64_t pages = (bias + bytes + 4095) >> 12;
+    uint64_t page = (*cursor + bias) >> 12;
+    while (page < pages && !(mask->bits[page >> 5] & (UINT32_C(1) << (page & 31)))) page++;
+    if (page == pages) { *cursor = bytes; return 0; }
+    *start = page ? (page << 12) - bias : 0;
+    do { page++; } while (page < pages && (mask->bits[page >> 5] & (UINT32_C(1) << (page & 31))));
+    const uint64_t stop = (page << 12) - bias;
+    *cursor = *end = stop < bytes ? stop : bytes;
+    return 1;
+}
 int nvn_gpu_readback_enabled(void);
 // 本段是否需要候选范围；auto 在 R0 同样观察负载，实际模式在开段时锁存。
 int nvn_gpu_readback_cmd_enabled(nvn_gpu_cmd c);
 uint64_t nvn_gpu_readback_record(nvn_gpu_cmd c, nvn_gpu_readback_span *spans, uint32_t count);
+// 中切仅交录制，不做客体回写。将位图账本移给同一客体提交的下一段，NULL 接收段表示放弃。
+struct nvn_gpu_dirty_submit;
+struct nvn_gpu_dirty_submit *nvn_gpu_readback_dirty_take(nvn_gpu_cmd c);
+void nvn_gpu_readback_dirty_put(nvn_gpu_cmd c, struct nvn_gpu_dirty_submit *dirty);
 
 // 32 位样式填充（NVN ClearBuffer）：bytes 是 4 的倍数，每 4 字节按小端写 value；不是按字节 memset（用例 C01 用 0x11223344 区分）。
 void nvn_gpu_fill_buf(nvn_gpu_cmd c, nvn_gpu_buf dst, uint64_t off, uint64_t bytes, uint32_t value);
@@ -619,6 +656,7 @@ typedef struct {
     const nvn_gpu_timestamp_result *timestamps; uint32_t ntimestamps; // 回调期间只读；FAILED 无有效槽，FAULT 仅消费 valid 槽
     const uint64_t *occlusion; uint32_t nocclusion;   // 各槽样本数（只在回调期间有效；FAILED 时为 NULL）
     const uint8_t *readback; uint64_t readback_bytes;   // CPU 可见，只在本回调有效。已录但数据不可信时整段 FAILED；FAILED 不附数据。
+    const nvn_gpu_readback_mask *readback_masks; uint32_t nreadback_masks;  // 与 record 的 spans 原序同下标
 } nvn_gpu_done;
 typedef void (*nvn_gpu_done_fn)(void *user, const nvn_gpu_done *d);
 // 提交一段。

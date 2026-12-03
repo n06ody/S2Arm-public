@@ -1228,6 +1228,8 @@ static int compute_read_view(nvn_gpu_view v) {
 // Optional backend reflection for the final compute module. Zero means no proven endpoint.
 uint64_t nvn_gpu_shader_write_end(nvn_gpu_shader, unsigned, unsigned, unsigned, uint32_t) __attribute__((weak));
 int rp_post_gpu_write_prefix(uint64_t, uint64_t, uint64_t) __attribute__((weak));
+// 弱链接[replay]：rp_post_gpu_write_ssbo
+int rp_post_gpu_write_ssbo(uint64_t, uint64_t, uint64_t, nvn_gpu_buf, uint64_t) __attribute__((weak));
 // 首个会话直接派发；退出时只清缓存，以便下个会话使用自己的属性值。
 static int g_land_bound = -1;
 static int land_bound_on(void) {
@@ -1434,7 +1436,13 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
                         uint64_t padding = sb->addr - wa;
                         if (end > padding && end - padding < bytes) copy_bytes = end - padding;
                     }
-                    if (copy_bytes < bytes) rp_post_gpu_write_prefix(sb->addr, bytes, copy_bytes);
+                    const uint64_t padding = sb->addr - wa;
+                    if (st == 5 && copy_bytes <= UINT32_MAX && padding <= UINT32_MAX && rp_post_gpu_write_ssbo) {
+                        if (rp_post_gpu_write_ssbo(sb->addr, bytes, copy_bytes, gb, go + padding)) {
+                            o->u.b.land_skip = (uint32_t)padding;
+                            o->u.b.land_bytes = (uint32_t)copy_bytes;
+                        }
+                    } else if (copy_bytes < bytes) rp_post_gpu_write_prefix(sb->addr, bytes, copy_bytes);
                     else rp_post_gpu_write(sb->addr, bytes); }
                 o->u.b.buf = gb; o->u.b.off = go; o->u.b.len = wl; break; }
             case NVN_RB_UBOA: {   // 计算存储缓冲来自「用户 UBO 槽 r 内 src_off 处的 8 字节 guest 裸指针」（map 3，NVK_STORAGE_UBO_ADDRESS）：

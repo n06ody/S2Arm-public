@@ -685,9 +685,33 @@ nvn_gpu_rc nvn_gpu_arena_alloc(nvn_gpu_cmd c, uint64_t bytes, uint32_t align, nv
     out->buf = &g_arena_buf; out->off = g_arena_used; out->cpu = g_arena + g_arena_used; out->va = 0; g_arena_used += bytes; return (nvn_gpu_rc){NVN_GPU_OK}; }
 
 static const uint64_t *g_fake_occ; static uint32_t g_fake_nocc;   // 下一次完成时交给回调的各槽样本数
+#ifdef S2A_GPU_LAND_TEST
+static int g_fake_bitmap;
+static uint32_t g_fake_mask_n;
+static nvn_gpu_readback_mask g_fake_masks[4];
+int nvn_gpu_readback_cmd_enabled(nvn_gpu_cmd c) { (void)c; return g_fake_bitmap; }
+uint64_t nvn_gpu_readback_record(nvn_gpu_cmd c, nvn_gpu_readback_span *spans, uint32_t n) {
+    (void)c;
+    static const uint32_t cs_writes = 1;   // 本臂的 CS 只写第 0 页；GPU 本身由这个替身模拟。
+    CHECK(g_fake_bitmap && n == 4);
+    if (n != 4) return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        spans[i].readback_offset = UINT64_MAX;
+        g_fake_masks[i] = (nvn_gpu_readback_mask){.bits = spans[i].compute_writes_only ? &cs_writes : NULL};
+    }
+    g_fake_mask_n = n;
+    return 0;
+}
+#endif
 static void fake_complete(uint32_t status) {
     for (int i = 0; i < g_npend; i++) { nvn_gpu_done d = {0}; d.signal = g_pend[i].signal; d.status = status; d.why = "替身失败";
         if (status != NVN_GPU_DONE_FAILED) { d.occlusion = g_fake_occ; d.nocclusion = g_fake_nocc; d.timestamps = g_pend[i].ts; d.ntimestamps = g_pend[i].nts; }
+#ifdef S2A_GPU_LAND_TEST
+        if (g_fake_bitmap && i == g_npend - 1) {
+            d.readback_masks = g_fake_masks;
+            d.nreadback_masks = g_fake_mask_n;
+        }
+#endif
         g_pend[i].fn(g_pend[i].user, &d); if (status != NVN_GPU_DONE_FAILED) g_fdone = g_pend[i].signal; }
     g_npend = 0; g_fake_occ = NULL; g_fake_nocc = 0;
 }
@@ -6176,6 +6200,84 @@ static void t_bufops_gpu_order(void) {
 //   ③ R16UI × 3 = 6 字节在 2*PG+258：要副本但长度不是 4 的倍数（缓冲拷贝按 4 字节，多拷会盖相邻字节）→ 具名跳过、不派发。
 //   ④ maxTexelBufferElements = 3、贴图 4 个元素 → 具名跳过。⑤ 槽里是 2D 贴图 → 具名跳过。
 //   ⑥ 采样纹素缓冲（TBUF）在 2*PG+260：只拷进副本、不拷回。
+#ifdef S2A_GPU_LAND_TEST
+static void t_missing_mixed_write(int image, int split) {
+    extern int s2a_test_fail_gw_alloc;
+    pass_fresh();
+    rp_draw_reset();
+    const int auto_cpu = g_buf_cpu_auto;
+    g_buf_cpu_auto = 1;
+    memset(g_pmem, 0x11, sizeof g_pmem);
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    const uint64_t base = (uintptr_t)g_pmem, dst = 2 * PG + 256;
+    g_fake_bitmap = 1;
+    g_fake_mask_n = 0;
+    nvn_be_sub_begin();
+    nvn_gpu_buf mirror = NULL;
+    uint64_t off = UINT64_MAX;
+    const int resolved = rp_buf_resolve(&g_fake_cmd, base, 3 * PG, &mirror, &off) && off == 0 && mirror && mirror->cpu;
+    CHECK(resolved);
+    if (!resolved) return;
+    CHECK(rp_post_gpu_write_ssbo(base, 3 * PG, 3 * PG, mirror, 0));
+    for (unsigned i = 4; i < 7; i++) CHECK(rp_post_gpu_write(base + i * PG + 32, 16));
+    memset(mirror->cpu, 0xB2, 16);
+
+    g_ngx = 0;
+    g_gx_rec = 1;
+    s2a_test_fail_gw_alloc = 1;   // 四条表项已满，仅下一笔增长失败。
+    if (image) {
+        pool_t pool = {.mem = g_pmem, .size = sizeof g_pmem};
+        tex_t tex = mk_tex(88802, 0, NVN_FORMAT_R32UI, 4, 1, 1, 0);
+        tex.d.target = NVN_TEXTURE_TARGET_BUFFER;
+        tex.mem = g_pmem + dst;
+        tex.off = dst;
+        tex.pool = &pool;
+        nvn_tex_layout(&tex.d, &tex.L);
+        nvn_be_set_tex_pool_n(8);
+        nvn_be_reg_tex(3, &tex, NULL);
+        memset(&g_cprog, 0, sizeof g_cprog);
+        g_cprog.is_compute = 1;
+        g_cprog.sh[0] = &g_fsh[0];
+        g_cprog.nent[0] = 1;
+        g_cprog.ent[0][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_IMAGE_TBUF, .src_kind = NVN_RB_IMG,
+            .src_reg = 2, .src_reg2 = UINT16_MAX, .count = 1, .access = NVN_GPU_ACC_RW};
+        g_cprog.dtt[0][0] = NVN_TEXTURE_TARGET_BUFFER + 1;
+        g_cprog.dcls[0][0] = 1;
+        g_cprog.difmt[0][0] = 33;
+        rp_S.img[5][2] = 3;
+        const p_dispatch dp = {.x = 1, .y = 1, .z = 1};
+        const int before = g_ndisp;
+        rp_dispatch(&g_fake_cmd, &dp, NULL);
+        CHECK(g_ndisp == before + 1 && g_itbuf_bound.buf == mirror && g_itbuf_bound.off == dst && g_itbuf_bound.bytes == 16);
+        memset(g_itbuf_bound.buf->cpu + dst, 0xB2, 16);
+        nvn_be_unreg_tex_range(3, 1);
+    } else {
+        const uint64_t copy[] = {base, base + dst, 16};
+        CHECK(rp_op_copy_b2b_gpu(&g_fake_cmd, copy, NULL));
+        CHECK(g_ngx == 1 && g_gx[0].s == mirror && g_gx[0].d == mirror && g_gx[0].doff == dst && g_gx[0].n == 16);
+        memcpy(mirror->cpu + dst, mirror->cpu + g_gx[0].soff, 16);
+    }
+    CHECK(!s2a_test_fail_gw_alloc && rp_test_gw_live() == 4);
+    if (split) {
+        stream s = {0};
+        *(uint64_t *)put(&s, OP_RESET_COUNTER, 8) = NVN_COUNTER_TYPE_SAMPLES_PASSED;
+        end(&s);
+        uint64_t before = rp_seg_serial();
+        nvn_be_exec(s.b);
+        CHECK(rp_seg_serial() == before + 1);
+    }
+    CHECK(pmem_all(dst, dst + 16, 0x11));
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+    CHECK(pmem_all(dst, dst + 16, 0xB2));
+    CHECK(pmem_all(0, 16, 0xB2) && rp_test_gw_live() == 0);
+    printf("L1 missing %s write registration split=%d landed=%u\n", image ? "IMAGE_TBUF" : "Copy", split, g_pmem[dst]);
+    g_fake_bitmap = g_gx_rec = 0;
+    g_buf_cpu_auto = auto_cpu;
+    nvn_be_pool_del(g_pmem);
+    pass_fresh();
+}
+#endif
 static void t_image_tbuf_replay(void) {
     pass_fresh(); g_arena_used = 0; g_buf_cpu_fake = NULL; g_caps_min_texel = 16; g_caps_max_texel = 0; rp_draw_reset(); memset(&g_itbuf_bound, 0, sizeof g_itbuf_bound);
     g_cresolves = g_cresolve_rc = g_cpipe_gets = g_ndisp = g_cbinds = 0; g_ncb = 0; g_ngx = 0; g_gx_rec = 1; g_nbar = 0;
@@ -9043,6 +9145,13 @@ static void t_ubo_dirty_split(int split, int indirect) {
 
 #endif
 int main(int argc, char **argv) {
+#ifdef S2A_GPU_LAND_TEST
+    if (argc == 2 && !strcmp(argv[1], "--land-missing-write")) {
+        for (int i = 0; i < 2; i++) for (int split = 0; split < 2; split++) t_missing_mixed_write(i, split);
+        printf("L1 mixed write: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
+#endif
     if (argc == 2 && !strcmp(argv[1], "--bindless-inc")) {
         t_pool_table_inc();
         printf("bindless incremental: %d checks, %d failures\n", g_checks, g_fail);

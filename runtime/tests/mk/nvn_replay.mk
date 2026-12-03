@@ -22,6 +22,7 @@ native-test-nvn_replay:
 	  echo "分层扫描：回放核心注释外图形 API / 平台专有 0 处"
 	timeout 30 $(BUILD)/tests/t_nvn_replay docs/直连_Vulkan回放接线表.tsv
 	timeout 30 $(BUILD)/tests/t_nvn_replay --sync-reuse
+	timeout 30 $(BUILD)/tests/t_nvn_replay --land-missing-write
 	timeout 30 $(BUILD)/tests/t_nvn_replay --ubo-dirty-split
 	timeout 30 $(BUILD)/tests/t_nvn_replay --bindless-inc
 	@out=$$(mktemp); trap 'rm -f "$$out"' EXIT; rc=0; \

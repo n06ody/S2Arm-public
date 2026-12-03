@@ -144,6 +144,8 @@ SIG(nvn_gpu_copy_bufs_uniform, void (*)(nvn_gpu_cmd, const nvn_gpu_buf_copy *, u
 SIG(nvn_gpu_readback_enabled, int (*)(void));
 SIG(nvn_gpu_readback_cmd_enabled, int (*)(nvn_gpu_cmd));
 SIG(nvn_gpu_readback_record, uint64_t (*)(nvn_gpu_cmd, nvn_gpu_readback_span *, uint32_t));
+SIG(nvn_gpu_readback_dirty_take, struct nvn_gpu_dirty_submit *(*)(nvn_gpu_cmd));
+SIG(nvn_gpu_readback_dirty_put, void (*)(nvn_gpu_cmd, struct nvn_gpu_dirty_submit *));
 SIG(nvn_gpu_fill_buf, void (*)(nvn_gpu_cmd, nvn_gpu_buf, uint64_t, uint64_t, uint32_t));
 SIG(nvn_gpu_copy_buf_tex, void (*)(nvn_gpu_cmd, nvn_gpu_buf, uint64_t, uint64_t, uint64_t, nvn_gpu_tex, uint32_t, uint32_t, const NVNcopyRegion *));
 SIG(nvn_gpu_copy_tex_buf, void (*)(nvn_gpu_cmd, nvn_gpu_tex, uint32_t, uint32_t, const NVNcopyRegion *, nvn_gpu_buf, uint64_t, uint64_t, uint64_t));
