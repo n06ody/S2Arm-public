@@ -34,7 +34,7 @@ static int clear_xfer_buf(uint64_t addr, uint64_t len) {
 struct gpu_write { uint64_t off, len, id; uint8_t mi, landing; uint64_t sub, copy_len; };
 // 一份镜像。synced[i]：第 i 页上次同步取的脏页代号，0 = 从没同步；sub[i]：那次同步所在的提交序号；
 // checked[i]：第 i 页上次逐页核对时的全局写代号（代号没动 = 那之后游戏没写过任何被跟踪的页，这一页不用再核）。
-// use_sub / use_fence：最近一次用到这份镜像的提交（序号、栅栏值）；prev_fence：再往前一次用到它的提交的栅栏值——
+// 无后端区间所有权时，use_sub / use_fence 记最近一次用到这份镜像的提交；prev_fence 记再前一次的栅栏值——
 // 它做完了，显卡就不再读这份镜像里的旧内容，这次提交第一次同步的页可以直接写。
 // path：这份镜像走哪条核对路（建镜像时定，之后不变）：MP_LOG = 脏页追加日志（缺省，开关 nvk_buf_dirtylog=0 可关）；MP_PLAIN = 逐页（日志不可用时的退回路径）。
 // 脏页追加日志（#1501 A②）：stale 每页一位 =「这份镜像里这页是旧的」，stale_sum 每位汇总 stale 的一个字（一位管 64 页，一个字管 4096 页）；
@@ -44,6 +44,7 @@ enum { MP_PLAIN = 0, MP_LOG = 2 };
 struct read_set { uint64_t sub; uint32_t n, cap; uint8_t all; struct { uint64_t lo, hi; } *r; };
 struct mirror { nvn_gpu_buf buf; uint64_t *synced, *sub, *checked; uint64_t seen_map; uint8_t seen_ok, path; uint64_t use_sub, use_fence, prev_fence;
                 uint64_t *stale, *stale_sum; uint64_t log_cur, log_id, alias_sub;
+                uint8_t range_owner;
                 struct read_set reads; };
 // 每个池最多两份镜像。平时只有第 0 份；游戏的 Finish 被放行、不等上一帧做完时（rp_exec.c nvn_be_finish_publish），每帧换一份用：
 // 上一帧的活显卡还在做，读的是另一份。两份各记各的页代号，换回来时自己把这两帧里变过的页补上。
@@ -176,6 +177,10 @@ static int log_arm(struct shadow *s, struct mirror *m) {
 static void log_drop(struct mirror *m) { free(m->stale); free(m->stale_sum); m->stale = m->stale_sum = NULL; m->path = MP_PLAIN; m->seen_ok = 0; }
 // 弱链接[replay]：nvn_vk_cold_mirror_track
 // 弱链接[replay]：nvn_vk_cold_mirror_host_write
+// 弱链接[replay]：nvn_gpu_buf_mirror_track
+// 弱链接[replay]：nvn_gpu_buf_mirror_upload
+void nvn_gpu_buf_mirror_track(nvn_gpu_buf b) __attribute__((weak));
+nvn_gpu_upload_route nvn_gpu_buf_mirror_upload(nvn_gpu_buf b, uint64_t off, const void *src, uint64_t *bytes, int ordered) __attribute__((weak));
 void nvn_vk_cold_mirror_track(nvn_gpu_buf) __attribute__((weak));
 void nvn_vk_cold_mirror_host_write(nvn_gpu_buf, uint64_t, uint64_t) __attribute__((weak));
 static int mirror_make(struct shadow *s, int i) {
@@ -193,6 +198,8 @@ static int mirror_make(struct shadow *s, int i) {
             nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", t); }
         return 0; }
     m->buf = b;
+    m->range_owner = nvn_gpu_buf_mirror_track && nvn_gpu_buf_mirror_upload;
+    if (m->range_owner) nvn_gpu_buf_mirror_track(b);
     if (nvn_vk_cold_mirror_track) nvn_vk_cold_mirror_track(b);
     rp_perf_add(RP_PERF_MIRROR_N, 1);
     m->synced = calloc(s->npages ? s->npages : 1, sizeof *m->synced);
@@ -230,7 +237,7 @@ static struct mirror *mirror_pick(struct shadow *s, uint64_t off, uint64_t len, 
     for (int k = 0; k < s->ngw; k++) if (s->gw[k].off < off + len && off < s->gw[k].off + s->gw[k].len) { i = s->gw[k].mi; break; }
     if (!s->m[i].buf && !mirror_make(s, i)) i = 0;
     struct mirror *m = &s->m[i]; const uint64_t sub = rp_sub_serial();
-    if (m->use_sub != sub) { m->prev_fence = m->use_fence; m->use_sub = sub; m->use_fence = rp_sub_fence(); }
+    if (!m->range_owner && m->use_sub != sub) { m->prev_fence = m->use_fence; m->use_sub = sub; m->use_fence = rp_sub_fence(); }
     if (mi) *mi = i;
     return m;
 }
@@ -310,7 +317,8 @@ static int gw_covers_page(const struct shadow *s, int mi, uint64_t k, size_t ps,
 
 // 把游戏内存的 [a, b)（池内偏移）传进镜像，绕开 GPU 写过、还没回写落地的那些段：
 // 那些字节镜像里的才是新的，游戏内存里是旧的（同步按页，一页里别的字节脏了不能连它一起盖回去）。
-static void sync_write(nvn_gpu_cmd xc, uint8_t *direct, struct shadow *s, struct mirror *m, uint64_t a, uint64_t b) {   // direct 非空：直接写进镜像的 CPU 映射（见 rp_buf_resolve）
+static uint64_t sync_write(nvn_gpu_cmd xc, uint8_t *direct, struct shadow *s, struct mirror *m, uint64_t a, uint64_t b, int ordered) {
+    uint64_t host_bytes = 0;
     while (a < b) {
         uint64_t stop = b, skip_to = 0;   // 找起点落在 [a, b) 里最靠前的一段；a 本身在某段里就先跳过去
         int inside = 0;
@@ -318,12 +326,23 @@ static void sync_write(nvn_gpu_cmd xc, uint8_t *direct, struct shadow *s, struct
             if (g0 <= a && a < g1) { inside = 1; if (g1 > skip_to) skip_to = g1; }
             else if (g0 > a && g0 < stop) stop = g0; }
         if (inside) { a = skip_to; continue; }
-        const uint64_t begin = a;
-        if (direct) memcpy(direct + a, s->mem + a, (size_t)(stop - a));
-        else nvn_gpu_buf_write(xc, m->buf, a, s->mem + a, stop - a);
-        a = stop;
-        if (direct && nvn_vk_cold_mirror_host_write) nvn_vk_cold_mirror_host_write(m->buf, begin, stop - begin);
+        uint64_t bytes = stop - a;
+        int host_write = direct != NULL;
+        if (m->range_owner) {
+            nvn_gpu_upload_route route = nvn_gpu_buf_mirror_upload(m->buf, a, s->mem + a, &bytes, ordered);
+            host_write = route == NVN_GPU_UPLOAD_DIRECT;
+            if (!host_write) {
+                uint64_t last = route == NVN_GPU_UPLOAD_MAIN ? rp_sub_serial() : 0;
+                xc = rp_xfer_cmd(&last);
+            }
+        } else if (direct) memcpy(direct + a, s->mem + a, (size_t)bytes);
+        if (host_write) {
+            host_bytes += bytes;
+            if (nvn_vk_cold_mirror_host_write) nvn_vk_cold_mirror_host_write(m->buf, a, bytes);
+        } else if (xc) nvn_gpu_buf_write(xc, m->buf, a, s->mem + a, bytes);
+        a += bytes;
     }
+    return host_bytes;
 }
 
 // GPU 往池里写（计算着色器写存储缓冲）。提交线程登记这一段，返回登记号；段完成时 rp_buf_gpu_write_land 把结果拷回游戏内存、撤掉登记。
@@ -555,18 +574,27 @@ static inline void sync_cpu_run(struct shadow *s, struct mirror *m, const uint8_
         if (a < (uintptr_t)mem) a = (uintptr_t)mem;
         if (b > (uintptr_t)mem + size) b = (uintptr_t)mem + size;
         nvn_dirty_protect((const void *)a, b - a); uint64_t st = nvn_dirty_now(); if (!st) st = 1;   // 先保护、取代号、再读
-        uint64_t last = 0; for (uint64_t k = i; k <= j; k++) if (m->sub[k] > last) last = m->sub[k];
-        if (mirror_read_hit(m, i, j)) last = rp_sub_serial();   // 干净读取也属于本次提交，不得在 GPU 读之前直写镜像
-        // 本次提交里第一次同步这一串：镜像是 CPU 也能写的共享缓冲，直接写进去，不录成 GPU 上的拷贝（理由与真机读数见坑记录）。
         // 正在拷回的段数多于登记数（表满 16 段没记上）→ 说不清哪段在拷，按原口径整池退回录拷贝
         const uint64_t lo = a - (uintptr_t)mem, hi = b - (uintptr_t)mem;
         const int landing = landing_hit(s, lo, hi);
-        if (clear_xfer_buf(a, b - a)) last = rp_sub_serial();
-        uint8_t *d = last != rp_sub_serial() && rp_fence_done(m->prev_fence) && !landing ? nvn_gpu_buf_cpu(m->buf) : NULL;
-        if (d) { sync_write(NULL, d, s, m, lo, hi); last = rp_sub_serial(); rp_perf_add(RP_PERF_BUF_SYNC_DIRECT_KB, (b - a) / 1024); }
-        else {
-            nvn_gpu_cmd xc = rp_xfer_cmd(&last);
-            if (xc) sync_write(xc, NULL, s, m, lo, hi);
+        const int cleared = clear_xfer_buf(a, b - a);
+        uint64_t last = rp_sub_serial();
+        if (m->range_owner) {
+            uint64_t host_bytes = sync_write(NULL, NULL, s, m, lo, hi, landing || cleared);
+            rp_perf_add(RP_PERF_BUF_SYNC_DIRECT_KB, host_bytes / 1024);
+        } else {
+            last = 0;
+            for (uint64_t k = i; k <= j; k++) if (m->sub[k] > last) last = m->sub[k];
+            if (cleared || mirror_read_hit(m, i, j)) last = rp_sub_serial();
+            uint8_t *d = last != rp_sub_serial() && rp_fence_done(m->prev_fence) && !landing ? nvn_gpu_buf_cpu(m->buf) : NULL;
+            if (d) {
+                sync_write(NULL, d, s, m, lo, hi, 0);
+                last = rp_sub_serial();
+                rp_perf_add(RP_PERF_BUF_SYNC_DIRECT_KB, (b - a) / 1024);
+            } else {
+                nvn_gpu_cmd xc = rp_xfer_cmd(&last);
+                if (xc) sync_write(xc, NULL, s, m, lo, hi, 0);
+            }
         }
         for (uint64_t k = i; k <= j; k++) { m->synced[k] = st; m->sub[k] = last; }
         g_sync_bytes += b - a; g_sync_runs++; rp_perf_add(RP_PERF_BUF_SYNC_KB, (b - a) / 1024);
@@ -691,7 +719,7 @@ static int resolve_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint6
         m->alias_sub = rp_sub_serial();
     }
     int ok = resolve_inner(addr, len, mem, size, s, m);
-    if (ok) {
+    if (ok && !m->range_owner) {
         const size_t ps = nvn_dirty_page_size();
         uint64_t lo = ((uintptr_t)addr - s->page0) / ps, hi = ((uintptr_t)addr + len - 1 - s->page0) / ps;
         mirror_note_read(m, lo, hi);   // 按整个绑定范围记读，着色器实际用了其中哪些字节不用猜

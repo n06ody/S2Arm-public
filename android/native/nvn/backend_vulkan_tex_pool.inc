@@ -212,7 +212,7 @@ static void tex_batch_record(struct nvn_gpu_cmd_s *c, struct nvn_gpu_buf_s *b, s
     c->tb_ranges[c->tb_nranges].y1 = bc->imageOffset.y + (int32_t)bc->imageExtent.height;
     c->tb_ranges[c->tb_nranges].z1 = bc->imageOffset.z + (int32_t)bc->imageExtent.depth;
     c->tb_nranges++;
-    cmd_ref(c, b, REF_BUF);
+    cmd_ref_whole(c, b);
     cmd_ref(c, t, REF_TEX);
 }
 
