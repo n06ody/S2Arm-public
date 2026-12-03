@@ -208,6 +208,7 @@ static void fake_paint(const struct nvn_gpu_view_s *w, uint32_t val) {
     const uint32_t lvl = w->has_v ? w->v.base_level : 0, layer = w->has_v ? w->v.min_layer : 0;   // 没带视图记录 = 第 0 个 mip、第 0 层
     if (lvl < 4 && layer < 4) w->of->px[lvl][layer] = val ^ view_sig(w);
 }
+static unsigned g_tbuf_releases;
 static int g_vid; static int g_released_id[8192]; static int g_nrel;   // 视图生命周期取证：每个视图一个递增 id，release 记下 id
 static int was_view_released(int rid) { for (int i = 0; i < g_nrel; i++) if (g_released_id[i] == rid) return 1; return 0; }
 static uint32_t g_last_usage; static uint16_t g_last_swz;
@@ -225,6 +226,7 @@ static int g_tex_held;
 void nvn_gpu_tex_release(nvn_gpu_tex t) { g_tex_releases++; if (t && t->views > 0) { t->released = 1; g_tex_held++; } else free(t); }
 nvn_gpu_rc nvn_gpu_view_create(nvn_gpu_tex t, const view_t *v, nvn_gpu_view *out, nvn_gpu_err *err) { (void)err; g_view_creates++; g_vw_last_has = v != NULL; if (v) g_vw_last = *v; *out = calloc(1, sizeof **out); (*out)->of = t; if (t) t->views++; (*out)->has_v = v != NULL; if (v) (*out)->v = *v; (*out)->rid = ++g_vid; return (nvn_gpu_rc){NVN_GPU_OK}; }
 void nvn_gpu_view_release(nvn_gpu_view v) { g_view_releases++; if (v && g_nrel < 8192) g_released_id[g_nrel++] = v->rid;
+    if (v && v->buf) g_tbuf_releases++;
     if (v && v->of && --v->of->views == 0 && v->of->released) { free(v->of); g_tex_held--; }
     free(v); }
 // 环绕的替身语义同真后端（#976）：MIRROR_CLAMP / MIRROR_CLAMP_TO_BORDER 永远具名 UNSUPPORTED；g_samp_no_mce = 设备没有镜像夹到边的扩展。
@@ -4592,7 +4594,12 @@ static void t_tbuf_replay(void) {
     e->cls = NVN_GPU_RES_TBUF; e->src_kind = NVN_RB_TBUF; e->src_reg = 130; e->src_reg2 = UINT16_MAX; e->count = 1; e->access = NVN_GPU_ACC_R;
     g_fprog.dtt[1][0] = NVN_TEXTURE_TARGET_BUFFER + 1; g_fprog.dcls[1][0] = 1;
     b = put(&stable, OP_BIND_TEX, sizeof *b); b->stage = 1; b->first = 130; b->n = 1; b->h[0] = 3;
+    struct rp_draw_layout layout;
+    rp_prog_index_draw_layout(&g_fprog, &layout);
+    unsigned released = g_tbuf_releases;
     q_draw(&stable); q_draw(&stable); end(&stable); submit1(&stable); fake_complete(NVN_GPU_DONE_OK);
+    g_fprog.draw_layout = NULL;
+    CHECK(g_tbuf_releases - released == 2);
     CHECK(g_gdraws == old_draws + 2 && g_npd == old_passes + 1);
     CHECK(g_tbuf_binds[NVN_GPU_SH_FS] == old_binds + 2);
     g_pg_tracked = 0;
@@ -9221,7 +9228,7 @@ static void t_graphics_cbuf_prep_before_pass(void) {
 
 
 #ifdef S2A_TEST_DRAW_LAYOUT
-static unsigned g_layout_count[3], g_layout_order[3][40];
+static unsigned g_layout_count[RP_TEST_VISIT_KINDS], g_layout_order[RP_TEST_VISIT_KINDS][40];
 static int g_layout_tracking;
 void rp_test_draw_layout_visit(unsigned kind, unsigned stage, unsigned ent) {
     if (!g_layout_tracking) return;
@@ -9320,6 +9327,10 @@ static void t_draw_layout(int indexed) {
     printf("mixed layout visits: mirror=%u constant=%u view=%u (expected %u/%u/%u)\n",
            g_layout_count[0], g_layout_count[1], g_layout_count[2], expected[0], expected[1], expected[2]);
     CHECK(!memcmp(g_layout_count, expected, sizeof expected));
+    printf("draw tail indexed=%d history=%u release=%u expected=%u each\n", indexed,
+           g_layout_count[RP_TEST_HISTORY_VISIT], g_layout_count[RP_TEST_RELEASE_VISIT], expected[2]);
+    CHECK(g_layout_count[RP_TEST_HISTORY_VISIT] == expected[2]);
+    CHECK(g_layout_count[RP_TEST_RELEASE_VISIT] == expected[2]);
     if (indexed && !memcmp(g_layout_count, expected, sizeof expected)) {
         static const unsigned mirror[] = {1, 2 * 128 + 3, 4 * 128 + 3};
         static const unsigned constant[] = {2 * 128 + 2, 3 * 128 + 4};
@@ -9327,6 +9338,8 @@ static void t_draw_layout(int indexed) {
         CHECK(!memcmp(g_layout_order[0], mirror, sizeof mirror));
         CHECK(!memcmp(g_layout_order[1], constant, sizeof constant));
         CHECK(!memcmp(g_layout_order[2], images, sizeof images));
+        CHECK(!memcmp(g_layout_order[RP_TEST_HISTORY_VISIT], images, sizeof images));
+        CHECK(!memcmp(g_layout_order[RP_TEST_RELEASE_VISIT], images, sizeof images));
     }
     CHECK(g_gdraws == 1 && !g_bind_outside && !g_draw_outside);
     CHECK(!nvn_unimpl_count("draw", "uniform_gpu_pending_unprepared"));
