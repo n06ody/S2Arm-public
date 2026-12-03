@@ -213,6 +213,10 @@ int main(int argc, char **argv) {
         CHECK(en && !en->failed, "a fragment stage with four storage images builds");
         if (en && !en->failed) {
             CHECK(en->prog.nent[1] == 4 && g_got_nent[1] == 4, "four layout entries reach the program record and the backend");
+            const struct rp_draw_ent_mask view_mask = rp_prog_draw_mask(&en->prog, NVN_GPU_SH_FS, RP_DRAW_LAYOUT_VIEW);
+            const struct rp_draw_ent_mask mirror_mask = rp_prog_draw_mask(&en->prog, NVN_GPU_SH_FS, RP_DRAW_LAYOUT_MIRROR);
+            CHECK(en->prog.draw_layout == en->draw_layout && view_mask.word[0] == 15 && view_mask.word[1] == 0 &&
+                  !(mirror_mask.word[0] | mirror_mask.word[1]), "graphics build indexes all four images, including imageBuffer");
             static const struct { uint8_t cls; uint16_t reg; uint8_t dtt, dcls, difmt; } want[4] = {
                 {NVN_GPU_RES_IMAGE, 0, NVN_TEXTURE_TARGET_2D + 1, 1, 33},
                 {NVN_GPU_RES_IMAGE, 1, NVN_TEXTURE_TARGET_2D + 1, 0, 0},

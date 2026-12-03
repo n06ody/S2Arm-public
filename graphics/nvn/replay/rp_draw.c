@@ -1711,6 +1711,13 @@ void rp_multi_draw(nvn_gpu_cmd c, const p_multi_draw *m, const void *rec) {
     }
     g_mdi_force_n = 0;
 }
+#ifdef S2A_TEST_DRAW_LAYOUT
+void rp_test_draw_layout_visit(unsigned kind, unsigned stage, unsigned ent);
+#define DRAW_LAYOUT_VISIT(kind, stage, ent) rp_test_draw_layout_visit(kind, stage, ent)
+#else
+#define DRAW_LAYOUT_VISIT(kind, stage, ent) ((void)0)
+#endif
+
 // OP_DRAW / OP_DRAW_IDX 共用。di 非空 = 带索引
 // 分时：一笔绘制里各步各花多久（累计到 rp_perf，上屏那边每 5 秒报一次）
 static uint64_t dt_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
@@ -2132,8 +2139,12 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
         enum { SB_BATCH = 64 };
         uint64_t ba[SB_BATCH], bl[SB_BATCH], bo[SB_BATCH]; nvn_gpu_buf bb[SB_BATCH]; unsigned char bok[SB_BATCH];
         int bs[SB_BATCH], bi[SB_BATCH], nb = 0;
-        for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
+        for (int st = 0; st < RP_PROG_STAGES; st++)
+        for (struct rp_draw_ent_mask mask = rp_prog_draw_mask(g_prog, st, RP_DRAW_LAYOUT_MIRROR);
+             mask.word[0] || mask.word[1];) {
+            const unsigned i = rp_draw_ent_pop(&mask);
             const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
+            DRAW_LAYOUT_VISIT(RP_DRAW_LAYOUT_MIRROR, st, i);
             if (e->src_kind != NVN_RB_SBUFP && e->src_kind != NVN_RB_UBOP) continue;
             const p_bind_buf *sb = e->src_reg < 16 ? (e->src_kind == NVN_RB_UBOP ? &rp_S.ubo[st][e->src_reg] : &rp_S.ssbo[st][e->src_reg]) : NULL;
             if (!sb || !sb_len(sb, e->src_kind == NVN_RB_SBUFP)) continue;
@@ -2152,8 +2163,12 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     // 「bind 在通道外（非计算管线）」→ 整段提交失败 → 时间线失败终态（真机表现：起局整屏黑，每帧 2 笔重复帧）。
     // 这里的解析发生在开通道之前，绑定阶段只消费结果（不解析、不传输、不切通道）。
     memset(g_ub_ok, 0, sizeof g_ub_ok);
-    for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
+    for (int st = 0; st < RP_PROG_STAGES; st++)
+    for (struct rp_draw_ent_mask mask = rp_prog_draw_mask(g_prog, st, RP_DRAW_LAYOUT_CBUF);
+         mask.word[0] || mask.word[1];) {
+        const unsigned i = rp_draw_ent_pop(&mask);
         const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
+        DRAW_LAYOUT_VISIT(RP_DRAW_LAYOUT_CBUF, st, i);
         if (e->src_kind != NVN_RB_CBUF || e->src_reg >= 16) continue;
         const p_bind_buf *ub = &rp_S.ubo[st][e->src_reg];
         if (!ub->addr || !ub->size) continue;
@@ -2310,8 +2325,12 @@ afbc_draw_rebind:;
     } else rp_view_pin_begin();
     // 中断、切换现编程序或关闭诊断开关的这一笔不会发布取了一半的槽。
     g_prebind.cmd = NULL;
-    for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st]; i++) {
+    for (int st = 0; st < RP_PROG_STAGES; st++)
+    for (struct rp_draw_ent_mask mask = rp_prog_draw_mask(g_prog, st, RP_DRAW_LAYOUT_VIEW);
+         mask.word[0] || mask.word[1];) {
+        const unsigned i = rp_draw_ent_pop(&mask);
         const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
+        DRAW_LAYOUT_VISIT(RP_DRAW_LAYOUT_VIEW, st, i);
         if (e->src_kind == NVN_RB_TBUF) {
             if (!tbuf_prepare(c, e, st, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], &tv[st][i], rec)) goto draw_done;
             continue;
