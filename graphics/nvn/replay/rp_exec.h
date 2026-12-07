@@ -237,6 +237,15 @@ void rp_bind_tm_take3(uint64_t *alloc, uint64_t *copy);   // 暂存：申请 / �
 // 回放线程要在 CPU 上改游戏内存 [addr, addr+len) 之前调：还没填完、来源与它相交的常量缓冲暂存先填完（代拷或等）（rp_draw.c，见 nvn_gpu_arena_fill）
 void rp_ub_fill_fence(uint64_t addr, uint64_t len);
 int rp_buf_gpu_pending(uint64_t addr, uint64_t len);   // 这段与还没落地的 GPU 写相交（rp_buf.c）
+// 每笔 resolve 的地址换算 / 序号查存储备忘（C 波方案 2）：宿主用例直接核命中与失效；统计只给用例读。
+void rp_alias_memo_stats(uint64_t *hits, uint64_t *lookups);
+void rp_alias_memo_test_reset(void);
+int rp_alias_memo_probe(uint64_t addr, uint64_t len);
+uint64_t rp_alias_test_resolve(uint64_t addr, uint64_t len);
+void rp_serial_memo_stats(uint64_t *hits, uint64_t *lookups);
+void rp_serial_memo_test_reset(void);
+int rp_serial_memo_probe(uint64_t serial);
+const void *rp_serial_test_resolve(uint64_t serial);
 // 改 / 拷游戏内存的三条命令遇到还没落地的 GPU 写时改在 GPU 上按提交顺序做（#1022）；返回 0 = 不需要 / 做不了，调用方照旧走 CPU 版
 int rp_op_update_ub_gpu(nvn_gpu_cmd c, const void *a, const void *rec); int rp_op_copy_b2b_gpu(nvn_gpu_cmd c, const void *a, const void *rec); int rp_op_clear_buf_gpu(nvn_gpu_cmd c, const p_clear_buf *cb, const void *rec);
 uint64_t rp_sub_fence(void);        // 正在回放的这次提交最后一段的栅栏值
