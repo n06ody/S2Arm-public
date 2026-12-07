@@ -237,6 +237,14 @@ void rp_bind_tm_take3(uint64_t *alloc, uint64_t *copy);   // 暂存：申请 / �
 // 回放线程要在 CPU 上改游戏内存 [addr, addr+len) 之前调：还没填完、来源与它相交的常量缓冲暂存先填完（代拷或等）（rp_draw.c，见 nvn_gpu_arena_fill）
 void rp_ub_fill_fence(uint64_t addr, uint64_t len);
 int rp_buf_gpu_pending(uint64_t addr, uint64_t len);   // 这段与还没落地的 GPU 写相交（rp_buf.c）
+// 每笔绘制的前置备忘（C 波方案 2）：池查找 8 格直接映射（rp_entry.c）/ 影子指针 8 格直接映射（rp_buf.c）。
+void rp_pool_memo_draw_begin(void);
+void rp_buf_memo_draw_begin(void);
+void rp_pool_front_stats(uint64_t *hits, uint64_t *lookups);
+void rp_buf_shadow_memo_stats(uint64_t *hits, uint64_t *lookups);
+int rp_buf_shadow_memo_probe(const void *mem, uint64_t size);   // 宿主用例：只看影子备忘这一格是否仍有效，不查哈希表
+void rp_pool_front_test_off(int off);   // 宿主用例：绕开前置备忘，核旧三层自己的读数
+int rp_pool_front_probe(uint64_t addr, uint64_t len);   // 宿主用例：只看前置备忘这一格是否仍有效，不查后面的层
 // 改 / 拷游戏内存的三条命令遇到还没落地的 GPU 写时改在 GPU 上按提交顺序做（#1022）；返回 0 = 不需要 / 做不了，调用方照旧走 CPU 版
 int rp_op_update_ub_gpu(nvn_gpu_cmd c, const void *a, const void *rec); int rp_op_copy_b2b_gpu(nvn_gpu_cmd c, const void *a, const void *rec); int rp_op_clear_buf_gpu(nvn_gpu_cmd c, const p_clear_buf *cb, const void *rec);
 uint64_t rp_sub_fence(void);        // 正在回放的这次提交最后一段的栅栏值

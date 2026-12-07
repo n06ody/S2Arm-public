@@ -343,7 +343,80 @@ static void t_res_bind_fast(void) {
     pass_fresh();
 }
 
-// ---------- ③ B2 换管线按布局立脏（rp_draw.c）----------
+// ---------- ③ 每笔 resolve 的池 / 影子前置备忘（C 波方案 2）----------
+// 池：8 格直接映射，键 = 地址 + 长度 + 池表代际 + 本笔代号。
+//   ① 同笔同地址/长度第二次：前置命中（结果与第一次逐项相同）；
+//   ② 同地址换长度：前置不得命中（结果仍由原备忘/锁内给出）；
+//   ③ 新一笔：同地址/长度也不得命中；
+//   ④ 加池推进池表代际：旧条目不得命中；
+//   ⑤ 池销毁：查不到，前置不得命中。
+// 影子：8 格直接映射，键 = 池起点 + 池长 + 本笔代号 + 全局影子代际。
+//   ⑥ 同笔同池解析两次：第二次命中影子备忘，返回的 buffer/offset 与第一次相同；
+//   ⑦ 池销毁后同址重建：全局代际推进，影子备忘不得复用旧指针。
+static void t_res_pool_shadow_memo(void) {
+    pass_fresh(); res_fresh();
+    memset(g_pmem, 0, sizeof g_pmem);
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+    uint64_t h0 = 0, q0 = 0, h1 = 0, q1 = 0;
+    rp_pool_memo_draw_begin();
+    rp_pool_front_stats(&h0, &q0);
+    const uint8_t *m1 = NULL, *m2 = NULL; uint64_t s1 = 0, s2 = 0;
+    CHECK(rp_pool_find(base + 64, 64, &m1, &s1) && m1 == g_pmem && s1 == sizeof g_pmem);
+    CHECK(rp_pool_find(base + 64, 64, &m2, &s2) && m2 == m1 && s2 == s1);
+    rp_pool_front_stats(&h1, &q1); CHECK(h1 == h0 + 1 && q1 == q0 + 2);
+    CHECK(rp_pool_front_probe(base + 64, 64) == 1);
+    // ② 同地址换长度：前置不命中；原备忘/锁内仍答同一个池
+    CHECK(rp_pool_front_probe(base + 64, 128) == 0);
+    CHECK(rp_pool_find(base + 64, 128, &m2, &s2) && m2 == g_pmem && s2 == sizeof g_pmem);
+    rp_pool_front_stats(&h1, &q1); CHECK(h1 == h0 + 1);
+    // 把 64 的条目重新填回这一格，再核新一笔的代号闸（128 那问已把同格换成 128）
+    CHECK(rp_pool_find(base + 64, 64, &m2, &s2) && m2 == g_pmem);
+    // ③ 新一笔：同地址/长度也必须重新查
+    rp_pool_memo_draw_begin();
+    CHECK(rp_pool_front_probe(base + 64, 64) == 0);
+    CHECK(rp_pool_find(base + 64, 64, &m2, &s2) && m2 == g_pmem);
+    rp_pool_front_stats(&h1, &q1); CHECK(h1 == h0 + 1);
+    // ④ 加池推进代际：旧条目失效
+    static _Alignas(4096) uint8_t pm2[PG];
+    nvn_be_pool_add(pm2, sizeof pm2);
+    CHECK(rp_pool_front_probe(base + 64, 64) == 0);
+    CHECK(rp_pool_find(base + 64, 64, &m2, &s2) && m2 == g_pmem);
+    rp_pool_front_stats(&h1, &q1); CHECK(h1 == h0 + 1);
+    // ⑤ 池销毁：查不到，前置不命中
+    nvn_be_pool_del(pm2);
+    nvn_be_pool_del(g_pmem);
+    CHECK(rp_pool_front_probe(base + 64, 64) == 0);
+    CHECK(!rp_pool_find(base + 64, 64, NULL, NULL));
+    rp_pool_front_stats(&h1, &q1); CHECK(h1 == h0 + 1);
+    // ⑥ 影子备忘：重新登记池，同笔解析两次
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    nvn_be_sub_begin();
+    rp_buf_memo_draw_begin();
+    uint64_t sh0 = 0, sq0 = 0, sh1 = 0, sq1 = 0, sh2 = 0;
+    rp_buf_shadow_memo_stats(&sh0, &sq0);
+    nvn_gpu_buf b1 = NULL, b2 = NULL; uint64_t o1 = 0, o2 = 0;
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + 64, 64, &b1, &o1));
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + 64, 64, &b2, &o2) && b1 == b2 && o1 == o2);
+    rp_buf_shadow_memo_stats(&sh1, &sq1); CHECK(sh1 > sh0);   // 第二次解析命中影子备忘
+    CHECK(rp_buf_shadow_memo_probe(g_pmem, sizeof g_pmem) == 1);
+    // 新一笔：影子备忘也不得跨笔复用（重解析会重新填）
+    rp_buf_memo_draw_begin();
+    CHECK(rp_buf_shadow_memo_probe(g_pmem, sizeof g_pmem) == 0);
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + 64, 64, &b2, &o2));
+    // ⑦ 池销毁后同址重建：全局影子代际推进，备忘不得复用旧指针
+    nvn_be_pool_del(g_pmem);
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    sh2 = sh1;
+    CHECK(rp_buf_shadow_memo_probe(g_pmem, sizeof g_pmem) == 0);
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + 64, 64, &b2, &o2));
+    rp_buf_shadow_memo_stats(&sh1, &sq1); CHECK(sh1 == sh2);   // 命中数不涨：旧条目已作废
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_pool_del(g_pmem);
+    pass_fresh();
+}
+
+// ---------- ④ B2 换管线按布局立脏（rp_draw.c）----------
 // 用的是「换管线之后这一笔被裁剪掉」的路径：绘制没发出，rp_args_dirty 留在原地，正好核对换管线时立了什么脏。
 //   ① 基线（程序 A）；
 //   ② 换成程序对象 B（布局与 A 相同）：布局等同 → 一个阶段的绑定都不立脏；
@@ -982,6 +1055,7 @@ int main(int argc, char **argv) {
     t_res_tex_unarmed();
     t_linear_unarmed_retry();
     t_res_bind_fast();
+    t_res_pool_shadow_memo();
     t_res_pipe_layout();
     t_res_tex_before_pool();
     t_res_tex_window_gpu();

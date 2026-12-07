@@ -75,6 +75,41 @@ static int g_mirror_cur;   // 现在用第几份；只在提交锁里改（Finis
 static pthread_mutex_t g_bmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_land_cv = PTHREAD_COND_INITIALIZER;
 static nvn_hmap g_shadow = {.klen = 8};   // 池起点 → struct shadow *
+// 每笔绘制的前置影子备忘（C 波方案 2）：8 格直接映射，键 = 池起点 + 池长 + 本笔代号。
+//   同一笔里 cbuf 校验 / resolve / pending 会对同一个池反复查 nvn_hm_get；命中直接给 shadow*，不再哈希。
+//   池销毁 / 会话收尾 / 新一笔都推进 gen；池指针被新池复用也不会拿到旧影子。
+enum { SHADOW_MEMO_N = 8 };
+struct shadow_memo_ent { const uint8_t *mem; uint64_t size, draw, epoch; struct shadow *s; };
+static _Thread_local struct { uint64_t draw, hits, lookups; struct shadow_memo_ent e[SHADOW_MEMO_N]; } g_shadow_memo;
+static uint64_t g_shadow_memo_epoch = 1;   // 池销毁 / 会话收尾推进（跨线程可见）：别的线程的备忘也一并对齐
+void rp_buf_memo_draw_begin(void) { g_shadow_memo.draw++; }   // 每笔绘制开头：上一笔的影子备忘整体失效
+void rp_buf_shadow_memo_stats(uint64_t *hits, uint64_t *lookups) { if (hits) *hits = g_shadow_memo.hits; if (lookups) *lookups = g_shadow_memo.lookups; }
+static void shadow_memo_drop_all(void) { __atomic_add_fetch(&g_shadow_memo_epoch, 1, __ATOMIC_RELEASE); }   // 池销毁 / 会话收尾：旧影子指针一律作废
+static unsigned shadow_memo_slot(const uint8_t *mem) { return (unsigned)((((uintptr_t)mem >> 12) * UINT64_C(0x9E3779B97F4A7C15)) >> 58) & (SHADOW_MEMO_N - 1); }
+static int shadow_memo_valid(const struct shadow_memo_ent *e, const uint8_t *mem, uint64_t size, uint64_t draw, uint64_t epoch) {
+    return e->draw == draw && e->epoch == epoch && e->mem == mem && e->size == size;
+}
+int rp_buf_shadow_memo_probe(const void *mem, uint64_t size) {   // 宿主：只看影子备忘这一格是否仍有效，不查哈希表、不填
+    const struct shadow_memo_ent *e = &g_shadow_memo.e[shadow_memo_slot(mem)];
+    return shadow_memo_valid(e, mem, size, g_shadow_memo.draw, __atomic_load_n(&g_shadow_memo_epoch, __ATOMIC_ACQUIRE));
+}
+static void shadow_memo_put(const uint8_t *mem, uint64_t size, struct shadow *s) {
+    if (!s || s->failed) return;
+    struct shadow_memo_ent *e = &g_shadow_memo.e[shadow_memo_slot(mem)];
+    e->mem = mem; e->size = size; e->draw = g_shadow_memo.draw;
+    e->epoch = __atomic_load_n(&g_shadow_memo_epoch, __ATOMIC_ACQUIRE); e->s = s;
+}
+// 查影子（不建）：先看本笔备忘，未中再查哈希表并记进备忘。返回的指针由 g_bmu 保护。
+static struct shadow *shadow_peek(const uint8_t *mem, uint64_t size) {
+    struct shadow_memo_ent *e = &g_shadow_memo.e[shadow_memo_slot(mem)];
+    const uint64_t ep = __atomic_load_n(&g_shadow_memo_epoch, __ATOMIC_ACQUIRE);
+    g_shadow_memo.lookups++;
+    if (shadow_memo_valid(e, mem, size, g_shadow_memo.draw, ep)) { g_shadow_memo.hits++; return e->s; }
+    uint64_t k = (uint64_t)(uintptr_t)mem;
+    struct shadow *s = nvn_hm_get(&g_shadow, &k);
+    if (s && !s->failed) { e->mem = mem; e->size = size; e->draw = g_shadow_memo.draw; e->epoch = ep; e->s = s; }
+    return s;
+}
 static uint64_t g_sync_bytes, g_sync_runs;
 static nvn_gpu_buf g_null_storage;
 static int g_gw_live;   // 所有池的未落地登记数（含正在落地的项）
@@ -289,7 +324,7 @@ static int mirror_make(struct shadow *s, int i) {
 }
 static struct shadow *shadow_get(const uint8_t *mem, uint64_t size) {
     uint64_t k = (uint64_t)(uintptr_t)mem;
-    struct shadow *s = nvn_hm_get(&g_shadow, &k);
+    struct shadow *s = shadow_peek(mem, size);
     if (s) {
         if (s->failed) { nvn_unimpl("gpu", "buf_create_pool_mirror", mem); return NULL; }
         return s;
@@ -307,6 +342,7 @@ static struct shadow *shadow_get(const uint8_t *mem, uint64_t size) {
     if (!mirror_make(s, 0)) { s->failed = 1; s->untracked = 0; nvn_hm_put(&g_shadow, &k, s); nvn_unimpl("gpu", "buf_create_pool_mirror", mem); return NULL; }
     if (s->untracked) __atomic_add_fetch(&g_untracked_shadows, 1, __ATOMIC_RELEASE);
     nvn_hm_put(&g_shadow, &k, s);
+    shadow_memo_put(mem, size, s);
     return s;
 }
 // [off, off + len) 这一段该用哪一份镜像：显卡写过、还没回写落地的段只在写它的那一份里有；其余用当前这一份。
@@ -1121,6 +1157,7 @@ void rp_buf_pool_gone(const void *mem) {
         const int defer = g_hold && !pthread_equal(g_hold_tid, pthread_self());
         const int nb = (s->m[0].buf != NULL) + (s->m[1].buf != NULL);
         shadow_free(s, defer);
+        shadow_memo_drop_all();   // 这个池的影子已删：所有线程的影子备忘一起失效（指针可能被新池复用）
         if (defer && nb) {   // 只记前几次和 2 的幂次的累计数：真机上这条每次都意味着一次本来会撞契约违规的销毁
             const uint64_t n = (g_limbo_total += (uint64_t)nb);
             if (n <= 8 || !(n & (n - 1))) snprintf(said, sizeof said, "池销毁撞上回放窗口：池 %p 的 %d 份镜像缓冲延到提交收尾再放（累计 %llu 份）", mem, nb, (unsigned long long)n);
@@ -1176,6 +1213,7 @@ void rp_buf_reset(void) {
         pthread_cond_wait(&g_land_cv, &g_bmu);
     }
     for (uint32_t i = 0; i < g_shadow.cap; i++) { struct shadow *s = g_shadow.vals[i]; if (s) shadow_free(s, 0); }
+    shadow_memo_drop_all();   // 整张影子表放了：所有线程的影子备忘一起失效
     limbo_drain(g_limbo); g_limbo = NULL; g_hold = 0; g_exact_on = 0;   // 收尾：没配上 end 的窗口里延后的缓冲也放掉
     if (g_null_storage) nvn_gpu_buf_release(g_null_storage, NULL, NULL);
     g_null_storage = NULL;
@@ -1263,7 +1301,7 @@ int rp_buf_gpu_pending(uint64_t addr, uint64_t len) {
     if (!rp_pool_find(addr, len, &mem, &size)) return 0;
     uint64_t k = (uint64_t)(uintptr_t)mem, a = addr - k, b = a + len; int hit = 0;
     pthread_mutex_lock(&g_bmu);
-    struct shadow *s = nvn_hm_get(&g_shadow, &k);
+    struct shadow *s = shadow_peek(mem, size);
     if (s) {
         for (int i = 0; i < s->ngw && !hit; i++) hit = s->gw[i].off < b && a < s->gw[i].off + s->gw[i].len;
         if (!hit) hit = s->landing > s->nlr;

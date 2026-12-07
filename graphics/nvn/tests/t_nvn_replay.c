@@ -1209,6 +1209,7 @@ static int pm_check(uint64_t addr, uint64_t len) {   // 一次查找（两个入
 static uint32_t pm_rnd_state = 777;
 static uint32_t pm_rnd(void) { pm_rnd_state = pm_rnd_state * 1664525u + 1013904223u; return pm_rnd_state >> 8; }
 static void t_pool_memo(void) {
+    rp_pool_front_test_off(1);   // 这一整套核旧的 16 格备忘 / 全局快路，绕开 C 波的前置 8 格
     const uint64_t B = (uint64_t)(uintptr_t)g_pm_arena; int n0 = rp_pool_count();
     memset(g_pmr, 0, sizeof g_pmr);
     pm_flag(1);
@@ -1337,8 +1338,10 @@ static void t_pool_nested(void) {
         }
     }
     // ⑨ 快路：小池放回来，关掉备忘，查大池内、小池之后的地址两次——第二次必须走快路
+    //   （前置 8 格备忘也绕开：这两段专门核旧的 16 格备忘 / 全局快路自己的读数）
     nvn_be_pool_add(g_pn_arena + SMALL_OFF, SMALL);
     CHECK(rp_pool_count() == n0 + 2);
+    rp_pool_front_test_off(1);
     pm_flag(0);
     uint64_t fh0 = rp_pool_fast_hits();
     m = NULL; n = 0;
@@ -1368,6 +1371,7 @@ static void t_pool_nested(void) {
     CHECK(rp_pool_find(B + 0x800, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
     CHECK(rp_pool_fast_hits() == fh1 + 1);
     pm_flag(1);
+    rp_pool_front_test_off(0);
     nvn_be_pool_del(g_pn_arena + SMALL_OFF);
     CHECK(rp_pool_count() == n0 + 1);
     nvn_be_pool_del(g_pn_arena);

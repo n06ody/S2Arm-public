@@ -71,8 +71,15 @@ enum { POOL_MEMO_N = 16 };   // 2 的幂
 // 一个线程一份、整块放进同一个 _Thread_local 对象：每个 _Thread_local 变量在动态装载的 .so 里（安卓 dlopen 进来的游戏库）每次取址都要
 // 调一次 TLS 描述符的解析函数（linker64 里，约几十条指令、还要查 DTV 代际）。原先 memo 数组 / put / mru / hits / lookups / tick 是六个独立变量，
 // rp_pool_find 每次调用要解析五六次（真机取样 linker64 占回放线程 1.4%，样本全落在 rp_entry.c 取这几个变量的行上）；合成一个对象后每次调用只解析一次。
+// 每笔绘制的前置备忘（C 波方案 2）：8 格直接映射，键 = 查询地址 + 长度 + 池表代际。
+//   在 16 格线性备忘前面挡一层：同一笔里同一块缓冲被 cbuf 校验 / resolve / ubo 快照反复查，1 次哈希就答；
+//   每笔开头由 rp_pool_memo_draw_begin 推进 gen，上一笔的条目自然失效；加池 / 删池由 epoch 失效。
+enum { POOL_FRONT_N = 8 };
+struct pool_front { uint64_t addr, len, epoch, gen, mem, size; };
 typedef struct {
     pool_memo memo[POOL_MEMO_N];
+    struct pool_front front[POOL_FRONT_N];
+    uint64_t front_gen, front_hits, front_lookups;
     unsigned put, mru, tick;
     uint64_t hits, lookups;
     uint64_t fast_hits;
@@ -81,6 +88,8 @@ static _Thread_local pool_tls g_pool_tls;
 static pool_tls g_pool_own;   // nvk_hot_cheap：回放主线程用的这一份，不经 TLS（见 rp_exec.c rp_hot_own）
 int rp_hot_own(void);
 static pool_tls *pool_tls_cur(void) { return rp_hot_own() ? &g_pool_own : &g_pool_tls; }
+void rp_pool_memo_draw_begin(void) { pool_tls_cur()->front_gen++; }   // 每笔绘制开头：上一笔的前置备忘整体失效
+void rp_pool_front_stats(uint64_t *hits, uint64_t *lookups) { const pool_tls *t = pool_tls_cur(); if (hits) *hits = t->front_hits; if (lookups) *lookups = t->front_lookups; }
 static int g_pool_memo_on = -1;   // nvn_plat_flag("nvk_pool_memo", 1)：缺省开；每 4096 次查找重读一次（release 包里直接是缺省）
 void rp_pool_memo_stats(uint64_t *hits, uint64_t *lookups) { const pool_tls *t = pool_tls_cur(); *hits = t->hits; *lookups = t->lookups; }   // 调用线程自己的累计
 static int pool_find_memo(pool_tls *const t, uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
@@ -167,6 +176,44 @@ static int pool_find_fast(pool_tls *const t, uint64_t addr, uint64_t len, const 
     t->fast_hits++;
     return 1;
 }
+// 旧三层（16 格线性备忘 / 全局快路 / 锁内二分）：前置备忘关掉时（宿主专门核这三层）走它。
+static int pool_find_old(pool_tls *const t, uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
+    if (pool_find_memo(t, addr, len, mem, size) || pool_find_fast(t, addr, len, mem, size)) return 1;
+    pthread_mutex_lock(&g_mu);
+    const int hit = pool_find_locked(addr, len, mem, size);
+    pthread_mutex_unlock(&g_mu);
+    return hit;
+}
+// 前置备忘：先查 8 格直接映射，未中再走原 16 格 / 全局快路 / 锁内二分；命中后把本次 (地址, 长度, 代际) 记进对应格。
+//   rp_pool_front_test_off 只给宿主用例：旧三层自己的命中/快路读数需要绕开这一层才能核。
+static int g_pool_front_off;
+void rp_pool_front_test_off(int off) { __atomic_store_n(&g_pool_front_off, off, __ATOMIC_RELAXED); }
+static int pool_front_valid(const struct pool_front *f, uint64_t addr, uint64_t len, uint64_t ep, uint64_t gen) {
+    return f->gen == gen && f->epoch == ep && f->addr == addr && f->len == len;
+}
+static unsigned pool_front_slot(uint64_t addr) { return (unsigned)((addr * UINT64_C(0x9E3779B97F4A7C15)) >> 58) & (POOL_FRONT_N - 1); }
+int rp_pool_front_probe(uint64_t addr, uint64_t len) {   // 宿主：只看前置备忘这一格是否仍有效，不查后面的层、不填
+    pool_tls *const t = pool_tls_cur();
+    const uint64_t ep = __atomic_load_n(&g_pool_epoch, __ATOMIC_ACQUIRE);
+    return pool_front_valid(&t->front[pool_front_slot(addr)], addr, len, ep, t->front_gen);
+}
+static int pool_find_front(pool_tls *const t, uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
+    if (__atomic_load_n(&g_pool_front_off, __ATOMIC_RELAXED)) return pool_find_old(t, addr, len, mem, size);
+    const uint64_t ep = __atomic_load_n(&g_pool_epoch, __ATOMIC_ACQUIRE);
+    struct pool_front *f = &t->front[pool_front_slot(addr)];
+    t->front_lookups++;
+    if (pool_front_valid(f, addr, len, ep, t->front_gen)) {
+        t->front_hits++;
+        if (mem) *mem = (const uint8_t *)(uintptr_t)f->mem;
+        if (size) *size = f->size;
+        return 1;
+    }
+    const uint8_t *tm = NULL; uint64_t ts = 0;
+    const uint8_t **mp = mem ? mem : &tm; uint64_t *sp = size ? size : &ts;
+    const int hit = pool_find_old(t, addr, len, mp, sp);
+    if (hit) { f->gen = t->front_gen; f->epoch = ep; f->addr = addr; f->len = len; f->mem = (uint64_t)(uintptr_t)*mp; f->size = *sp; }
+    return hit;
+}
 void nvn_be_pool_add(const void *mem, uint64_t size) {
     if (!mem || !size) return;
     pthread_mutex_lock(&g_mu);
@@ -208,23 +255,12 @@ void nvn_be_pool_del(const void *mem) {
 }
 int nvn_be_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) {
     const uint8_t *mem = NULL; uint64_t size = 0;
-    pool_tls *const t = pool_tls_cur();
-    int hit = pool_find_memo(t, addr, len, &mem, &size) || pool_find_fast(t, addr, len, &mem, &size);
-    if (!hit) {
-        pthread_mutex_lock(&g_mu);
-        hit = pool_find_locked(addr, len, &mem, &size);
-        pthread_mutex_unlock(&g_mu);
-    }
+    const int hit = pool_find_front(pool_tls_cur(), addr, len, &mem, &size);
     if (hit) { if (buf) *buf = (void *)(uintptr_t)mem; if (off) *off = addr - (uint64_t)(uintptr_t)mem; }
     return hit;
 }
 int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
-    pool_tls *const t = pool_tls_cur();
-    if (pool_find_memo(t, addr, len, mem, size) || pool_find_fast(t, addr, len, mem, size)) return 1;
-    pthread_mutex_lock(&g_mu);
-    int hit = pool_find_locked(addr, len, mem, size);
-    pthread_mutex_unlock(&g_mu);
-    return hit;
+    return pool_find_front(pool_tls_cur(), addr, len, mem, size);
 }
 // NULL 取池表代际；非空要求整份镜像的后备恰由一个池登记覆盖，含嵌套、同起点池在内的别名都不作证明。
 uint64_t rp_pool_mirror_epoch(const uint8_t *mem, uint64_t size) {
