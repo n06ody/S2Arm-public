@@ -131,7 +131,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice d,c
     if(observed_command){PFN_vkVoidFunction hook=observed_command(name);if(hook)return hook;}
 #define OBS_PROC(f) if(!strcmp(name,#f))return (PFN_vkVoidFunction)__wrap_##f
     OBS_PROC(vkCmdBeginRenderPass);OBS_PROC(vkCmdBindDescriptorSets);
-    OBS_PROC(vkCmdDraw);OBS_PROC(vkCmdCopyImage);
+    OBS_PROC(vkCmdDraw);OBS_PROC(vkCmdCopyImage);OBS_PROC(vkUpdateDescriptorSets);
 #undef OBS_PROC
     return real;
 }
