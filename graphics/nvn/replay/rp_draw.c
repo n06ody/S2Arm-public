@@ -1756,6 +1756,45 @@ static const char *uboa_snapshot(const nvn_gpu_layout_ent *e, int st, uint64_t *
 static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st, uint32_t base_instance,
                          const nvn_gpu_view *tv, const nvn_gpu_samp *ts, const uint64_t *uboa, const void *rec);
 static int g_bind_vac; static nvn_gpu_binding g_vac_b[3];   // 顶点存储拆分的计算版这一组（定义与说明见 vac_dispatch）
+static unsigned g_bind_patch_n;   // 「整组沿用 + 只刷新常量缓冲」快补的命中次数（只给用例 / 读数）
+#ifdef S2A_TEST_SEL_MEMO
+unsigned rp_test_bind_patch_hits(void) { return g_bind_patch_n; }
+#endif
+// 只重建一项常量缓冲绑定：完整构造与「整组沿用 + 只有常量缓冲变」的快补共用同一份，
+// 跳过条件 / 暂存口径 / g_lb 记录不会两边走样。o 已清零并填好 ent / cls；成功 1，具名跳过 0（已记未接）。
+static int cbuf_bind_one(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st, uint32_t i,
+                         nvn_gpu_binding *o, nvn_gpu_slice *sl_out, const void *rec) {
+    (void)R;
+    const int gfx = st < RP_PROG_STAGES && !g_bind_vac;
+    const nvn_gpu_layout_ent *e = &rp_prog_ent(pg, pi)[i];
+    const uint64_t cbuf_t0 = g_btm ? dt_now() : 0;
+    const p_bind_buf *ub = &rp_S.ubo[st][e->src_reg];
+    if (sl_out) sl_out->cpu = NULL;
+    if (gfx && i < RP_PROG_ENT_MAX) g_lb[pi].ub_staged[i] = 0;
+    if (!ub->addr || !ub->size) return skip("uniform_buffer_unbound", rec);
+    // 用户常量缓冲声明为 64 KiB（MAX_UNIFORM_BUFFER_SIZE、Ryujinx ConstantBufferSize）。
+    const uint64_t len = cbuf_len(ub);   // 与准备阶段同一个有效长度
+    const nvn_gpu_caps *cp = caps_cached();
+    // 设备范围不能作为裁剪上限，否则着色器仍可能访问被截掉的字节。在交给后端前具名跳过此笔，避免后端的范围错误使整段作废。
+    if (cp->max_ubo_range && len > cp->max_ubo_range) return skip("uniform_buffer_exceeds_device_range", rec);
+    if (!rp_pool_find(ub->addr, len, NULL, NULL)) return skip("uniform_buffer_outside_pools", rec);
+    rp_perf_add(RP_PERF_UBO_N, 1); rp_perf_add(RP_PERF_UBO_KB, len >> 10);
+    const enum cbuf_source source = cbuf_mirror(c, st, i, ub, o);
+    if (source == CBUF_MIRROR) {
+        rp_perf_add(RP_PERF_UBO_MIRROR_N, 1);
+        if (g_btm) g_bt[4] += dt_now() - cbuf_t0;
+        return 1;
+    }
+    if (source == CBUF_UNPREPARED) nvn_unimpl("draw", "uniform_gpu_pending_unprepared", rec);
+    if (source != CBUF_STAGED) nvn_unimpl("draw", "uniform_gpu_pending_unaligned", rec);
+    nvn_gpu_slice sl;
+    if (!slc_get(c, ub->addr, len, (const void *)(uintptr_t)ub->addr, &sl)) return skip("arena_alloc_failed", rec);
+    if (gfx && i < RP_PROG_ENT_MAX) { g_lb[pi].ub_a[i] = ub->addr; g_lb[pi].ub_s[i] = ub->size; g_lb[pi].ub_staged[i] = 1; }
+    o->u.b.buf = sl.buf; o->u.b.off = sl.off; o->u.b.len = len;
+    if (sl_out) *sl_out = sl;
+    if (g_btm) g_bt[4] += dt_now() - cbuf_t0;
+    return 1;
+}
 static int vac_dispatch(nvn_gpu_cmd c, const struct rp_prog *gp, const p_draw *dr, const p_draw_idx *di, const void *rec);
 #define g_spill     (R->spill)
 #define g_spill_len (R->spill_len)   // 本次派发的共享内存溢出缓冲（rp_dispatch 分配，绑定时用；0 = 没有）
@@ -1805,6 +1844,30 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
     if (keep && !patch_ubo && flag_read("nvk_bind_fast")) {
         if (fast_items_ok(R, pg, pi, st, tv, ts)) { if (g_pipe_set) rp_perf_add(RP_PERF_KEEP_F_PIPESET, 1); rp_perf_add(RP_PERF_BIND_FAST, 1); return 1; }
         rp_perf_add(RP_PERF_KEEP_F_ITEMS, 1);
+    }
+    // UBO 快补：上一组还能沿用、这一笔只变了常量缓冲（rp_args_ubo）。非 CBUF 项由 fast_items_ok 逐项核过
+    // （它天然跳过 CBUF），直接在 g_lb[pi].b 上刷新 CBUF 槽再整组交后端，省掉 memset / 全项 switch / 整组 memcpy。
+    // 边界：C1 / DRV0 / SUPPORT 受 keep 的代际与段号约束；推送常量变化会清 g_bind_keep，走不到这里；
+    // UBO 有没有绑变了时 cbuf_bind_one 按原路具名跳过，失败一律 g_lb.ok=0，下一笔完整重建，不留半更新的脏态。
+    if (gfx && keep && patch_ubo && flag_read("nvk_bind_fast") && !bind_part_mode() && fast_items_ok(R, pg, pi, st, tv, ts)) {
+        if (g_lb[pi].n > RP_PROG_ENT_MAX) { g_lb[pi].ok = 0; return skip("bind_patch_slot_lost", rec); }
+        for (uint32_t i = 0; i < pg->nent[pi]; i++) {
+            const nvn_gpu_layout_ent *e = &rp_prog_ent(pg, pi)[i];
+            if (e->src_kind != NVN_RB_CBUF) continue;
+            const uint32_t at = g_lb[pi].bof[i];
+            if (at >= g_lb[pi].n || at >= RP_PROG_ENT_MAX) { g_lb[pi].ok = 0; return skip("bind_patch_slot_lost", rec); }
+            nvn_gpu_binding *const o = &g_lb[pi].b[at];
+            memset(o, 0, sizeof *o); o->ent = (uint16_t)i; o->cls = e->cls;
+            nvn_gpu_slice sl = {0};
+            if (!cbuf_bind_one(R, c, pg, pi, st, i, o, &sl, rec)) { g_lb[pi].ok = 0; return 0; }
+            if (i < RP_PROG_ENT_MAX) g_lb[pi].cpu[i] = sl.cpu;
+        }
+        g_bind_patch_n++;
+        rp_perf_add(RP_PERF_BIND_FAST, 1);
+        const nvn_gpu_stage gst_p = st == 5 || g_bind_vac ? NVN_GPU_SH_CS : (nvn_gpu_stage)st;
+        { const uint64_t bb = g_btm ? dt_now() : 0; nvn_gpu_bind(c, gst_p, g_lb[pi].b, g_lb[pi].n);
+          if (g_btm) { const uint64_t be = dt_now(); g_bt[1] += be - bb; g_bt[2]++; } }
+        return 1;
     }
     // 空阶段：后端手里本来就是零条时，换程序 / 代号 / 首实例都不用再发一次零条。
     //   上一组非空（n != 0）或不可信（!ok）时仍走完整构造，必须发零条把旧绑定清掉（见绘制循环的注释）。
@@ -2022,31 +2085,9 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
                 if (!slc_get_x(c, 0x0100000000000000ull | (uint64_t)pc << 55 | rp_S.push_ver[pc][k], NVN2_PUSH_BYTES, rp_S.push[pc][k], &sl, 1))
                     return skip("arena_alloc_failed", rec);
                 o->u.b.buf = sl.buf; o->u.b.off = sl.off; o->u.b.len = NVN2_PUSH_BYTES; break; }
-            case NVN_RB_CBUF: {
-                const uint64_t cbuf_t0 = btm ? dt_now() : 0;
-                const p_bind_buf *ub = &rp_S.ubo[st][e->src_reg];
-                if (gfx && i < RP_PROG_ENT_MAX) g_lb[pi].ub_staged[i] = 0;
-                if (!ub->addr || !ub->size) return skip("uniform_buffer_unbound", rec);
-                // 用户常量缓冲声明为 64 KiB（MAX_UNIFORM_BUFFER_SIZE、Ryujinx ConstantBufferSize）。
-                const uint64_t len = cbuf_len(ub);   // 与准备阶段同一个有效长度
-                const nvn_gpu_caps *cp = caps_cached();
-                // 设备范围不能作为裁剪上限，否则着色器仍可能访问被截掉的字节。
-                // 在交给后端前具名跳过此笔，避免后端的范围错误使整段作废。
-                if (cp->max_ubo_range && len > cp->max_ubo_range) return skip("uniform_buffer_exceeds_device_range", rec);
-                if (!rp_pool_find(ub->addr, len, NULL, NULL)) return skip("uniform_buffer_outside_pools", rec);
-                rp_perf_add(RP_PERF_UBO_N, 1); rp_perf_add(RP_PERF_UBO_KB, len >> 10);
-                const enum cbuf_source source = cbuf_mirror(c, st, i, ub, o);
-                if (source == CBUF_MIRROR) {
-                    rp_perf_add(RP_PERF_UBO_MIRROR_N, 1);
-                    if (btm) g_bt[4] += dt_now() - cbuf_t0;
-                    break;
-                }
-                if (source == CBUF_UNPREPARED) nvn_unimpl("draw", "uniform_gpu_pending_unprepared", rec);
-                if (source != CBUF_STAGED) nvn_unimpl("draw", "uniform_gpu_pending_unaligned", rec);
-                // 暂存编码时看到的内容，按序的 OP_UPDATE_UB 之后会取新值。
-                if (gfx && i < RP_PROG_ENT_MAX) { g_lb[pi].ub_a[i] = ub->addr; g_lb[pi].ub_s[i] = ub->size; g_lb[pi].ub_staged[i] = 1; }
-                if (!slc_get(c, ub->addr, len, (const void *)(uintptr_t)ub->addr, &sl)) return skip("arena_alloc_failed", rec);
-                o->u.b.buf = sl.buf; o->u.b.off = sl.off; o->u.b.len = len; if (btm) g_bt[4] += dt_now() - cbuf_t0; break; }
+            case NVN_RB_CBUF:
+                if (!cbuf_bind_one(R, c, pg, pi, st, i, o, &sl, rec)) return 0;
+                break;
             case NVN_RB_VAC:   // 顶点存储拆分的保留位：vac_dispatch 按这一笔现填（0 vb_info / 1 vertex_output / 2 索引缓冲纹理）
                 if (!g_bind_vac || e->src_reg >= 3 || g_vac_b[e->src_reg].cls != e->cls) return skip("vertex_compute_reserved_unprepared", rec);
                 *o = g_vac_b[e->src_reg]; o->ent = (uint16_t)i; break;
@@ -2105,7 +2146,8 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
     if (gfx) {
         // 和上一笔逐项相同、管线也没重设：后端手里的就是这一组，不用再发
         const int same = keep && !has_tbuf && !npool && g_lb[pi].n == n && !memcmp(g_lb[pi].b, b, (size_t)n * sizeof *b);
-        g_lb[pi].c = c; g_lb[pi].seg = rp_seg_serial(); g_lb[pi].gen = rp_cpu_write_gen; g_lb[pi].reg_gen = rp_tex_reg_gen(); g_lb[pi].pg = pg; g_lb[pi].base_instance = base_instance; g_lb[pi].n = n; g_lb[pi].ok = !has_tbuf && !g_ind_drv_ok[st];   // #941：用 GPU 写出 DRV0 的这一组不留作下一笔沿用；纹素缓冲视图是本笔临时建的，也不留
+        g_lb[pi].c = c; g_lb[pi].seg = rp_seg_serial(); g_lb[pi].gen = rp_cpu_write_gen; g_lb[pi].reg_gen = rp_tex_reg_gen(); g_lb[pi].pg = pg; g_lb[pi].base_instance = base_instance; g_lb[pi].n = n; g_lb[pi].ok = !has_tbuf && !g_ind_drv_ok[st];
+        // #941：用 GPU 写出 DRV0 的这一组不留作下一笔沿用；纹素缓冲视图是本笔临时建的，也不留
         if (same) { rp_perf_add(RP_PERF_BIND_SKIP, 1); return 1; }
         memcpy(g_lb[pi].b, b, (size_t)n * sizeof *b);
     }

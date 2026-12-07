@@ -5859,6 +5859,45 @@ static __attribute__((unused)) void t_bind_dirty_split(int mode) {   // 只在 -
     CHECK(nlog == 3 && got[0] == 0x11 && got[1] == 0x22 && got[2] == 0x33);
     g_snap_prog = NULL; pass_fresh();
 }
+// 整组沿用 + 只有常量缓冲变时的绑定快补（rp_draw.c bind_stage_at 的 patch 分支）：
+//   同一程序同一段，先绑 UBO A + 贴图 A 画一笔；第二笔同时换 UBO B 与贴图 B（fast_items_ok 必须失败 → 完整重建）；
+//   第三笔只换 UBO C（贴图仍是 B）→ 走快补：只在 g_lb 里刷新 CBUF 槽，贴图保持 B，UBO 内容换成 0x33。
+//   期望：draws 3、FS 绑定 3 次、快补正好命中 1 次（第二笔不算）、第三笔绑出去的是 B 的视图与 0x33 的 512 字节。
+unsigned rp_test_bind_patch_hits(void);
+static void t_bind_ubo_patch(void) {
+    pass_fresh(); g_gdraws = g_resolves = g_resolve_rc = 0; g_arena_used = 0;
+    memset(g_bind_calls, 0, sizeof g_bind_calls); memset(g_nfb, 0, sizeof g_nfb);
+    memset(g_pmem, 0, sizeof g_pmem); nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    const uint64_t base = (uint64_t)(uintptr_t)g_pmem, at[3] = { base + PG, base + PG + 1024, base + PG + 2048 };
+    for (int k = 0; k < 3; k++) memset(g_pmem + PG + 1024 * k, 0x11 * (k + 1), 512);
+    tex_t ta = mk_tex(881, 0x10000, NVN_FORMAT_RGBA8, 16, 16, 1, 0), tb = mk_tex(882, 0x20000, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    samp_par sp; memset(&sp, 0, sizeof sp);
+    nvn_be_reg_tex(71, &ta, NULL); nvn_be_reg_tex(72, &tb, NULL); nvn_be_reg_samp(3, &sp);
+    prog_t pg; memset(&pg, 0, sizeof pg); pg.magic = MAGIC('P','R','O','G'); pg.serial = 2301; pg.nstage = 2;
+    g_snap_prog = &pg; g_snap_ok = 3; memset(g_snap_keys, 0, sizeof g_snap_keys); memset(g_snap_stage, 0xff, sizeof g_snap_stage);
+    for (int i = 0; i < 2; i++) { g_snap_stage[i] = (uint8_t)i; g_snap_keys[i][0] = (uint8_t)(0x81 + i); }
+    stream s = {0}; q_env(&s);
+    g_fprog.nent[1] = 2;
+    g_fprog.ent[1][0].cls = NVN_GPU_RES_UBO; g_fprog.ent[1][0].src_kind = NVN_RB_CBUF; g_fprog.ent[1][0].src_reg = 0; g_fprog.ent[1][0].src_reg2 = UINT16_MAX; g_fprog.ent[1][0].count = 1;
+    g_fprog.ent[1][1].cls = NVN_GPU_RES_TEX_SAMP; g_fprog.ent[1][1].src_kind = NVN_RB_TEX; g_fprog.ent[1][1].src_reg = 5; g_fprog.ent[1][1].src_reg2 = UINT16_MAX; g_fprog.ent[1][1].count = 1;
+    p_bind_program_id *id = put(&s, OP_BIND_PROGRAM, sizeof *id); id->prog = &pg; id->serial = pg.serial; id->stages = 0x1f;
+    p_bind_buf *ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = 1; ub->index = 0; ub->addr = at[0]; ub->size = 512;
+    p_bind_handles *bh = put(&s, OP_BIND_TEX, sizeof *bh); bh->stage = 1; bh->first = 5; bh->n = 1; bh->h[0] = 71 | 3 << 20;
+    q_draw(&s);
+    ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = 1; ub->index = 0; ub->addr = at[1]; ub->size = 512;
+    bh = put(&s, OP_BIND_TEX, sizeof *bh); bh->stage = 1; bh->first = 5; bh->n = 1; bh->h[0] = 72 | 3 << 20;
+    q_draw(&s);                                    // 贴图也变了：不许走快补
+    ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = 1; ub->index = 0; ub->addr = at[2]; ub->size = 512;
+    q_draw(&s);                                    // 只换 UBO：走快补
+    end(&s);
+    const unsigned p0 = rp_test_bind_patch_hits();
+    submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == 3 && g_bind_calls[1] == 3);
+    CHECK(rp_test_bind_patch_hits() == p0 + 1);    // 只有第三笔命中
+    CHECK(g_nfb[1] == 2 && g_fb[1][0].u.b.len == 512 && g_arena[g_fb[1][0].u.b.off] == 0x33);
+    CHECK(g_fb[1][1].u.ts.view && ((const struct nvn_gpu_view_s *)g_fb[1][1].u.ts.view)->of == rp_tex_backend_by_serial(882));
+    g_snap_prog = NULL; pass_fresh();
+}
 // 热覆写 UBO 页预测表（g_ubf_hot，4 KiB 页粒度，开关 nvk_ub_opt）：
 // 同一 4 KiB 页连续被 OP_UPDATE_UB 撞车代拷 2 次后，后续绘制绕过异步 OP_FILL 直接就地拷（不再产生无效 OP_FILL 与代拷/等待），
 // 另一页未撞车的冷 UBO 仍保持异步 OP_FILL；关掉 nvk_ub_opt 后全部退回异步 OP_FILL。
@@ -12017,6 +12056,11 @@ int main(int argc, char **argv) {
         return g_fail != 0;
     }
 #endif
+    if (argc == 2 && !strcmp(argv[1], "--ubo-patch")) {   // 开发 / 取证：只跑 UBO 快补用例
+        t_bind_ubo_patch();
+        printf("UBO patch only: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--bindless-inc")) {
         t_pool_table_inc();
         printf("bindless incremental: %d checks, %d failures\n", g_checks, g_fail);
@@ -12084,6 +12128,7 @@ int main(int argc, char **argv) {
     t_jump_call(); t_call_reused();
     t_bad_record();
     t_dirty_bits();
+    t_bind_ubo_patch();   // 整组沿用 + 只换 UBO：贴图变化必须走完整重建，只换 UBO 才走快补
     t_deferred_bind();
     t_program_stages();
     t_program_bind_stages();
