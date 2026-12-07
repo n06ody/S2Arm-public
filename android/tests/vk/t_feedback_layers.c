@@ -33,6 +33,7 @@ int main(void) {
         cmd.pass_layers = cases[i].pass_layers;
         cmd.pass_desc.ncolor = 1;
         cmd.pass_desc.color[0].view = &att;
+        cmd.att_img_mask = nvn_vk_att_img_bit((uintptr_t)tex.image);   // 非空附件必须在掩码里（无假阴性）
         cmd.feedback_read_on = 1;
         uint16_t read_mask = 0;
         int skipped = 0;
@@ -41,6 +42,37 @@ int main(void) {
         if (!ok || skipped || attached != cases[i].overlap || read_mask != cases[i].overlap) {
             fprintf(stderr, "FAIL %s: attached=%d read_mask=%u expected=%d\n", cases[i].name,
                     attached, read_mask, cases[i].overlap);
+            errors++;
+        }
+    }
+    {   // 空附件掩码：没有附件，任何绑定都不重叠；feedback_add 直接拒绝，不产生只读位 / 免拷
+        static struct nvn_gpu_cmd_s empty;
+        struct nvn_gpu_tex_s tex = {.aspect=VK_IMAGE_ASPECT_COLOR_BIT, .image=(VkImage)(uintptr_t)1};
+        struct nvn_gpu_view_s view = {.tex=&tex};
+        uint16_t read_mask = 0;
+        int skipped = 0;
+        int ok = feedback_add(&empty, &view, 0, 0, &read_mask, 0, &skipped);
+        if (!ok || read_mask || skipped) {
+            fprintf(stderr, "FAIL empty mask: ok=%d read_mask=%u skipped=%d\n", ok, read_mask, skipped);
+            errors++;
+        }
+    }
+    {   // 不同 image：掩码只含附件图，采样视图是另一张图 → 过滤器直接判不重叠（无假阴性）
+        static struct nvn_gpu_cmd_s other;
+        struct nvn_gpu_tex_s att_tex = {.image=(VkImage)(uintptr_t)1}, view_tex = {.image=(VkImage)(uintptr_t)2};
+        struct nvn_gpu_view_s att = {.tex=&att_tex, .levels=1, .layers=1};
+        struct nvn_gpu_view_s view = {.tex=&view_tex, .aspect=VK_IMAGE_ASPECT_COLOR_BIT, .levels=1, .layers=1};
+        other.att_img_mask = nvn_vk_att_img_bit((uintptr_t)att_tex.image);
+        other.pass_layers = 1;
+        other.pass_desc.ncolor = 1;
+        other.pass_desc.color[0].view = &att;
+        uint16_t read_mask = 0;
+        int skipped = 0;
+        int attached = feedback_attached(&other, &view);
+        int ok = feedback_add(&other, &view, 0, 0, &read_mask, 0, &skipped);
+        if (!ok || attached || read_mask || skipped) {
+            fprintf(stderr, "FAIL different image: ok=%d attached=%d read_mask=%u skipped=%d\n",
+                    ok, attached, read_mask, skipped);
             errors++;
         }
     }
