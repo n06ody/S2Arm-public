@@ -9,6 +9,9 @@ const char *rp_op_name(uint32_t op);   // 录制命令名（"OP_DRAW" …）；�
 int rp_pool_count(void);                // 已登记的内存池个数
 uint64_t rp_pool_fast_hits(void);       // 调用线程的快路命中累计（只读；测试与调优观测点）
 void rp_pool_memo_stats(uint64_t *hits, uint64_t *lookups);   // 池查找的线程内备忘（rp_entry.c）：调用线程自己的累计命中数、查找数
+uint64_t rp_pool_memo_steps(void);   // 宿主用例：池备忘累计扫过的槽数（MTF 后平均探测步数应下降）
+void rp_pool_memo_test_reset(void);  // 宿主用例：清空调用线程的备忘与计数
+void rp_pool_memo_test_reset_stats(void);   // 宿主用例：只清计数，保留已填的备忘（预热后量平均探测步数）
 int rp_tex_live_n(void);                // 活贴图对象个数（只是登记数，不等于已建图的个数）
 int rp_depth_zero(void);                // NVN 深度模式：1 = 近平面为 0
 int rp_origin_lower_left(void);         // NVN 窗口原点：1 = 左下

@@ -73,8 +73,8 @@ enum { POOL_MEMO_N = 16 };   // 2 的幂
 // rp_pool_find 每次调用要解析五六次（真机取样 linker64 占回放线程 1.4%，样本全落在 rp_entry.c 取这几个变量的行上）；合成一个对象后每次调用只解析一次。
 typedef struct {
     pool_memo memo[POOL_MEMO_N];
-    unsigned put, mru, tick;
-    uint64_t hits, lookups;
+    unsigned put, tick;
+    uint64_t hits, lookups, steps;   // steps：实际扫过的 memo 槽数（宿主用例核 MTF 后的平均探测步数）
     uint64_t fast_hits;
 } pool_tls;
 static _Thread_local pool_tls g_pool_tls;
@@ -83,18 +83,26 @@ int rp_hot_own(void);
 static pool_tls *pool_tls_cur(void) { return rp_hot_own() ? &g_pool_own : &g_pool_tls; }
 static int g_pool_memo_on = -1;   // nvn_plat_flag("nvk_pool_memo", 1)：缺省开；每 4096 次查找重读一次（release 包里直接是缺省）
 void rp_pool_memo_stats(uint64_t *hits, uint64_t *lookups) { const pool_tls *t = pool_tls_cur(); *hits = t->hits; *lookups = t->lookups; }   // 调用线程自己的累计
+uint64_t rp_pool_memo_steps(void) { return pool_tls_cur()->steps; }   // 宿主用例：扫过的槽数（MTF 后应明显下降）
+void rp_pool_memo_test_reset(void) { pool_tls *t = pool_tls_cur(); memset(t->memo, 0, sizeof t->memo); t->put = t->tick = 0; t->hits = t->lookups = t->steps = 0; }
+void rp_pool_memo_test_reset_stats(void) { pool_tls *t = pool_tls_cur(); t->hits = t->lookups = t->steps = 0; }
 static int pool_find_memo(pool_tls *const t, uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
     int on = __atomic_load_n(&g_pool_memo_on, __ATOMIC_RELAXED);
     if (on < 0 || !(++t->tick & 4095)) { on = nvn_plat_flag("nvk_pool_memo", 1) != 0; __atomic_store_n(&g_pool_memo_on, on, __ATOMIC_RELAXED); }
     if (!on) return 0;
     t->lookups++;
     const uint64_t ep = __atomic_load_n(&g_pool_epoch, __ATOMIC_ACQUIRE);
-    for (unsigned j = 0; j < POOL_MEMO_N; j++) {
-        const unsigned i = (t->mru + j) & (POOL_MEMO_N - 1);   // 先看上次命中的那一项：相邻两次查找多半在同一个池
-        const pool_memo *m = &t->memo[i];
+    // MTF：命中就换到槽 0，热工作集（顶点 / UBO / IB / SSBO 3–4 个池）稳定聚在槽 0..3。
+    // 原实现只把 mru 设成命中槽、不搬条目：4 个池交替时 mru 在 0/5/11/14 间跳，每笔扫 4–12 槽。
+    for (unsigned i = 0; i < POOL_MEMO_N; i++) {
+        t->steps++;
+        pool_memo *m = &t->memo[i];
         if (m->epoch != ep || addr < m->lo || addr >= m->lim) continue;
         if (addr - m->a > m->n || len > m->n - (addr - m->a)) continue;   // 区间内但装不下：池可能嵌套，看后面的记录，都不行再落回锁内
-        t->mru = i; t->hits++;
+        t->hits++;
+        if (i) {   // 前移一步：反复命中后热工作集自然聚到槽 0..3，扫描从 0 起、无取模
+            const pool_memo hit = *m; *m = t->memo[i - 1]; t->memo[i - 1] = hit; m = &t->memo[i - 1];
+        }
         if (mem) *mem = (const uint8_t *)(uintptr_t)m->a;
         if (size) *size = m->n;
         return 1;

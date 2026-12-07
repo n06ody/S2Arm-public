@@ -1281,6 +1281,38 @@ static void t_pool_memo(void) {
     CHECK(rp_pool_count() == n0);
 }
 
+// 池备忘 MTF：先填满 16 槽，再反复查槽 0/5/11/14 的 4 个热池。命中即搬到槽 0 后，热工作集聚在
+// 槽 0..3，平均探测步数应 <= 4；原实现从上次命中的 mru 继续扫，4 个热池会扫 5–8 步。
+static void t_pool_memo_mtf(void) {
+    const uint64_t B = (uint64_t)(uintptr_t)g_pm_arena;
+    const int n0 = rp_pool_count();
+    pm_flag(1);
+    for (int i = 0; i < 16; i++) pm_add(i, 0x1000 + (uint64_t)i * 0x800, 0x400);
+    rp_pool_memo_test_reset();
+    for (int i = 0; i < 16; i++) {   // 每个池查一次：16 个条目落进槽 0..15
+        const uint8_t *m = NULL; uint64_t n = 0;
+        CHECK(rp_pool_find(B + 0x1000 + (uint64_t)i * 0x800 + 0x100, 0x40, &m, &n) &&
+              m == g_pm_arena + 0x1000 + (uint64_t)i * 0x800 && n == 0x400);
+    }
+    static const int hot[4] = {0, 5, 11, 14};
+    for (int round = 0; round < 20; round++) for (int k = 0; k < 4; k++) {   // 热身：热池一步步前移到槽 0..3
+        const int i = hot[k]; const uint8_t *m = NULL; uint64_t n = 0;
+        CHECK(rp_pool_find(B + 0x1000 + (uint64_t)i * 0x800 + 0x100, 0x40, &m, &n) &&
+              m == g_pm_arena + 0x1000 + (uint64_t)i * 0x800 && n == 0x400);
+    }
+    rp_pool_memo_test_reset_stats();
+    for (int round = 0; round < 100; round++) for (int k = 0; k < 4; k++) {
+        const int i = hot[k]; const uint8_t *m = NULL; uint64_t n = 0;
+        CHECK(rp_pool_find(B + 0x1000 + (uint64_t)i * 0x800 + 0x100, 0x40, &m, &n) &&
+              m == g_pm_arena + 0x1000 + (uint64_t)i * 0x800 && n == 0x400);
+    }
+    const uint64_t steps = rp_pool_memo_steps(), lookups = pm_lookups();
+    printf("pool memo MTF: lookups=%llu steps=%llu avg=%.2f\n", (unsigned long long)lookups, (unsigned long long)steps, lookups ? (double)steps / (double)lookups : 0.0);
+    CHECK(lookups == 400 && steps <= lookups * 4);
+    for (int i = 0; i < 16; i++) pm_del(i);
+    CHECK(rp_pool_count() == n0);
+}
+
 // ---------- 嵌套池：一个池的存储落在另一个池的区间里（#1345） ----------
 // 契约：命中的是「起点不超过地址、且真正覆盖 [addr, addr+len) 的池里起点最大的那个」。
 // 旧实现只取「起点不超过地址的最后一个池」，候选装不下就返回 0——大池会被区间内的小池遮蔽。
@@ -11882,6 +11914,7 @@ int main(int argc, char **argv) {
     t_pools();
     t_pool_many();
     t_pool_memo();
+    t_pool_memo_mtf();
     t_pool_nested();
     t_tex_init_registers_only();
     t_alias();
