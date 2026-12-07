@@ -71,6 +71,7 @@
 #include "../../../runtime/src/s2a_sha256.h"
 _Static_assert(NVN_GPU_CONTRACT_VERSION == 32, "核对 Vulkan 后端与新版 NVN GPU 契约");
 #include "nvn_vk_pass_dep.h"
+#include "nvn_vk_bind_skip.h"   // 按阶段跳过 write_binds 的判据（宿主真值表单测见 android/tests/bind_skip_test.py）
 // 通道外部依赖只挡片元阶段（pass_deps）：下一个通道的顶点 / 分块可以和上一个通道的片元重叠，不再每开一个通道排空一次
 //   （0100F2C0115B6000 洞穴每帧 130 个通道，小通道每个 0.05–0.07 ms 固定开销；放松上限 GPU 忙 31.4 → 27.8 ms）。
 // 代价是「顶点前各阶段要读的东西，此前的写还没对顶点阶段可见」时要自己补屏障（判定见 nvn_vk_pass_dep.h）：
@@ -314,6 +315,7 @@ struct nvn_gpu_pipe_s {
     uint32_t nset;
     nvn_gpu_layout_ent *stage_ents[6];
     int16_t *stage_dyn[6];   // 动态 UBO 偏移（#1233）：与 stage_ents 同下标，>= 0 = 这一项是动态 UBO、值是它在所属组里的动态序号起点（按 binding 升序累加个数）；-1 = 静态；整条管线不用动态时为 NULL
+    uint32_t stage_set_mask[6];   // 每个阶段布局项落在哪些组（1 << set）：这一阶段没有脏组 / 动态偏移 / 纹素项时 write_binds 可以整段跳过（见 bind_descriptor_groups）
     uint8_t ndyn[4];         // 每组的动态描述符个数
     uint8_t dyn_all;         // 整条管线布局里动态描述符总数（≤ 设备 maxDescriptorSetUniformBuffersDynamic 且 ≤ 32）；0 = 这条管线的 UBO 都是静态的
     struct reflected_binding *stage_reflection[6];
@@ -6452,6 +6454,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
     for (int st = 0; st < 5; st++)
         for (uint32_t i = 0; i < p->stage_nent[st] && p->stage_ents[st]; i++) {
             const nvn_gpu_layout_ent *e = &p->stage_ents[st][i];
+            p->stage_set_mask[st] |= 1u << e->set;
             const int img = e->cls == NVN_GPU_RES_TEX || e->cls == NVN_GPU_RES_TEX_SAMP || e->cls == NVN_GPU_RES_IMAGE;
             const int wr = (e->access & NVN_GPU_ACC_W) != 0;
             if (st != NVN_GPU_SH_FS && (img || wr)) p->pd_prefrag = 1;
@@ -6830,6 +6833,7 @@ static nvn_gpu_rc cpipe_build(const nvn_gpu_stage_desc *cs, int mode, nvn_gpu_pi
             return fail(err, NVN_GPU_E_OOM, "计算管线阶段布局分配失败");
         }
         memcpy(p->stage_ents[NVN_GPU_SH_CS], sh->ents, (size_t)sh->nent * sizeof *sh->ents);
+        for (uint32_t i = 0; i < sh->nent; i++) p->stage_set_mask[NVN_GPU_SH_CS] |= 1u << sh->ents[i].set;
         if (sh->reflection) {
             p->stage_reflection[NVN_GPU_SH_CS] = calloc(sh->nent, sizeof *p->stage_reflection[NVN_GPU_SH_CS]);
             if (!p->stage_reflection[NVN_GPU_SH_CS]) {
@@ -8209,6 +8213,8 @@ static int bind_descriptor_groups(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_
     VkWriteDescriptorSet wr[6 * 64]; VkDescriptorImageInfo ii[6 * 64]; VkDescriptorBufferInfo bi[6 * 64];
     uint32_t nw = 0;
     for (int st = compute ? NVN_GPU_SH_CS : 0; st < (compute ? NVN_GPU_SH_CS + 1 : 5); st++) {
+        if (nvn_vk_bind_stage_skip(dirty, p->stage_set_mask[st], p->stage_dyn[st] != NULL, p->texel_binds,
+                                   p->stage_nent[st], c->nbinds[st])) continue;
         int n = write_binds(c, p, st, dirty, mark, wr + nw, ii + nw, bi + nw, sig);
         if (n < 0) return 0;
         nw += (uint32_t)n;

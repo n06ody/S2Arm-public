@@ -407,6 +407,8 @@ s2a_gate_step "$out/spv-workgroup-bytes-test"
 s2a_gate_step "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$android_dir/native/direct" -I "$repo_dir/graphics/third_party/spirv_cross" \
     "$android_dir/tests/t_spv_compliance.c" -o "$out/spv-compliance-test"
 s2a_gate_step "$out/spv-compliance-test"
+# 描述符绑定按阶段跳过判据（nvn_vk_bind_skip.h）：脏组 / 动态 UBO / 纹素缓冲 / 空阶段带绑定四类不跳，5 个点变异各改一处必红（纯宿主 C）
+s2a_gate_step "$PY" "$android_dir/tests/bind_skip_test.py"
 # Shutdown admission, bounded waits and active-context retention (including negative controls).
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shutdown_test.py"
 # 上屏线程 CPU（rp_present.c，#1501 差距 9）：同线程配对 / 跨线程与时间倒退不计 / 首次只记起点 / 取走清零 / 会话清起点 / 上屏接线，6 个点变异各撤一处必红（纯宿主 C）

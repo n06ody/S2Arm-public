@@ -7142,6 +7142,116 @@ static void c208_dyn_ubo(const char *dir) {
     printf("C208 动态 UBO 偏移（备忘%s）：四个臂（全静态 / 全动态 / 一动一静 / 上限 8）与拆分点 20 位的高位偏移已核对\n", g_memo_on ? "开" : "关，一律静态");
 }
 
+// C211：描述符绑定的按阶段近路（bind_descriptor_groups 里「这一阶段没有脏组 / 动态偏移 / 纹素项」时跳过 write_binds）。
+// 布局两组、两组各由不同阶段使用：VS 读 set 0，FS 读 set 1。逐笔只重绑一个阶段（另一阶段整组沿用），像素必须跟着变：
+//   静态档（把动态 UBO 上限压到 1）：第 1 笔只改 VS 的 UBO（组 0 脏）→ FS 阶段整段跳过、红变绿不变；
+//                                        第 2 笔只改 FS 的 UBO（组 1 脏）→ VS 阶段整段跳过、绿变红保持上一笔；
+//                                        第 3 笔 FS 回第一项 → 验证跳过的阶段沿用上一笔的组、没有拿错组。
+//   动态档（上限 ≥ 2，备忘开时后端选动态）：只换偏移低位的绑定只标 dyn_dirty、不标脏组，阶段必须照写描述符 / 偏移，像素照样变。
+// 三句判据（下图 4 个像素）任一处跳错阶段都会读回上一笔的颜色。
+static void bs_pixel(nvn_gpu_cmd c, int x) {
+    nvn_gpu_dyn dd;
+    memset(&dd, 0, sizeof dd);
+    dd.origin_ll = 1; dd.nvp = 1; dd.vp[0][2] = 4; dd.vp[0][3] = 1; dd.vp[0][5] = 1;
+    dd.has_sc = 1; dd.sc[0] = x; dd.sc[1] = 0; dd.sc[2] = 1; dd.sc[3] = 1;
+    nvn_gpu_set_dyn(c, &dd);
+}
+static void bs_draw(nvn_gpu_cmd c) {
+    nvn_gpu_draw_args da;
+    memset(&da, 0, sizeof da);
+    da.prim = 4; da.count = 3; da.instances = 1;
+    nvn_gpu_draw(c, &da);
+}
+static void bs_bind(nvn_gpu_cmd c, nvn_gpu_stage st, nvn_gpu_buf b, uint64_t off) {
+    nvn_gpu_binding bb;
+    memset(&bb, 0, sizeof bb);
+    bb.ent = 0; bb.cls = NVN_GPU_RES_UBO; bb.u.b.buf = b; bb.u.b.off = off; bb.u.b.len = 16;
+    nvn_gpu_bind(c, st, &bb, 1);
+}
+static void bs_arm(struct c208_env *E, nvn_gpu_pipe pipe, uint64_t sig, const char *tag) {
+    nvn_gpu_cmd c = begin_cmd();
+    nvn_gpu_pass_desc p;
+    memset(&p, 0, sizeof p);
+    p.ncolor = 1; p.color[0].view = E->ov; p.color[0].load = NVN_GPU_LOAD_CLEAR; p.color[0].store = NVN_GPU_STORE_STORE;
+    p.w = 4; p.h = 1; p.layers = 1;
+    nvn_gpu_pass_begin(c, &p);
+    nvn_gpu_set_pipe(c, pipe);
+    nvn_gpu_set_vbuf(c, 0, E->vb, 0);
+    bs_pixel(c, 0); bs_bind(c, NVN_GPU_SH_VS, E->ba, 0); bs_bind(c, NVN_GPU_SH_FS, E->bb, 0); bs_draw(c);       // 两组都新
+    bs_pixel(c, 1); bs_bind(c, NVN_GPU_SH_VS, E->ba, 256); bs_draw(c);                                            // 只脏组 0：FS 整段跳过
+    bs_pixel(c, 2); bs_bind(c, NVN_GPU_SH_FS, E->bb, 256); bs_draw(c);                                            // 只脏组 1：VS 整段跳过
+    bs_pixel(c, 3); bs_bind(c, NVN_GPU_SH_FS, E->bb, 0); bs_draw(c);                                              // 组 1 回第一项
+    const uint8_t want[4][4] = {{51, 51, 0, 255}, {153, 51, 0, 255}, {153, 153, 0, 255}, {153, 51, 0, 255}};
+    nvn_gpu_err e; memset(&e, 0, sizeof e);
+    nvn_gpu_pass_end(c);
+    nvn_gpu_copy_tex_buf(c, E->out, 0, 0, NULL, E->rb, 0, 16, 16);
+    nvn_gpu_rc r = nvn_gpu_cmd_commit(c, sig, on_done, NULL, &e);
+    CHECK(OK(r), "C211 %s commit：%d %s", tag, r.code, e.why);
+    r = nvn_gpu_fence_wait(sig, S2A_TEST_FENCE_NS, &e);
+    CHECK(OK(r), "C211 %s wait：%d %s", tag, r.code, e.why);
+    c204_settle();
+    const uint8_t *v = buf_cpu(E->rb);
+    for (int i = 0; i < 4; i++)
+        CHECK(!memcmp(v + i * 4, want[i], 4), "C211 %s 像素 %d：期望 %u,%u,%u,%u → %u,%u,%u,%u", tag, i,
+              want[i][0], want[i][1], want[i][2], want[i][3], v[i*4], v[i*4+1], v[i*4+2], v[i*4+3]);
+}
+// 每一档一个会话：管线缓存按描述符键，同一份布局在静态 / 动态两档之间会命中同一份已建管线（动态与否不进键）。
+// 静态档把动态 UBO 上限压到 1（2 个 UBO 超限 → 全静态，换偏移 = 脏组）；动态档压到 2（刚好装下 → 只换偏移 = dyn_dirty）。
+static void t_bind_skip_arm(const char *dir, int dyn) {
+    if (!open_backend()) { CHECK(0, "C211 开会话失败"); return; }
+    struct c208_env E; memset(&E, 0, sizeof E);
+    nvn_gpu_layout_ent fe[2];
+    memset(fe, 0, sizeof fe);
+    fe[0].set = 0; fe[0].binding = 0; fe[0].cls = NVN_GPU_RES_UBO; fe[0].access = NVN_GPU_ACC_R; fe[0].count = 1; fe[0].stages = 1u << NVN_GPU_SH_VS;
+    fe[1] = fe[0]; fe[1].set = 1; fe[1].stages = 1u << NVN_GPU_SH_FS;
+    nvn_gpu_layout vl, fl;   // 每个阶段只给自己的那一组：阶段掩码不同，按阶段跳过才有可测的路径
+    memset(&vl, 0, sizeof vl); memset(&fl, 0, sizeof fl);
+    vl.ent = &fe[0]; vl.nent = 1; fl.ent = &fe[1]; fl.nent = 1;
+    nvn_gpu_shader vs = NULL, fs = NULL;
+    void *vm = NULL, *fm = NULL;
+    nvn_gpu_err e; memset(&e, 0, sizeof e);
+    nvn_gpu_pipe pipe = NULL;
+    if (!load_shader_pair(dir, "bindskip.vert", "bindskip.frag", &vl, &fl, &vs, &fs, &vm, &fm)) { CHECK(0, "C211 读不到 bindskip"); goto done; }
+    {
+        float va[128], vb[128];   // 每项 256 字节（动态偏移对齐）：第 0 项 0.2、第 1 项 0.6
+        memset(va, 0, sizeof va); memset(vb, 0, sizeof vb);
+        va[0] = 0.2f; va[64] = 0.6f; vb[1] = 0.2f; vb[65] = 0.6f;
+        E.ba = make_buf(sizeof va, NVN_GPU_MEM_SHARED, va);
+        E.bb = make_buf(sizeof vb, NVN_GPU_MEM_SHARED, vb);
+        E.vb = full_vb();
+        E.out = make_tex(4, 1, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER); E.ov = make_view(E.out);
+        E.rb = make_buf(64, NVN_GPU_MEM_SHARED, NULL);
+    }
+    nvn_gpu_pipe_desc pd;
+    fill_gpipe_desc(&pd, vs, fs, 0);
+    const uint64_t devlim = nvn_vk_dbg_dyn_stat(2);
+    if (dyn && (!g_memo_on || devlim < 2)) goto done;   // 备忘关或宿主上限不足 2：这一档退化成静态，不重复测
+    nvn_vk_dbg_dyn_limit(dyn ? 2 : 1);
+    const uint64_t d0 = nvn_vk_dbg_dyn_stat(0);
+    CHECK(OK(nvn_gpu_pipe_get(&pd, NVN_GPU_PIPE_SYNC, &pipe, &e)), "C211 %s管线：%d %s", dyn ? "动态" : "静态", e.rc.code, e.why);
+    if (!pipe) goto done;
+    CHECK(nvn_vk_dbg_dyn_stat(0) - d0 == (dyn ? 1u : 0u), "C211 %s管线：动态偏移增量期望 %u → %llu", dyn ? "动态" : "静态", dyn ? 1u : 0u,
+          (unsigned long long)(nvn_vk_dbg_dyn_stat(0) - d0));
+    bs_arm(&E, pipe, dyn ? 2111 : 2110, dyn ? "动态" : "静态");
+done:
+    nvn_vk_dbg_dyn_limit(0);
+    if (E.rb) nvn_gpu_buf_release(E.rb, NULL, NULL);
+    if (E.ov) nvn_gpu_view_release(E.ov);
+    if (E.out) nvn_gpu_tex_release(E.out);
+    if (E.vb) nvn_gpu_buf_release(E.vb, NULL, NULL);
+    if (E.ba) nvn_gpu_buf_release(E.ba, NULL, NULL);
+    if (E.bb) nvn_gpu_buf_release(E.bb, NULL, NULL);
+    if (vs) nvn_gpu_shader_release(vs);
+    if (fs) nvn_gpu_shader_release(fs);
+    free(vm); free(fm);
+    nvn_gpu_err ce; memset(&ce, 0, sizeof ce);
+    CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "C211 close：%d %s", ce.rc.code, ce.why);
+}
+static void t_bind_skip(const char *dir) {
+    t_bind_skip_arm(dir, 0);
+    t_bind_skip_arm(dir, 1);
+}
+
 // C67：origin_ll=1（NVN 窗口原点在左下）时后端不翻视口：这种约定下图是自下而上存的，行号 0 就是「下」，
 // 视口 {0,0,64,32} 落在行 0–31；呈现时由 present_desc.flip_y 整张翻过来。原点在左上的翻转见 C73。
 static void c67_viewport_yflip(const char *dir) {
@@ -12453,6 +12563,7 @@ int main(int argc, char **argv) {
     CHECK(OK(nvn_gpu_close(5000000000ull, &e18)), "C61s close：%d %s", e18.rc.code, e18.why);
     c204_dset_recycle(argv[1]);   // 描述符组按布局回收（#1096）：每个臂自己开 / 关会话
     c208_dyn_ubo(argv[1]);   // 动态 UBO 偏移（#1233）：关 / 开两个臂各开一次会话
+    t_bind_skip(argv[1]);    // 描述符绑定的按阶段近路：静态（脏组）/ 动态（dyn_dirty）两档各开一次会话
     if (!open_backend()) return 1;   // C201 同样自己一个会话
     c201_view_list();
     c201_fb_scan(0);
