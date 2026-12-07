@@ -8339,6 +8339,7 @@ static inline int diag_draw_mode(void) {
 } while (0)
 
 void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
+    DQ_BATCH_SCOPE();   // 整笔绘制的 vkCmd 记录先在锁外暂存，收批时一次加锁发布
     const int dtm = g_draw_tm; const uint64_t dt0 = dtm ? now_ns() : 0;
     struct nvn_gpu_cmd_s *c = ch;
     if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
@@ -8695,6 +8696,7 @@ static VkPipeline half_store_compute_pipeline(struct nvn_gpu_cmd_s *c, struct nv
 }
 
 void nvn_gpu_dispatch(nvn_gpu_cmd ch, nvn_gpu_pipe ph, uint32_t x, uint32_t y, uint32_t z, nvn_gpu_buf ind, uint64_t off) {
+    DQ_BATCH_SCOPE();   // 一次计算派发的 vkCmd 记录同绘制：锁外暂存、收批一次发布
     struct nvn_gpu_cmd_s *c = ch;
     if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
     if (!ind && (!x || !y || !z)) return;   // 0 组：空操作，不录、不置错（对齐 Ryujinx）

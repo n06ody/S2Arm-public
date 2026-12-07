@@ -116,8 +116,10 @@ static DQ_U void dq_lat_line(char *b, size_t n) {
 }
 
 static void dq_wake(void) { if (atomic_load(&g_dq_sleeping)) { DQ_ST(DQS_WAKE, 1); pthread_mutex_lock(&g_dq_mu); pthread_cond_signal(&g_dq_cv); pthread_mutex_unlock(&g_dq_mu); } }
+static void dq_batch_flush(void);   // 收批：把本线程暂存的记录一次抄进环并发布（定义在 dq_rec_begin 之后）
 static void vk_dq_drain(void) {
     if (!g_dq_ring) return;
+    dq_batch_flush();   // 本线程还有暂存记录：先发布，清空才能覆盖到它（直调 / 命令缓冲收尾都走这里）
     uint64_t w = atomic_load(&g_dq_pub);   // 到此刻已经写完的记录（原文在自旋锁里读写位置；这里读已发布的位置，免得开关关着时每个调用都过一次锁。别的线程正写到一半的那条不算，它那次调用还没返回）
     if (atomic_load_explicit(&g_dq_rd, memory_order_acquire) >= w) return;
     const uint64_t t0 = atomic_load_explicit(&g_dq_stat, memory_order_relaxed) ? dq_now_ns() : 0;
@@ -138,10 +140,8 @@ static void vk_dq_drain(void) {
 done:
     if (t0) { const uint64_t ns = dq_now_ns() - t0; DQ_ST(DQS_DRAIN_WAIT, 1); DQ_ST(DQS_DRAIN_NS, ns); dq_hist_add(g_dq_hd, &g_dq_hd_max, ns); }
 }
-static void *dq_rec_begin(uint32_t op, VkCommandBuffer cb, size_t n) {   // room for a record with n bytes after its header
-    size_t need = (sizeof(dq_rec_hdr) + n + 15) & ~(size_t)15;   // 16-byte records: the ring's end always has room for a whole header
-    if (need > dq_RING / 4) return NULL;   // (no call copies that much: such a call is made directly)
-    pthread_spin_lock(&g_dq_pl);   // released by dq_rec_end
+// 环上预留（调用方持 g_dq_pl）：等到有整块空间，必要时写 OP_WRAP 跳过环尾。
+static uint8_t *dq_ring_alloc_locked(uint32_t op, VkCommandBuffer cb, size_t need) {
     size_t off = (size_t)(g_dq_w % dq_RING);
     if (off + need > dq_RING) {   // the rest of the ring is skipped
         for (int sp_ = 0; g_dq_w + (dq_RING - off) - atomic_load_explicit(&g_dq_rd, memory_order_acquire) > dq_RING; sp_++) {
@@ -157,13 +157,10 @@ static void *dq_rec_begin(uint32_t op, VkCommandBuffer cb, size_t n) {   // room
         else sched_yield();
     }
     dq_rec_hdr *h = (dq_rec_hdr *)(g_dq_ring + off); h->op = op; h->size = (uint32_t)need; h->cb = cb;
-    return h + 1;
+    return (uint8_t *)(h + 1);
 }
-static void dq_rec_end(void *payload) {
-    dq_rec_hdr *h = (dq_rec_hdr *)payload - 1; g_dq_w += h->size; __atomic_store_n(&g_dq_recs, g_dq_recs + 1, __ATOMIC_RELAXED);   // 自旋锁里：写者只有一个，读者（用例 / 读数）用原子读
-    const uint64_t w = g_dq_w;
-    atomic_store(&g_dq_pub, w);   // (seq_cst, against the recorder's sleep flag: either it sees this record or this sees it asleep)
-    pthread_spin_unlock(&g_dq_pl);
+// 发布后的收尾：读数取样 + 按积压量决定叫不叫醒录制线程（调用方已放锁）。
+static void dq_publish_tail(uint64_t w) {
     if (atomic_load(&g_dq_sleeping)) {   // 录制线程醒着就不用叫：它做完手头的会看到这一条
         if (atomic_load_explicit(&g_dq_stat, memory_order_relaxed) && !atomic_load_explicit(&g_dq_t0, memory_order_relaxed)) {   // 读数：记下睡着期间第一条记录发布的时刻（只在睡着时记，醒着时发布的记录不读时钟）
             uint64_t z = 0; atomic_compare_exchange_strong_explicit(&g_dq_t0, &z, dq_now_ns(), memory_order_relaxed, memory_order_relaxed);
@@ -171,6 +168,83 @@ static void dq_rec_end(void *payload) {
         const uint64_t wb = atomic_load_explicit(&g_dq_wake_bytes, memory_order_relaxed), rd = atomic_load_explicit(&g_dq_rd, memory_order_acquire);   // 睡着时 g_dq_rd 不动，读它不会和录制线程抢缓存行
         if (!wb || (w > rd && w - rd >= wb)) dq_wake();   // 按批叫（wb > 0）：积压不够就让它睡着，等定时醒 / 下一次过线 / 清空来叫（w <= rd：别的生产者发布了更靠后的记录、已被取走，这一条也做完了，积压为零）
     }
+}
+// 单条记录收尾（调用方持 g_dq_pl）：推进写位置、发布、解锁。
+static void dq_rec_end_now(void *payload) {
+    dq_rec_hdr *h = (dq_rec_hdr *)payload - 1; g_dq_w += h->size; __atomic_store_n(&g_dq_recs, g_dq_recs + 1, __ATOMIC_RELAXED);   // 自旋锁里：写者只有一个，读者（用例 / 读数）用原子读
+    const uint64_t w = g_dq_w;
+    atomic_store(&g_dq_pub, w);   // (seq_cst, against the recorder's sleep flag: either it sees this record or this sees it asleep)
+    pthread_spin_unlock(&g_dq_pl);
+    dq_publish_tail(w);
+}
+
+// 生产者线程本地的整笔暂存：一次 draw / dispatch 里所有 vkCmd 记录先在锁外按序填好，收批时一次加锁抄进环、一次发布。
+// 记录格式不变（dq_rec_hdr + payload），录制线程只认环里的记录；暂存只在生产线程内可见。
+enum { DQ_STAGE_MAX = 1 << 20 };
+typedef struct { uint8_t *buf; size_t len, cap; int depth; } dq_stage;
+static _Thread_local dq_stage g_dq_stage;
+static void *dq_rec_begin_now(uint32_t op, VkCommandBuffer cb, size_t n) {   // 立即路径：加锁、预留、返回可写记录
+    const size_t need = (sizeof(dq_rec_hdr) + n + 15) & ~(size_t)15;
+    if (need > dq_RING / 4) return NULL;
+    pthread_spin_lock(&g_dq_pl);   // released by dq_rec_end_now
+    return dq_ring_alloc_locked(op, cb, need);
+}
+static void *dq_stage_alloc(uint32_t op, VkCommandBuffer cb, size_t need) {
+    if (need > DQ_STAGE_MAX) return NULL;
+    if (g_dq_stage.len + need > DQ_STAGE_MAX) dq_batch_flush();
+    if (g_dq_stage.len + need > g_dq_stage.cap) {
+        size_t cap = g_dq_stage.cap ? g_dq_stage.cap : 65536;
+        while (cap < g_dq_stage.len + need) cap *= 2;
+        uint8_t *p = realloc(g_dq_stage.buf, cap);
+        if (!p) return NULL;
+        g_dq_stage.buf = p; g_dq_stage.cap = cap;
+    }
+    dq_rec_hdr *h = (dq_rec_hdr *)(void *)(g_dq_stage.buf + g_dq_stage.len);
+    h->op = op; h->size = (uint32_t)need; h->cb = cb;
+    g_dq_stage.len += need;
+    return h + 1;
+}
+static void dq_batch_flush(void) {
+    if (!g_dq_stage.len) return;   // 收批时 depth 已减到 0，这里只按暂存内容判
+    pthread_spin_lock(&g_dq_pl);
+    size_t off = 0;
+    while (off < g_dq_stage.len) {
+        dq_rec_hdr *h = (dq_rec_hdr *)(void *)(g_dq_stage.buf + off);
+        const size_t need = h->size;
+        uint8_t *dst = dq_ring_alloc_locked(h->op, h->cb, need);
+        memcpy(dst - sizeof *h, h, need);
+        g_dq_w += need;   // dq_ring_alloc_locked 只预留、不推进写位置；单条路径由 dq_rec_end_now 推进
+        off += need;
+    }
+    const uint64_t w = g_dq_w;
+    atomic_store(&g_dq_pub, w);   // 一条批记录整体发布：录制线程要么全看不到，要么按序看到
+    pthread_spin_unlock(&g_dq_pl);
+    g_dq_stage.len = 0;
+    dq_publish_tail(w);
+}
+static void dq_batch_begin(void) {
+    if (!DQ_ON() || !g_dq_ring) return;   // 关着 / 还没建：包装直接调驱动，不暂存
+    if (!g_dq_stage.depth) g_dq_stage.len = 0;
+    g_dq_stage.depth++;
+}
+static void dq_batch_end(void) {
+    if (!g_dq_stage.depth) return;
+    if (--g_dq_stage.depth) return;
+    dq_batch_flush();
+}
+typedef struct { int on; } dq_batch_guard;
+static void dq_batch_guard_end(dq_batch_guard *g) { (void)g; dq_batch_end(); }
+#define DQ_BATCH_SCOPE() dq_batch_guard dq_batch_guard_ __attribute__((cleanup(dq_batch_guard_end), unused)) = {0}; dq_batch_begin()
+
+static void *dq_rec_begin(uint32_t op, VkCommandBuffer cb, size_t n) {   // room for a record with n bytes after its header
+    size_t need = (sizeof(dq_rec_hdr) + n + 15) & ~(size_t)15;   // 16-byte records: the ring's end always has room for a whole header
+    if (need > dq_RING / 4) return NULL;   // (no call copies that much: such a call is made directly)
+    if (g_dq_stage.depth) return dq_stage_alloc(op, cb, need);
+    return dq_rec_begin_now(op, cb, n);
+}
+static void dq_rec_end(void *payload) {
+    if (g_dq_stage.depth) { __atomic_store_n(&g_dq_recs, g_dq_recs + 1, __ATOMIC_RELAXED); return; }   // 暂存：收批时统一发布
+    dq_rec_end_now(payload);
 }
 // copying helpers: a record is a fixed struct followed by its arrays
 #define DQ_ARR(T, p, n) ((n) && (p) ? (size_t)(n) * sizeof(T) : 0)
@@ -405,7 +479,8 @@ static void *dq_recorder_main(void *arg) {
 // 两级回放关着（或队列还没建）就在本线程直接拷，返回 0。
 static DQ_U uint64_t vk_dq_fill(void *d, const void *s, uint64_t n) {
     DQ_COUNT(OP_FILL);
-    a_memfill *a = DQ_ON() && g_dq_ring ? dq_rec_begin(OP_FILL, VK_NULL_HANDLE, sizeof *a) : NULL;
+    dq_batch_flush();   // 先把本笔已有的暂存记录按序发布；fill 的票号可能马上被等，不能等一条还没发布的记录
+    a_memfill *a = DQ_ON() && g_dq_ring ? dq_rec_begin_now(OP_FILL, VK_NULL_HANDLE, sizeof *a) : NULL;
     if (!a) { memcpy(d, s, (size_t)n); return 0; }
     const uint64_t seq = atomic_load_explicit(&g_fill_seq, memory_order_relaxed) + 1;   // 自旋锁里：按记录顺序递增
     atomic_store_explicit(&g_fill_seq, seq, memory_order_relaxed);
@@ -415,7 +490,7 @@ static DQ_U uint64_t vk_dq_fill(void *d, const void *s, uint64_t n) {
     sl->d = d; sl->s = s; sl->n = n;
     atomic_store_explicit(&sl->w, FILL_W(seq, FILL_TODO), memory_order_release);
     a->d = d; a->s = s; a->n = n; a->seq = seq;
-    dq_rec_end(a);
+    dq_rec_end_now(a);
     return seq;
 }
 static DQ_U int vk_dq_fill_take(uint64_t t) { return dq_fill_take(t); }

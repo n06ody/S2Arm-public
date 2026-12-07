@@ -419,11 +419,11 @@ cflags=(-D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unu
 if [[ "$mode" == --gpu-deswizzle* ]]; then cflags+=(-DS2A_GPU_DESWIZZLE_TEST=1); fi
 cflags+=(-DS2A_LAND_READBACK_TEST=1)
 case "$mode" in
-    --tsan) cflags+=(-fsanitize=thread) ;;
-    --asan) cflags+=(-fsanitize=address,undefined -fno-omit-frame-pointer) ;;
+    --tsan|--dq-batch-tsan) cflags+=(-fsanitize=thread) ;;
+    --asan|--dq-batch-asan) cflags+=(-fsanitize=address,undefined -fno-omit-frame-pointer) ;;
     --shown-only) cflags+=(-DS2A_C883_TEST=1) ;;
     --pipe-call-lifetime) cflags+=(-DS2A_BACKEND_PIPE_CALL_TEST=1) ;;
-    ""|--pipe-cache-tail|--pipe-creation-feedback|--high-binding|--index-only|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg) ;;
+    ""|--pipe-cache-tail|--pipe-creation-feedback|--high-binding|--index-only|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg|--dq-batch-tsan|--dq-batch-asan) ;;
     *) echo "未知参数：${mode}（可用 --tsan / --asan）" >&2; exit 64 ;;
 esac
 # 撤改只写入临时源码副本；逐项必须红在指定行为断言。
@@ -616,13 +616,29 @@ cc "${cflags[@]}" "${inc[@]}" "${src[@]}" -Wl,--wrap=vkAllocateDescriptorSets -W
 
 export VK_DRIVER_FILES=$icd
 export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=0}
+# 两级回放（vkCmd 记录队列）在 sanitizer 档也开：本支改的是生产者的收批路径，TSan/ASan 必须跑到它。
+if [ "$mode" = "--tsan" ] || [ "$mode" = "--asan" ] || [ "$mode" = "--dq-batch-tsan" ] || [ "$mode" = "--dq-batch-asan" ]; then export S2A_TEST_NVK_DQ=1; fi
 export TSAN_OPTIONS="halt_on_error=0 suppressions=$repo/android/tests/vk/tsan.supp ${TSAN_OPTIONS:-}"
 # TSan 档不开 validation 层：层内部用 rwlock + 延迟释放，在 TSan 下会报层自身的竞争，
 # 淹没被测代码的报告。validation 由默认档（不带 TSan）单独跑。
-if [ "$mode" != "--tsan" ]; then
+if [ "$mode" != "--tsan" ] && [ "$mode" != "--dq-batch-tsan" ]; then
     export VK_LAYER_PATH=$layer
     export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
     export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT   # 同步校验：缺屏障会报 SYNC-HAZARD-*
+    if [ "$mode" = "--dq-batch-tsan" ] || [ "$mode" = "--dq-batch-asan" ]; then
+        log="$out/dq-batch-${mode#--}.log"
+        set +e
+        timeout 120 "$out/t_backend_vk" "$out/shaders" --land-readback 2>&1 | tee "$log"
+        rc=${PIPESTATUS[0]}
+        set -e
+        if [ "$rc" -ne 0 ] || ! grep -q 'LAND_READBACK valid and invalidated paths: failures=0' "$log" ||
+           grep -qE 'ThreadSanitizer|AddressSanitizer|runtime error:|Validation Error|VUID-|SYNC-HAZARD-' "$log"; then
+            echo "【红】DQ 批暂存 sanitizer land-readback（${mode#--}）rc=${rc}" >&2
+            exit 1
+        fi
+        echo "【绿】DQ 批暂存（${mode#--}）：land-readback DQ=0/1 双档，sanitizer 0 报告"
+        exit 0
+    fi
     if [ "$mode" = "--pipe-call-lifetime" ]; then
         S2A_TEST_LOGICOP_ONLY=1 timeout 60 "$out/t_backend_vk" "$out/shaders" --pipe-call-lifetime 2>&1 | tee "$out/pipe-call-lifetime.log"
         exit 0
