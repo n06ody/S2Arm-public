@@ -194,8 +194,8 @@ static uint8_t sup_all(void) {
 #endif
     return (uint8_t)g_sup_all;
 }
-// nvk_pass_plan_full（缺省 0）：新通道的这一笔已写全部可挂颜色槽时，跳过命令前瞻。
-// nvk_misc_fast（缺省 0，#324）：合并回放零碎开销根修（超集前瞻满槽早退、空挂起清除表 O(1)、开通道开关缓存与批量标 GPU 写）。
+// nvk_pass_plan_full（缺省 0，诊断）：新通道的这一笔已写全部可挂颜色槽时，跳过命令前瞻。
+// 满槽早退（plan_writes）与空挂起清除表 O(1)（g_pk_used）恒开；nvk_misc_fast（缺省 0，#324）只剩开关缓存与批量标 GPU 写等项。
 static int g_plan_full, g_fl_misc = -1;
 static int g_fl_diag_load, g_fl_diag_store, g_fl_clear_only = 1, g_fl_diag_fs, g_fl_state_keep = 1, g_fl_rt_cont = 1;
 static inline int misc_fast_on(void) { if (g_fl_misc < 0) rp_pass_flags_refresh(); return g_fl_misc; }
@@ -221,8 +221,8 @@ static uint8_t plan_writes(const void *rec, uint32_t chmask, uint8_t w0, uint8_t
     g_plan_calls++;
 #endif
     uint8_t w = w0; const uint8_t *p = rec;
-    const int fast = misc_fast_on();
-    if (fast && (w & all) == all) return w;
+    // 已写满这一笔能挂的全部槽：再往后扫只会并入 all 以内的位，返回值的有效部分不会变——直接早退（恒开，原先只在 nvk_misc_fast 下）。
+    if ((w & all) == all) return w;
     { op_hdr h0; memcpy(&h0, p, sizeof h0); if (h0.size < 8 || (h0.size & 7)) return w; p += h0.size; }
     for (int k = 0; k < PLAN_SCAN; k++) {
 #ifdef S2A_TEST_SEL_MEMO
@@ -232,7 +232,7 @@ static uint8_t plan_writes(const void *rec, uint32_t chmask, uint8_t w0, uint8_t
         if (h.size < 8 || (h.size & 7)) break;
         switch (h.op) {
             case OP_JUMP: { const uint8_t *to; memcpy(&to, p + 8, 8); if (!to) return w; p = to; continue; }
-            case OP_DRAW: case OP_DRAW_IDX: case OP_MULTI_DRAW: w |= mask_slots(chmask); if (fast && (w & all) == all) return w; break;
+            case OP_DRAW: case OP_DRAW_IDX: case OP_MULTI_DRAW: w |= mask_slots(chmask); if ((w & all) == all) return w; break;
             case OP_BIND_STATE: { p_bind_state b; if (h.size - 8 >= sizeof b) { memcpy(&b, p + 8, sizeof b); if (b.kind == 2) { chmask_st cm; memcpy(&cm, b.bytes, sizeof cm); chmask = cm.mask; } } break; }
             case OP_SET_RT: case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_CLEAR_TEX: case OP_COPY_T2B: case OP_COPY_B2T: case OP_COPY_T2T:
             case OP_DISPATCH: case OP_BARRIER: case OP_WAIT_SYNC: case OP_CALL: case OP_END: case OP_DRAW_TEX: return w;
@@ -810,7 +810,7 @@ static void pk_id(int e, uint64_t *ser, uint32_t *lv, uint32_t *ly) {   // 挂�
     else slot_id(rt->color[g_pk[e].slot], rt->has_cview[g_pk[e].slot], &rt->cview[g_pk[e].slot], ser, lv, ly);
 }
 static int park_find(uint64_t ser, uint32_t lv, uint32_t ly, int kind) {   // 同一子资源的挂起项；-1 = 没有
-    if (misc_fast_on() && !g_pk_used) return -1;
+    if (!g_pk_used) return -1;   // 计数由 pk_set_used 无条件维护：空表时不扫 16 项（恒开）
     for (int e = 0; e < PK_ENT; e++) if (g_pk[e].used && g_pk[e].kind == kind) {
         uint64_t s2; uint32_t l2, y2; pk_id(e, &s2, &l2, &y2);
         if (s2 == ser && l2 == lv && y2 == ly) return e;
@@ -881,7 +881,7 @@ static int park_here(void) {   // 当前目标上还有挂起的清除（续接�
     return park_depth() >= 0;
 }
 static void park_gc(void) {   // 空了的组放掉（组位有限）
-    if (misc_fast_on() && !g_pkg_used) return;
+    if (!g_pkg_used) return;   // 没有组在用：不必扫 8 格（恒开）
     for (int g = 0; g < PK_GRP; g++) if (g_pkg[g].used) {
         int any = 0; for (int e = 0; e < PK_ENT; e++) if (g_pk[e].used && g_pk[e].grp == g) any = 1;
         if (!any) pkg_set_used(g, 0); }
@@ -935,7 +935,7 @@ static void park_land_for_tex_clear(nvn_gpu_cmd c, const tex_t *t) {
 }
 
 static void park_land_alias_targets(nvn_gpu_cmd c, const p_set_rt *next) {
-    if (!c || (misc_fast_on() && !g_pk_used)) return;
+    if (!c || !g_pk_used) return;   // 空表：没有要落地的（恒开）
     unsigned groups = 0;
     for (int e = 0; e < PK_ENT; e++) {
         if (!g_pk[e].used) continue;
@@ -1881,9 +1881,7 @@ uint32_t rp_pass_take_barrier(void) { uint32_t b = P.barrier_bits; P.barrier_bit
 int rp_pass_parked(void) {
     int n = rp_tex_clear_active;
     if (!park_on()) return n;
-    if (misc_fast_on()) return n + g_pk_used;
-    for (int e = 0; e < PK_ENT; e++) if (g_pk[e].used) n++;
-    return n;
+    return n + g_pk_used;   // O(1)：计数由 pk_set_used 无条件维护
 }
 void rp_pass_reset(void) {
     rp_tex_clear_active = 0;

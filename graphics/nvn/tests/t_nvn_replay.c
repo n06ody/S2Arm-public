@@ -11468,7 +11468,8 @@ static void t_misc_fast(void) {
 #else
         submit1(&s); fake_complete(NVN_GPU_DONE_OK);
 #endif
-        // 3b. plan_writes 满槽早退：笔 1 写槽 0、笔 2 写槽 1（已集齐 all），后续跟 40 笔绘制时前瞻步数 << 40
+        // 3b. plan_writes 满槽早退恒开（不再分 nvk_misc_fast）：笔 1 写槽 0、笔 2 写槽 1（已集齐 all），后续 40 笔不再逐条前瞻；
+        //     撤掉早退时两种开关下的步数都会 ≥ 40，本句即负对照
         {
             unsigned steps[2] = {0, 0}; (void)steps;
             for (int mode = 0; mode < 2; mode++) {
@@ -11490,7 +11491,7 @@ static void t_misc_fast(void) {
 #endif
             }
 #ifdef S2A_TEST_SEL_MEMO
-            CHECK(steps[0] >= 40 && steps[1] > 0 && steps[1] <= 4);
+            CHECK(steps[0] > 0 && steps[0] <= 4 && steps[1] > 0 && steps[1] <= 4);
 #endif
         }
         // 3c. 自采样缓存命中 + 重绑/重登记作废验证：同 2 色目标，先只写槽 0 且采 other（不拆通道），再切到采 c1（自采样，必须拆通道）
