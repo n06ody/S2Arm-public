@@ -2,6 +2,43 @@
 // Exercise both production feedback decisions with attachment and sampled view metadata.
 #include "../../native/nvn/backend_vulkan.c"
 
+// 阶段级已绑定图 Bloom：bind_stage_img_mask 按阶段记，feedback_prepare 按阶段快拒。
+// 正对照：VS 绑 A、FS 绑 B，附件是 A → VS 扫描、FS 跳过；负对照：同一阶段绑两张图，两张都得记进来。
+static int test_stage_mask(void) {
+    struct nvn_gpu_tex_s ta = {.aspect=VK_IMAGE_ASPECT_COLOR_BIT, .image=(VkImage)(uintptr_t)0x100};
+    struct nvn_gpu_tex_s tb = {.aspect=VK_IMAGE_ASPECT_COLOR_BIT, .image=(VkImage)(uintptr_t)0x200};
+    struct nvn_gpu_view_s va = {.tex=&ta, .aspect=ta.aspect, .levels=1, .layers=1};
+    struct nvn_gpu_view_s vb = {.tex=&tb, .aspect=tb.aspect, .levels=1, .layers=1};
+    nvn_gpu_binding ba = {.ent=0, .cls=NVN_GPU_RES_TEX, .u.view=&va};
+    nvn_gpu_binding bb = {.ent=0, .cls=NVN_GPU_RES_TEX, .u.view=&vb};
+    const uint64_t bita = nvn_vk_att_img_bit((uintptr_t)ta.image);
+    const uint64_t bitb = nvn_vk_att_img_bit((uintptr_t)tb.image);
+    const uint64_t ma = bind_stage_img_mask(&ba, 1), mb = bind_stage_img_mask(&bb, 1);
+    if (ma != bita || mb != bitb) {
+        fprintf(stderr, "FAIL stage bind mask: a=%#llx b=%#llx expect %#llx/%#llx\n",
+                (unsigned long long)ma, (unsigned long long)mb,
+                (unsigned long long)bita, (unsigned long long)bitb);
+        return 1;
+    }
+    nvn_gpu_binding both[2] = {ba, bb};
+    if (bind_stage_img_mask(both, 2) != (bita | bitb)) {
+        fprintf(stderr, "FAIL stage bind mask multi: %#llx expect %#llx\n",
+                (unsigned long long)bind_stage_img_mask(both, 2), (unsigned long long)(bita | bitb));
+        return 1;
+    }
+    static struct nvn_gpu_cmd_s cmd;
+    cmd.stage_img_mask[NVN_GPU_SH_VS] = ma;
+    cmd.stage_img_mask[NVN_GPU_SH_FS] = mb;
+    cmd.att_img_mask = bita;
+    if (!feedback_stage_may_attach(&cmd, NVN_GPU_SH_VS) || feedback_stage_may_attach(&cmd, NVN_GPU_SH_FS)) {
+        fprintf(stderr, "FAIL stage may-attach: vs=%d fs=%d\n",
+                feedback_stage_may_attach(&cmd, NVN_GPU_SH_VS), feedback_stage_may_attach(&cmd, NVN_GPU_SH_FS));
+        return 1;
+    }
+    printf("feedback stage bloom: mask hit/miss ok\n");
+    return 0;
+}
+
 int main(void) {
     static const struct {
         const char *name;
@@ -47,7 +84,7 @@ int main(void) {
     }
     {   // 空附件掩码：没有附件，任何绑定都不重叠；feedback_add 直接拒绝，不产生只读位 / 免拷
         static struct nvn_gpu_cmd_s empty;
-        struct nvn_gpu_tex_s tex = {.aspect=VK_IMAGE_ASPECT_COLOR_BIT, .image=(VkImage)(uintptr_t)1};
+        struct nvn_gpu_tex_s tex = {.aspect=VK_IMAGE_ASPECT_COLOR_BIT, .image=(VkImage)(uintptr_t)0x100};
         struct nvn_gpu_view_s view = {.tex=&tex};
         uint16_t read_mask = 0;
         int skipped = 0;
@@ -59,7 +96,7 @@ int main(void) {
     }
     {   // 不同 image：掩码只含附件图，采样视图是另一张图 → 过滤器直接判不重叠（无假阴性）
         static struct nvn_gpu_cmd_s other;
-        struct nvn_gpu_tex_s att_tex = {.image=(VkImage)(uintptr_t)1}, view_tex = {.image=(VkImage)(uintptr_t)2};
+        struct nvn_gpu_tex_s att_tex = {.image=(VkImage)(uintptr_t)1}, view_tex = {.image=(VkImage)(uintptr_t)0x200};
         struct nvn_gpu_view_s att = {.tex=&att_tex, .levels=1, .layers=1};
         struct nvn_gpu_view_s view = {.tex=&view_tex, .aspect=VK_IMAGE_ASPECT_COLOR_BIT, .levels=1, .layers=1};
         other.att_img_mask = nvn_vk_att_img_bit((uintptr_t)att_tex.image);
@@ -76,6 +113,7 @@ int main(void) {
             errors++;
         }
     }
+    errors += test_stage_mask();
     printf("feedback layer ranges: %zu cases, %d failures\n", sizeof cases / sizeof cases[0], errors);
     return errors != 0;
 }

@@ -25,6 +25,7 @@ HEADER = ROOT / 'android/native/nvn/nvn_vk_att_mask.h'
 TEST = ROOT / 'android/tests/nvn_vk_att_mask_test.c'
 MAYBE = '    return (mask & nvn_vk_att_img_bit(img)) != 0;'
 BIT = '    return UINT64_C(1) << ((((img >> 4) * UINT64_C(0x9E3779B97F4A7C15)) >> 58) & 63);'
+STAGE = '    return (stage_mask & att_mask) != 0;'
 
 
 def build_run(name, header_src, strict=True):
@@ -55,6 +56,8 @@ def main():
     mutants = [
         ('删过滤：恒真', MAYBE, '    return 1;', '!nvn_vk_att_img_maybe(0, att[0])'),
         ('错掩码：恒 0', BIT, '    return 0;', 'nvn_vk_att_img_maybe(mask, att[i])'),
+        ('阶段过滤：恒 0', STAGE, '    return 0;', 'nvn_vk_att_stage_maybe(one, one)'),
+        ('阶段过滤：恒真', STAGE, '    return 1;', '!nvn_vk_att_stage_maybe(0, one)'),
     ]
     for i, (name, old, new, want) in enumerate(mutants):
         r = build_run('m%d' % i, mutate(base, old, new, name), strict=False)

@@ -12,3 +12,8 @@ static inline uint64_t nvn_vk_att_img_bit(uintptr_t img) {
 static inline int nvn_vk_att_img_maybe(uint64_t mask, uintptr_t img) {
     return (mask & nvn_vk_att_img_bit(img)) != 0;
 }
+// 阶段级：该阶段已绑定视图的 image 掩码与附件 image 掩码有交，才可能反馈重叠。
+// 空 = 这一阶段不可能与任何附件同图（pool 表另算，不走这里）。
+static inline int nvn_vk_att_stage_maybe(uint64_t stage_mask, uint64_t att_mask) {
+    return (stage_mask & att_mask) != 0;
+}

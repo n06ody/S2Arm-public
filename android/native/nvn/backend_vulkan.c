@@ -535,6 +535,7 @@ struct nvn_gpu_cmd_s {
     uint32_t xfb_fresh, xfb_mask;
     struct { nvn_gpu_binding b; } binds[6][64];   // 每阶段一张表，bind 只替换该阶段
     uint32_t nbinds[6];
+    uint64_t stage_img_mask[6];     // 每阶段已绑定视图的 image 64 位布隆位（feedback 的阶段级早退，见 nvn_vk_att_mask.h）
     uint8_t pool_active;
     nvn_gpu_pool_table pool_binds[6][64];  // 各阶段布局项上的池快照，cmd_ref 保活
     VkDescriptorPool *pool_dpools; uint32_t pool_ndpools, pool_dpool_cap;
@@ -853,7 +854,7 @@ static uint64_t g_life_ns[8], g_life_n[8];
 #define LIFE_ADD(i) do { if (g_draw_tm) { uint64_t ln_ = now_ns(); __atomic_fetch_add(&g_life_ns[i], ln_ - lt_, __ATOMIC_RELAXED); __atomic_fetch_add(&g_life_n[i], 1, __ATOMIC_RELAXED); lt_ = ln_; } } while (0)
 static uint64_t now_ns(void);
 static int g_draw_tm; static uint64_t g_draw_ns[3];   // 绘制入口分段计时：描述符 / 状态 / 顶点索引与绘制调用
-static uint64_t g_feedback_stats[4]; // nvk_diag 的 GPUTIME 位：只读采样 draw / 快照 vkCmdCopyImage / 反馈重开次数 / 整池数组与写着的附件重叠而免拷的 draw 数，只增不清零
+static uint64_t g_feedback_stats[6]; // nvk_diag 的 GPUTIME 位：只读采样 draw / 快照 vkCmdCopyImage / 反馈重开次数 / 整池数组与写着的附件重叠而免拷的 draw 数 / feedback_prepare 主循环扫描阶段数 / 阶段级 Bloom 跳过的阶段数，只增不清零
 static uint64_t g_feedback_snap[2];  // nvk_diag 的 GPUTIME 位：反馈快照图 新建 / 同段同源复用 次数，只增不清零
 // 反馈快照池（跨段复用快照图，见 backend_vulkan_feedback.inc）：放在 g_mu 下。数组按放回先后排，[0] 最久没用。
 //   上限按字节（开关 nvk_feedback_pool_mb，缺省 256，0 = 关、回到每段新建），会话打开时读一次。
@@ -1071,6 +1072,15 @@ static struct nvn_gpu_tex_s *bind_tex_of(const nvn_gpu_binding *b) {
                               : b->cls == NVN_GPU_RES_TEX_SAMP ? b->u.ts.view
                               : b->cls == NVN_GPU_RES_IMAGE ? b->u.view : NULL;
     return v ? v->tex : NULL;
+}
+// 已提交绑定的 image 布隆（只取 bind_tex_of 认得的 TEX / TEX_SAMP / IMAGE）：feedback 的阶段级快拒用。
+static uint64_t bind_stage_img_mask(const nvn_gpu_binding *b, uint32_t n) {
+    uint64_t m = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const struct nvn_gpu_tex_s *bt = bind_tex_of(&b[i]);
+        if (bt) m |= nvn_vk_att_img_bit((uintptr_t)bt->image);   // image == 0 也记：不留下假阴性
+    }
+    return m;
 }
 
 // 命令段用完的命令池（带主缓冲与按需分配的前置缓冲）和描述符池留下来给后面的段用，不再每段新建、段完成就销毁。
@@ -7878,6 +7888,7 @@ void nvn_gpu_bind(nvn_gpu_cmd ch, nvn_gpu_stage st, const nvn_gpu_binding *b, ui
         count++;
     }
     c->nbinds[st] = count;
+    c->stage_img_mask[st] = bind_stage_img_mask(&c->binds[st][0].b, count);
 }
 
 // 测试读数：各类状态命令实际录了几次（下标同 ES_*：管线、视口、裁剪、混合常量、模板、深度偏移、顶点缓冲、索引缓冲、push）

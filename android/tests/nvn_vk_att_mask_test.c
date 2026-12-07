@@ -33,6 +33,17 @@ int main(void) {
     CK(nvn_vk_att_img_maybe(one, b));               // 假阳性：过滤放行，交给 feedback_overlap
     CK(!nvn_vk_att_img_maybe(one, a + 0x20) || nvn_vk_att_img_bit(a + 0x20) == nvn_vk_att_img_bit(a));
 
+    // 阶段级：已绑定图掩码 ∩ 附件掩码。同图必交（负对照：不许跳过），异图 / 空掩码必不交（正对照：跳过）。
+    uintptr_t c = 0;
+    for (uintptr_t x = a + 0x10; x < a + 0x100000; x += 0x10)
+        if (nvn_vk_att_img_bit(x) != nvn_vk_att_img_bit(a)) { c = x; break; }
+    CK(c != 0);
+    CK(nvn_vk_att_stage_maybe(one, one));                          // 同图：必须扫描
+    CK(!nvn_vk_att_stage_maybe(nvn_vk_att_img_bit(c), one));       // 异图：跳过
+    CK(!nvn_vk_att_stage_maybe(0, one));                           // 空阶段掩码：跳过
+    CK(!nvn_vk_att_stage_maybe(one, 0));                           // 空附件掩码：跳过
+    CK(nvn_vk_att_stage_maybe(one | nvn_vk_att_img_bit(c), one));  // 多图阶段里有附件图：必须扫描
+
     printf("t_nvn_vk_att_mask：%d 项检查，%d 项红\n", checks, fails);
     return S2A_T_RESULT("t_nvn_vk_att_mask", fails);
 }

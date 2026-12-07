@@ -324,17 +324,24 @@ static int feedback_restart(struct nvn_gpu_cmd_s *c, uint16_t read_mask, int cop
     if (cont_ok && rc_is(c->sticky, NVN_GPU_OK)) occl_spare_begin(c, occ, &cont);   // 新通道里接着数
     return rc_is(c->sticky, NVN_GPU_OK);
 }
+// 本阶段已绑定视图的 image 布隆 ∩ 本通道附件 image 布隆：空 = 这一阶段不可能出现反馈重叠。
+// 只做过滤，假阳性照旧走精确比较；空掩码 = 没有绑定 / 没有附件，同样不重叠。
+static int feedback_stage_may_attach(const struct nvn_gpu_cmd_s *c, int st) {
+    return nvn_vk_att_stage_maybe(c->stage_img_mask[st], c->att_img_mask);
+}
 // 这一笔绑着的存储图像（图形阶段）与本通道的某个附件是同一张图的同一段子资源？只看当前管线布局认得的绑定，口径同 feedback_prepare 的主循环。
 // 一笔绘制表达不了这种读写：存储写进采样快照等于丢掉，直接用原图则存储访问与附件写的先后没有定义。放在主循环之前单独扫一遍：
 // 命中就在动任何快照链表之前整笔跳过，同一段里后面的笔接着用没被动过的状态。
 static int feedback_image_overlap(struct nvn_gpu_cmd_s *c) {
-    for (int st = 0; st < 5; st++)
+    for (int st = 0; st < 5; st++) {
+        if (!feedback_stage_may_attach(c, st)) continue;   // 本阶段没有与附件同图的绑定：IMAGE 也不会重叠
         for (uint32_t i = 0; i < c->nbinds[st]; i++) {
             const nvn_gpu_binding *b = &c->binds[st][i].b;
             if (b->cls != NVN_GPU_RES_IMAGE || b->ent >= c->pipe->stage_nent[st]) continue;
             if (c->pipe->stage_ents[st][b->ent].cls != b->cls) continue;
             if (feedback_attached(c, b->u.view)) return 1;
         }
+    }
     return 0;
 }
 static int feedback_prepare(struct nvn_gpu_cmd_s *c, int compute) {
@@ -355,15 +362,19 @@ static int feedback_prepare(struct nvn_gpu_cmd_s *c, int compute) {
     uint16_t read_mask = 0;
     int pool_skipped = 0;   // 这一笔里整池数组与写着的附件重叠而免拷的视图有没有（读数）
     for (int st = 0; st < 5; st++) {
-        for (uint32_t i = 0; i < c->nbinds[st]; i++) {
-            const nvn_gpu_binding *b = &c->binds[st][i].b;
-            if (b->ent >= c->pipe->stage_nent[st]) continue;
-            const nvn_gpu_layout_ent *e = &c->pipe->stage_ents[st][b->ent];
-            if (e->cls != b->cls) continue;
-            struct nvn_gpu_view_s *v = b->cls == NVN_GPU_RES_TEX_SAMP ? b->u.ts.view :
-                (b->cls == NVN_GPU_RES_TEX || b->cls == NVN_GPU_RES_IMAGE) ? b->u.view : NULL;
-            if (b->cls != NVN_GPU_RES_IMAGE && !feedback_add(c, v, e->set, writes, &read_mask, 0, &pool_skipped)) return 0;
-        }
+        const int explicit_hit = feedback_stage_may_attach(c, st);
+        if (explicit_hit) {
+            if (g_draw_tm) __atomic_fetch_add(&g_feedback_stats[4], 1, __ATOMIC_RELAXED);
+            for (uint32_t i = 0; i < c->nbinds[st]; i++) {
+                const nvn_gpu_binding *b = &c->binds[st][i].b;
+                if (b->ent >= c->pipe->stage_nent[st]) continue;
+                const nvn_gpu_layout_ent *e = &c->pipe->stage_ents[st][b->ent];
+                if (e->cls != b->cls) continue;
+                struct nvn_gpu_view_s *v = b->cls == NVN_GPU_RES_TEX_SAMP ? b->u.ts.view :
+                    (b->cls == NVN_GPU_RES_TEX || b->cls == NVN_GPU_RES_IMAGE) ? b->u.view : NULL;
+                if (b->cls != NVN_GPU_RES_IMAGE && !feedback_add(c, v, e->set, writes, &read_mask, 0, &pool_skipped)) return 0;
+            }
+        } else if (g_draw_tm) __atomic_fetch_add(&g_feedback_stats[5], 1, __ATOMIC_RELAXED);
         if (c->pool_active) for (uint32_t i = 0; i < c->pipe->stage_nent[st] && i < 64; i++) {
             nvn_gpu_pool_table t = c->pool_binds[st][i];
             if (!t || t->kind != NVN_GPU_POOL_IMAGE) continue;
