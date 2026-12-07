@@ -3841,6 +3841,31 @@ static void t_buf_mirror_fail_once(void) {   // 池镜像建不出来：同一�
     CHECK(g_buf_creates - c0 == 2);
     nvn_be_shutdown_session();
 }
+// 影子表备忘（rp_buf.c shadow_get）：同池重复解析不查哈希表；池删了再登记同地址，代际作废、必须重新建镜像（不能拿已释放的 shadow）。
+extern unsigned rp_test_shadow_memo_hits(void);
+static void t_shadow_memo(void) {
+    nvn_be_sub_begin();
+    nvn_be_shutdown_session(); nvn_unimpl_reset(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_nbw = 0; g_dirty_now = 100;
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+    nvn_gpu_buf b = NULL; uint64_t o = 0;
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + 64, 16, &b, &o) == 1 && b && o == 64);
+    const unsigned h0 = rp_test_shadow_memo_hits();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + 128, 16, &b, &o) == 1 && b && o == 128);
+    CHECK(rp_test_shadow_memo_hits() == h0 + 1);        // 第二次从备忘答出
+    const int c0 = g_buf_creates;
+    nvn_be_pool_del(g_pmem);                            // 删表项升代际
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + 64, 16, &b, &o) == 1 && b && o == 64);
+    CHECK(g_buf_creates == c0 + 1);                     // 重新建镜像，旧备忘没沿用
+    // 会话重置（rp_buf_reset）也升代际：池还登记着，影子已全部释放；旧备忘不能再认
+    const int c1 = g_buf_creates;
+    nvn_be_shutdown_session();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + 64, 16, &b, &o) == 1 && b && o == 64);
+    CHECK(g_buf_creates == c1 + 1);                     // 同地址同大小：旧备忘不能认
+    nvn_be_pool_del(g_pmem);
+    nvn_be_shutdown_session();
+}
 static void t_buf_mirror(void) {   // 池镜像：首次使用建一份、按页同步；没写过的页不重传；按使用点的先后保证 GPU 顺序
     nvn_be_sub_begin();
     nvn_be_shutdown_session(); nvn_unimpl_reset(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_nbw = 0; g_dirty_now = 100;
@@ -11994,6 +12019,7 @@ int main(int argc, char **argv) {
     t_tex_gone_race();
     t_tex_gone_hold();
     t_buf_mirror();
+    t_shadow_memo();
     t_buf_dirtylog();
     t_buf_untracked_once();
     t_buf_read_exact();

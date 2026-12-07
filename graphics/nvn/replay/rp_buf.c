@@ -75,6 +75,7 @@ static int g_mirror_cur;   // 现在用第几份；只在提交锁里改（Finis
 static pthread_mutex_t g_bmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_land_cv = PTHREAD_COND_INITIALIZER;
 static nvn_hmap g_shadow = {.klen = 8};   // 池起点 → struct shadow *
+static uint64_t g_shadow_gen = 1;   // 池镜像表代际：新建 / 删除 / 清空都加一，线程内的影子备忘随之作废（持 g_bmu 改）
 static uint64_t g_sync_bytes, g_sync_runs;
 static nvn_gpu_buf g_null_storage;
 static int g_gw_live;   // 所有池的未落地登记数（含正在落地的项）
@@ -186,6 +187,18 @@ static uint64_t g_buf_ep = 1;   // 解析结果的代号（rp_buf_epoch）：同
 static void ep_bump(void) { __atomic_add_fetch(&g_buf_ep, 1, __ATOMIC_RELEASE); }
 uint64_t rp_buf_epoch(void) { return __atomic_load_n(&g_buf_ep, __ATOMIC_ACQUIRE); }
 static _Thread_local uint64_t g_tl_sync, g_tl_sync_at, g_tl_logev, g_tl_rebuild, g_tl_evin, g_tl_ev_a, g_tl_ev_b, g_tl_cur0, g_tl_cur1, g_tl_prev_ser, g_tl_prev_gap, g_tl_ev_ser; static _Thread_local int g_tl_sync_how;   // g_tl_ev_ser：这一轮读到事件的那几次读，读的时候日志序号最大是多少
+// 影子表备忘：同一批池每帧反复解析，命中就不查哈希表。键 = (池起点, 池长, 表代际)，16 格直接映射（按起点乘常数取高位）。
+// 收在单个 _Thread_local struct 里：每个独立 _Thread_local 各走一次 TLS 描述符，别把这个热点拆成多个符号。
+struct shadow_memo { const uint8_t *mem; uint64_t size; struct shadow *s; };
+static _Thread_local struct {
+    uint64_t gen; struct shadow_memo e[16];
+#ifdef S2A_GPU_LAND_TEST
+    unsigned hits;
+#endif
+} g_shadow_memo;
+#ifdef S2A_GPU_LAND_TEST
+unsigned rp_test_shadow_memo_hits(void) { return g_shadow_memo.hits; }
+#endif
 static uint64_t g_rdk;   // 读数：镜像日志被读的总次数（持 g_bmu 加）
 uint64_t nvn_dirty_log_serial(int *settled) __attribute__((weak));   // + 本线程从脏页日志读到的事件数 / 日志读失败重建次数   // 本线程真同步的次数 / 最近一次的游戏地址（比对档只认本线程：别的线程的同步不是这一笔的）
 uint64_t rp_buf_thread_syncs(uint64_t *last_addr) { if (last_addr) *last_addr = g_tl_sync_at; return g_tl_sync; }
@@ -288,10 +301,19 @@ static int mirror_make(struct shadow *s, int i) {
     return 1;
 }
 static struct shadow *shadow_get(const uint8_t *mem, uint64_t size) {
+    struct shadow_memo *e = &g_shadow_memo.e[(unsigned)(((uintptr_t)mem * 0x9e3779b97f4a7c15ull) >> 60)];
+    if (g_shadow_memo.gen != g_shadow_gen) { g_shadow_memo.gen = g_shadow_gen; memset(g_shadow_memo.e, 0, sizeof g_shadow_memo.e); }   // 表变过：整张备忘作废
+    else if (e->s && e->mem == mem && e->size == size) {
+#ifdef S2A_GPU_LAND_TEST
+        g_shadow_memo.hits++;
+#endif
+        return e->s;
+    }
     uint64_t k = (uint64_t)(uintptr_t)mem;
     struct shadow *s = nvn_hm_get(&g_shadow, &k);
     if (s) {
-        if (s->failed) { nvn_unimpl("gpu", "buf_create_pool_mirror", mem); return NULL; }
+        if (s->failed) { nvn_unimpl("gpu", "buf_create_pool_mirror", mem); return NULL; }   // 失败影子不进备忘：每次照样记未接
+        *e = (struct shadow_memo){.mem = mem, .size = size, .s = s};
         return s;
     }
     size_t ps = nvn_dirty_page_size();
@@ -304,9 +326,12 @@ static struct shadow *shadow_get(const uint8_t *mem, uint64_t size) {
     s->untracked = nvn_dirty_span(mem, (size_t)size) == NULL;   // 池登记时就定了（写跟踪在登记池的同一刻起区间），之后不变
     // 脏页追加日志：开关开着、写跟踪给这个池起了日志（nvk_session 在登记任何池之前配置）才用；整池的范围句柄在这里取一次
     if (nvn_plat_flag("nvk_buf_dirtylog", 1) && (s->span = nvn_dirty_span(mem, (size_t)size))) { uint64_t id, cur; s->log_on = nvn_dirty_log_open(s->span, &id, &cur); }
+    g_shadow_gen++;   // 表里多了一项：别的线程的旧备忘也不能再认（清本线程的，装回这一项）
+    memset(g_shadow_memo.e, 0, sizeof g_shadow_memo.e); g_shadow_memo.gen = g_shadow_gen;
     if (!mirror_make(s, 0)) { s->failed = 1; s->untracked = 0; nvn_hm_put(&g_shadow, &k, s); nvn_unimpl("gpu", "buf_create_pool_mirror", mem); return NULL; }
     if (s->untracked) __atomic_add_fetch(&g_untracked_shadows, 1, __ATOMIC_RELEASE);
     nvn_hm_put(&g_shadow, &k, s);
+    *e = (struct shadow_memo){.mem = mem, .size = size, .s = s};
     return s;
 }
 // [off, off + len) 这一段该用哪一份镜像：显卡写过、还没回写落地的段只在写它的那一份里有；其余用当前这一份。
@@ -1111,6 +1136,7 @@ void rp_buf_pool_gone(const void *mem) {
     alias_pub();
     __atomic_store_n(&aliases_live, kept != 0, __ATOMIC_RELEASE);
     struct shadow *s = nvn_hm_del(&g_shadow, &k);
+    if (s) g_shadow_gen++;   // 表项没了：线程内的影子备忘不能再指向它
 #ifdef S2A_GPU_LAND_TEST
     extern void rp_test_pool_gone(void);
     rp_test_pool_gone();
@@ -1175,6 +1201,7 @@ void rp_buf_reset(void) {
         if (!landing) break;
         pthread_cond_wait(&g_land_cv, &g_bmu);
     }
+    g_shadow_gen++;   // 全部表项要放掉：线程内的影子备忘随之作废
     for (uint32_t i = 0; i < g_shadow.cap; i++) { struct shadow *s = g_shadow.vals[i]; if (s) shadow_free(s, 0); }
     limbo_drain(g_limbo); g_limbo = NULL; g_hold = 0; g_exact_on = 0;   // 收尾：没配上 end 的窗口里延后的缓冲也放掉
     if (g_null_storage) nvn_gpu_buf_release(g_null_storage, NULL, NULL);
