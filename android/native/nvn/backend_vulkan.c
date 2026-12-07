@@ -50,6 +50,7 @@
 #include "nvn_plat.h"   // 调试开关与一行日志（上屏段的调试色、GPU 时间读数）
 #include "nvn_diag.h"
 #include "nvn_vk_format.h"
+#include "nvn_vk_att_mask.h"   // 反馈环：本通道附件 image 的 64 位布隆位（只做过滤，假阳性走精确比较）
 #include "nvn_vk_float_blend_nan.h"
 #include "nvn_pipe_flight.h"   // 配方级在途表（纯逻辑）：同配方合并成一份创建，不同配方不互相排队
 #include "nvn_vk_texview.h"
@@ -520,6 +521,7 @@ struct nvn_gpu_cmd_s {
     struct cmd_lay *lay;   // 本段内每张图当前的布局（段首一律 GENERAL，段末转回 GENERAL）
     uint32_t nlay, laycap;
     nvn_gpu_pass_desc pass_desc;    // 当前通道的原始描述（反馈环拆通道时按它重开）
+    uint64_t att_img_mask;          // 本通道附件 image 的 64 位布隆位（feedback_add 的快速过滤，见 nvn_vk_att_mask.h）
     struct nvn_gpu_tex_s *pass_tex[9];   // 当前通道各附件的贴图（pass_natt 个；拆通道判断反馈环用）
     uint32_t pass_natt;
     nvn_gpu_dyn dyn;
@@ -7413,7 +7415,11 @@ static int pass_reopen(struct nvn_gpu_cmd_s *c) {
     c->pass_occl = d.occlusion;
     c->pass_desc.area_w = c->pass_desc.area_h = 0;
     c->pass_natt = natt;
-    for (uint32_t i = 0; i < natt; i++) c->pass_tex[i] = att_tex[i];
+    c->att_img_mask = 0;
+    for (uint32_t i = 0; i < natt; i++) {
+        c->pass_tex[i] = att_tex[i];
+        if (att_tex[i]) c->att_img_mask |= nvn_vk_att_img_bit((uintptr_t)att_tex[i]->image);
+    }
     if (!pass_rec_add(c, g_pc_use ? VK_NULL_HANDLE : pass, fb_cached ? VK_NULL_HANDLE : fb)) { set_sticky(c, NVN_GPU_E_OOM, "通道列表分配失败"); return 0; }
     return 1;
 }
@@ -7546,7 +7552,11 @@ static void pass_begin_held(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d,
         if (!rc_is(c->sticky, NVN_GPU_OK)) { if (!g_pc_use) vkDestroyRenderPass(g.d, pass, NULL); return; }
     }
     c->pass_natt = natt;
-    for (uint32_t i = 0; i < natt; i++) c->pass_tex[i] = att_tex[i];
+    c->att_img_mask = 0;
+    for (uint32_t i = 0; i < natt; i++) {
+        c->pass_tex[i] = att_tex[i];
+        if (att_tex[i]) c->att_img_mask |= nvn_vk_att_img_bit((uintptr_t)att_tex[i]->image);
+    }
     PBP_STEP(1);
     if (!rc_is(c->sticky, NVN_GPU_OK)) { if (!g_pc_use) vkDestroyRenderPass(g.d, pass, NULL); return; }
     VkFramebufferCreateInfo fi;

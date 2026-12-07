@@ -68,6 +68,10 @@ fi
 # 描述符写入初始化（宿主）：三路描述符必须整结构清零、dstArrayElement=0；「漏字段」反例必须被抓到。
 # 曾经漏填 dstArrayElement，真机第一笔 draw 就把 Adreno 驱动写崩。
 s2a_gate_step bash "$android_dir/tools/nvn_vk_desc_write_test.sh"
+# 反馈环附件 image 布隆位（nvn_vk_att_mask.h）：正对照 + 删过滤 / 错掩码两个变异
+s2a_gate_step "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I"$repo_dir/runtime/include" -I"$repo_dir/android/native/nvn" -o "$out/nvn_vk_att_mask_test" "$android_dir/tests/nvn_vk_att_mask_test.c"
+s2a_gate_step "$out/nvn_vk_att_mask_test"
+s2a_gate_step "$PY" "$android_dir/tests/nvn_vk_att_mask_mutation_test.py"
 # 反馈快照池复用/淘汰判据：在途帧的槽不可复用、不可淘汰；完成证明到手后才可复用。
 s2a_gate_step bash "$android_dir/tools/nvn_vk_snap_pool_test.sh"
 # 描述符 set 帧内复用：命中条件必须严格（不同 offset/range、布局/池代际变化、跨帧、哈希碰撞都不命中）。

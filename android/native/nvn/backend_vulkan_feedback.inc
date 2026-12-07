@@ -78,6 +78,9 @@ static int feedback_read_enabled(int copy_on) {
 
 static int feedback_add(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *v, uint32_t set,
                         uint16_t writes, uint16_t *read_mask, int from_pool, int *skipped) {
+    // 先测附件 image 的布隆位：不在掩码里 = 不可能与任何附件同图，直接判不重叠（绝大多数绑定走这支）。
+    // 位在掩码里也可能只是假阳性，照旧逐附件精确比较，结果不变。
+    if (!v || !v->tex || !nvn_vk_att_img_maybe(c->att_img_mask, (uintptr_t)v->tex->image)) return 1;
     uint16_t attached = 0;
     const nvn_gpu_pass_desc *d = &c->pass_desc;
     for (uint32_t i = 0; i < d->ncolor && i < 8; i++)
