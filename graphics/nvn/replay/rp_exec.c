@@ -70,7 +70,14 @@ static uint64_t now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC
 #endif
 // 三条时间线（每帧：游戏线程 CPU / GPU 执行 / 谁等谁）用：本线程 CPU 时间
 static uint64_t thr_cpu_ns(void) { struct timespec ts; return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) ? 0 : (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
-static _Atomic long g_sub_tid;   // 最近一次提交所在线程（上屏处比对是不是同一条线程）
+_Atomic long g_sub_tid;   // 最近一次提交所在线程（上屏处比对是不是同一条线程）
+_Atomic uintptr_t g_sub_tp;   // 正在 nvn_be_submit 里的线程指针（0 = 没有）：回放专用数据走普通全局
+
+static void tls_claim_all(void) {
+    atomic_store_explicit(&g_sub_tp, 0, memory_order_relaxed);   // 先关门：别的线程此刻看到「不在提交」就不会读一半的地址
+    rp_pool_tls_claim(); rp_res_tls_claim(); rp_buf_tls_claim();
+    atomic_store_explicit(&g_sub_tp, RP_THREAD_TP() | 1u, memory_order_relaxed);
+}
 long rp_sub_tid(void) { return atomic_load_explicit(&g_sub_tid, memory_order_relaxed); }
 static uint64_t g_pf[RP_PERF_N];
 // 回放主线程省两样（开关 nvk_hot_cheap，缺省 0，每 4096 次重读，可局内切；真机取样 f2c-prof5 回放线程：rp_perf_add 自身 4.4–5.5%、
@@ -1719,6 +1726,7 @@ void nvn_be_submit(void *q, const uint64_t *h, int n) {
     __atomic_fetch_add(&g_fr_subs, 1, __ATOMIC_RELAXED);   // 帧级账：这一帧提交了几次
     if (rp_frec_note_submit) rp_frec_note_submit(q, h, n);   // 只编回放核一部分的单测（replay_exec_time）不链帧录
     g_in_submit = 1;
+    tls_claim_all();   // 提交线程的回放专用数据：每样只解析一次 TLS，热路径读普通全局
     nvn_hle_queue_enter(q);
     uint64_t t0 = now_ns(); const uint64_t c0 = thr_cpu_ns();
     atomic_store_explicit(&g_sub_tid, (long)(uintptr_t)pthread_self(), memory_order_relaxed);
@@ -1742,5 +1750,6 @@ void nvn_be_submit(void *q, const uint64_t *h, int n) {
     pf_add(RP_PERF_SUBMIT_NS, t3 - t0);
     { uint64_t c3 = thr_cpu_ns(); if (c0 && c3 >= c0) pf_add(RP_PERF_SUBMIT_CPU_NS, c3 - c0); }
     ar_note(t0, t3);
+    atomic_store_explicit(&g_sub_tp, 0, memory_order_relaxed);
     g_in_submit = 0;
 }

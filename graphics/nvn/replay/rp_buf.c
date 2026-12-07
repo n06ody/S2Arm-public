@@ -185,7 +185,38 @@ static void shadow_free(struct shadow *s, int defer) { act_del(s); if (s->ngw) _
 static uint64_t g_buf_ep = 1;   // 解析结果的代号（rp_buf_epoch）：同一段地址解析出的 (缓冲, 偏移, 要不要同步) 可能变了就加一；改的人持 g_bmu
 static void ep_bump(void) { __atomic_add_fetch(&g_buf_ep, 1, __ATOMIC_RELEASE); }
 uint64_t rp_buf_epoch(void) { return __atomic_load_n(&g_buf_ep, __ATOMIC_ACQUIRE); }
-static _Thread_local uint64_t g_tl_sync, g_tl_sync_at, g_tl_logev, g_tl_rebuild, g_tl_evin, g_tl_ev_a, g_tl_ev_b, g_tl_cur0, g_tl_cur1, g_tl_prev_ser, g_tl_prev_gap, g_tl_ev_ser; static _Thread_local int g_tl_sync_how;   // g_tl_ev_ser：这一轮读到事件的那几次读，读的时候日志序号最大是多少
+// 脏页日志读数：原先 13 个独立 _Thread_local，每个每次取址各解析一次 TLS 描述符；合成一个对象。
+// 提交线程（持提交锁回放）的地址在提交入口装进普通全局，回放里读它、不再解析 TLS；别的线程仍用自己那份。
+typedef struct {
+    uint64_t sync, sync_at, logev, rebuild, evin, ev_a, ev_b, cur0, cur1, prev_ser, prev_gap, ev_ser;   // ev_ser：这一轮读到事件的那几次读，读的时候日志序号最大是多少
+    int sync_how;
+} rp_buf_tls_st;
+static _Thread_local rp_buf_tls_st g_buf_tls;
+static _Atomic(rp_buf_tls_st *) g_buf_rt;
+void rp_buf_tls_claim(void) { atomic_store_explicit(&g_buf_rt, &g_buf_tls, memory_order_relaxed); }
+static inline rp_buf_tls_st *buf_tls_cur(void) {
+    if (rp_on_submit_thread()) {
+        rp_buf_tls_st *const t = atomic_load_explicit(&g_buf_rt, memory_order_relaxed);
+        if (t) return t;   // 指针没装好就退回本线程那份，绝不返回空
+    }
+    return &g_buf_tls;
+}
+#ifdef S2A_GPU_LAND_TEST
+int rp_buf_tls_is_own(void) { return buf_tls_cur() == &g_buf_tls; }   // 用例：快路读的是不是调用线程自己那份
+#endif
+#define g_tl_sync      (buf_tls_cur()->sync)
+#define g_tl_sync_at   (buf_tls_cur()->sync_at)
+#define g_tl_logev     (buf_tls_cur()->logev)
+#define g_tl_rebuild   (buf_tls_cur()->rebuild)
+#define g_tl_evin      (buf_tls_cur()->evin)
+#define g_tl_ev_a      (buf_tls_cur()->ev_a)
+#define g_tl_ev_b      (buf_tls_cur()->ev_b)
+#define g_tl_cur0      (buf_tls_cur()->cur0)
+#define g_tl_cur1      (buf_tls_cur()->cur1)
+#define g_tl_prev_ser  (buf_tls_cur()->prev_ser)
+#define g_tl_prev_gap  (buf_tls_cur()->prev_gap)
+#define g_tl_ev_ser    (buf_tls_cur()->ev_ser)
+#define g_tl_sync_how  (buf_tls_cur()->sync_how)
 static uint64_t g_rdk;   // 读数：镜像日志被读的总次数（持 g_bmu 加）
 uint64_t nvn_dirty_log_serial(int *settled) __attribute__((weak));   // + 本线程从脏页日志读到的事件数 / 日志读失败重建次数   // 本线程真同步的次数 / 最近一次的游戏地址（比对档只认本线程：别的线程的同步不是这一笔的）
 uint64_t rp_buf_thread_syncs(uint64_t *last_addr) { if (last_addr) *last_addr = g_tl_sync_at; return g_tl_sync; }
