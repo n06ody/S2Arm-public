@@ -193,20 +193,19 @@ static void t_pass_superset(void) {
         // 最后把 sampled 重新解析：共用 extra2 的存储。reg_gen 从头到尾没变。
         subs_pass(16);
         const nvn_gpu_tex old_be = rp_tex_backend_by_serial(sampled.serial);
+        // 攥住旧后端图（建一个视图），别名接管只换序号映射、不释放它：新存储必然拿到不同地址。
+        // 若只放掉旧图再靠分配器占位，空闲链 / ASan 隔离区都会让占位拿不到旧指针，测试随机红。
+        nvn_gpu_view hold = NULL; nvn_gpu_err be = {0};
+        CHECK(old_be && nvn_gpu_ok(nvn_gpu_view_create(old_be, NULL, &hold, &be)) && hold);
         nvn_be_sub_begin();
         nvn_be_tex_release(&sampled);
         CHECK(rp_tex_resolve(&takeover, &g_fake_cmd) != NULL);
-        // 旧后端图在接管时释放：先占一块，免得新存储的分配复用它的地址、让旧缓存里的指针「碰巧又对了」
-        nvn_gpu_tex_desc bd; memset(&bd, 0, sizeof bd);
-        bd.d.target = NVN_TEXTURE_TARGET_2D; bd.d.format = NVN_FORMAT_RGBA8; bd.d.width = 1; bd.d.height = 1; bd.d.depth = 1; bd.d.levels = 1;
-        nvn_gpu_err be = {0}; nvn_gpu_tex ballast = NULL;
-        CHECK(nvn_gpu_ok(nvn_gpu_tex_create(&bd, &ballast, &be)) && ballast);
         CHECK(rp_tex_resolve(&extra2, &g_fake_cmd) != NULL);
         CHECK(rp_tex_resolve(&sampled, &g_fake_cmd) == rp_tex_resolve(&extra2, &g_fake_cmd));
         const nvn_gpu_tex new_be = rp_tex_backend_by_serial(extra2.serial);
         printf("superset ⑤ 后端图：旧 %p → 新 %p（必须不同）\n", (void *)old_be, (void *)new_be);
         CHECK(old_be && new_be && old_be != new_be);
-        nvn_gpu_tex_release(ballast);
+        if (hold) nvn_gpu_view_release(hold);
         nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
         // 第二组目标（槽 1 = extra2）：第一笔写两槽开通道，第二笔只写槽 0——句柄 7 的采样存储现在就是槽 1 的后端图。
         // 修前这里回旧 be、判成不冲突（cfmt[1] = RGBA8、最后一个通道挂着槽 1）；修后必须判出冲突（cfmt[1] = 0）。
