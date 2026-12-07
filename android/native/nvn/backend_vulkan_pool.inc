@@ -324,7 +324,7 @@ nvn_gpu_rc nvn_gpu_pool_bind(nvn_gpu_cmd c, nvn_gpu_stage st, uint32_t ent, nvn_
             pool_cmd_unref(c, t);
             return pool_bind_error(c, err, NVN_GPU_E_LAYOUT, "pool conflicts with ordinary binding");
         }
-    c->pool_binds[st][ent] = t; c->pool_active = 1; c->desc_dirty |= 1u << e->set;
+    c->pool_binds[st][ent] = t; c->pool_bind_mask[st] |= UINT64_C(1) << ent; c->pool_active = 1; c->desc_dirty |= 1u << e->set;
     return rc(NVN_GPU_OK);
 }
 void nvn_gpu_pool_release(nvn_gpu_pool_table t) {

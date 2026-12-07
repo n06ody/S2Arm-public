@@ -50,6 +50,7 @@
 #include "nvn_plat.h"   // 调试开关与一行日志（上屏段的调试色、GPU 时间读数）
 #include "nvn_diag.h"
 #include "nvn_vk_format.h"
+#include "nvn_vk_pool_bind_mask.h"   // 换管线按位清池绑定表（只清置位项，不 memset 整张 6×64）
 #include "nvn_vk_float_blend_nan.h"
 #include "nvn_pipe_flight.h"   // 配方级在途表（纯逻辑）：同配方合并成一份创建，不同配方不互相排队
 #include "nvn_vk_texview.h"
@@ -535,6 +536,7 @@ struct nvn_gpu_cmd_s {
     uint32_t nbinds[6];
     uint8_t pool_active;
     nvn_gpu_pool_table pool_binds[6][64];  // 各阶段布局项上的池快照，cmd_ref 保活
+    uint64_t pool_bind_mask[6];            // 位 ent = pool_binds[st][ent] 非空；换管线只清这些槽（见 nvn_vk_pool_bind_mask.h）
     VkDescriptorPool *pool_dpools; uint32_t pool_ndpools, pool_dpool_cap;
     struct prs_use *prs_use; uint32_t prs_n, prs_cap;   // 本段取过的回收整池组（段完成时还原反馈补丁并放回，见 prs_release）
     VkDescriptorSet desc_sets[4];   // 仅本命令段；旧组仍归本段的池所有，不就地覆盖在途绑定
@@ -7723,7 +7725,7 @@ void nvn_gpu_set_pipe(nvn_gpu_cmd ch, nvn_gpu_pipe ph) {
         if (c->push_data[st] && end > UINT32_MAX) { set_sticky(c, NVN_GPU_E_ARG, "push 范围溢出"); return; }
         if (c->push_data[st] && !ensure_push_capacity(c, st, (uint32_t)end)) return;
     }
-    if (c->pipe != ph && c->pool_active) { memset(c->pool_binds, 0, sizeof c->pool_binds); c->pool_active = 0; }
+    if (c->pipe != ph && c->pool_active) { nvn_vk_pool_binds_drop(c->pool_binds, c->pool_bind_mask); c->pool_active = 0; }
     c->pipe = ph;
 }
 
