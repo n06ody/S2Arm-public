@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 REPLAY = ROOT / "graphics/nvn/replay"
 TEST = Path(__file__).with_name("t_alias_rcu.c")
-MUTATION = "        s->next = g_alias_deferred;\n        g_alias_deferred = s;"
+MUTATION = "if (old) { old->next = g_alias_deferred; g_alias_deferred = old; }"
 
 
 def build(out, includes, sanitizer=None):
@@ -78,7 +78,7 @@ def main():
     if alias.count(MUTATION) != 1:
         raise SystemExit("立即释放负对照的锚点必须恰好出现一次")
     (mutation / "rp_buf.c").write_text((REPLAY / "rp_buf.c").read_text(encoding="utf-8"), encoding="utf-8")
-    (mutation / "rp_buf_alias.inc").write_text(alias.replace(MUTATION, "        free(s);"), encoding="utf-8")
+    (mutation / "rp_buf_alias.inc").write_text(alias.replace(MUTATION, "if (old) { free(old); }"), encoding="utf-8")
     print("【负对照开始】", flush=True)
     for san in ("address", "thread"):
         exe = out / san

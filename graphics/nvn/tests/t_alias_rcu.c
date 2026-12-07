@@ -79,7 +79,7 @@ static void test_paused_reader(void) {
         abort();
     }
     open_submit();
-    assert(!g_alias_deferred && !g_alias_old && !g_alias_readers);
+    assert(!g_alias_deferred && !g_alias_readers);
 }
 
 static void *read_mappings(void *arg) {
@@ -117,7 +117,7 @@ static void test_concurrent_sessions(void) {
     atomic_store_explicit(&stop, 1, memory_order_relaxed);
     for (unsigned i = 0; i < READERS; i++) assert(!pthread_join(readers[i], NULL));
     open_submit();
-    assert(!g_alias_deferred && !g_alias_old && !g_alias_readers);
+    assert(!g_alias_deferred && !g_alias_readers);
     printf("✓ t_alias_rcu：%d 个会话、%d 次重映射、%d 个并发查找线程\n", SESSIONS, SESSIONS * REMAPS, READERS);
 }
 

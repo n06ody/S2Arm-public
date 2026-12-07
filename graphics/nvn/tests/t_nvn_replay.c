@@ -4057,6 +4057,15 @@ static void t_alias_rcu(void) {
     CHECK(rp_buf_gpu_pending(V + 128, 16));
     CHECK(rp_buf_alias_set(V, 4096, 0) == 1);                              // 撤映射：虚拟地址不在任何池里
     CHECK(!rp_buf_gpu_pending(V + 128, 16));
+    {   // 同会话内反复改映射：换下的副本在下一次开提交（rp_buf_hold_begin）时查读者回收，不再等到会话收尾
+        extern uint64_t rp_alias_snap_freed(void);
+        const uint64_t freed0 = rp_alias_snap_freed();
+        for (int i = 0; i < 4; i++) {
+            CHECK(rp_buf_alias_set(V + (uint64_t)i * 0x100, 0x100, P + 0x1000 + (uint64_t)i * 0x100) == 1);
+            rp_buf_hold_begin(); rp_buf_hold_end();
+        }
+        CHECK(rp_alias_snap_freed() >= freed0 + 4);
+    }
     rp_buf_gpu_write_land(k, id, 0);
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     nvn_be_pool_del(phys); nvn_be_shutdown_session(); g_buf_cpu_auto = 0;

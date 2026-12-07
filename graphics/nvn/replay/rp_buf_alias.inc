@@ -17,11 +17,13 @@ static size_t alias_lower_bound(uint64_t addr) {
     }
     return lo;
 }
-// 写者在 g_bmu 下发布不可变副本。退下的副本随会话进入待回收链，
-// 到下一次提交开窗才检查读者；链节点随副本分配，收尾不分配也不会漏记。
+// 写者在 g_bmu 下发布不可变副本。换下的副本直接进待回收链，到下一次开提交
+// （rp_buf_hold_begin → alias_reap）才检查读者；链节点随副本分配，收尾不分配也不会漏记。
 struct alias_snap { struct alias_snap *next; size_t n; struct buf_alias a[]; };
 static uintptr_t g_alias_pub;   // 0：副本不可用，回落锁内
-static struct alias_snap *g_alias_old, *g_alias_deferred;
+static struct alias_snap *g_alias_deferred;
+static uint64_t g_alias_snap_freed;
+uint64_t rp_alias_snap_freed(void) { return g_alias_snap_freed; }   // 用例：已回收的旧副本数
 
 // 每个读者只写自己的保护槽。登记表只在首次查找、线程退出、收割旧会话时加锁。
 struct alias_reader;
@@ -58,6 +60,7 @@ static void alias_reader_drop(void *ptr) {
     while (*p && *p != r) p = &(*p)->next;
     if (*p) *p = r->next;
     pthread_mutex_unlock(&g_alias_reader_mu);
+    if (t_alias_reader == r) t_alias_reader = NULL;   // 线程退出后可能还有 TLS 析构再进 buf_address：不再碰已释放的节点
     free(r);
 }
 static void alias_reader_init(void) {
@@ -78,7 +81,7 @@ static struct alias_reader *alias_reader_add(void) {
 
 static void alias_exchange(struct alias_snap *s) {   // 持 g_bmu
     struct alias_snap *old = (struct alias_snap *)__atomic_exchange_n(&g_alias_pub, (uintptr_t)s, __ATOMIC_SEQ_CST);
-    if (old) { old->next = g_alias_old; g_alias_old = old; }
+    if (old) { old->next = g_alias_deferred; g_alias_deferred = old; }   // 下一次开提交时查读者回收
 }
 static void alias_pub(void) {   // 持 g_bmu：先发布，再让首个读者看到别名已启用
     struct alias_snap *s = NULL;
@@ -90,16 +93,10 @@ static void alias_pub(void) {   // 持 g_bmu：先发布，再让首个读者看
     alias_gen_bump();    // 先发布新副本、再推进代际：拿到新代际的读者一定看得到新副本，旧代际的备忘条目随即作废
     __atomic_store_n(&aliases_live, alias_count != 0, __ATOMIC_RELEASE);
 }
-static void alias_pub_reset(void) {   // 持 g_bmu：停止发布，本次不收割
+static void alias_pub_reset(void) {   // 持 g_bmu：停止发布，本次不收割（旧副本已在 alias_exchange 里进待回收链）
     alias_exchange(NULL);
     alias_gen_bump();   // 同 alias_pub：先撤发布、再推进代际
     __atomic_store_n(&aliases_live, 0, __ATOMIC_RELEASE);
-    while (g_alias_old) {
-        struct alias_snap *s = g_alias_old;
-        g_alias_old = s->next;
-        s->next = g_alias_deferred;
-        g_alias_deferred = s;
-    }
 }
 static void alias_reap(void) {   // 持 g_bmu：下一次开提交后，仍被读者保护的副本留待再查
     if (!g_alias_deferred) return;
@@ -110,7 +107,7 @@ static void alias_reap(void) {   // 持 g_bmu：下一次开提交后，仍被�
         struct alias_reader *r = g_alias_readers;
         while (r && __atomic_load_n(&r->protected, __ATOMIC_SEQ_CST) != (uintptr_t)s) r = r->next;
         if (r) p = &s->next;
-        else { *p = s->next; free(s); }
+        else { *p = s->next; free(s); g_alias_snap_freed++; }
     }
     pthread_mutex_unlock(&g_alias_reader_mu);
 }
