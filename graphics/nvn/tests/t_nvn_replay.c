@@ -8642,6 +8642,81 @@ static void t_compute_image(void) {
 
 // 计算核按贴图采样 c2 图像句柄表的字（贴图槽 32..39，同 iOS nvn_mtl.m tex_slot_h）：取图像槽 k 绑着的句柄，不读组合 / 分离贴图表的同号项。
 //   图像槽 0 绑贴图 3（已登记），贴图表第 32 项放一个没登记的号 9：取对了就能派发、视图非空；读错表就取不到视图、报名跳过。
+#ifdef S2A_TEST_TREG_SCRUB
+extern uint64_t s2a_cr_scans, s2a_cr_hits;
+static void cr_ssbo_dispatch(uint64_t addr, uint32_t size) {   // 计算写一段存储缓冲
+    memset(&g_cprog, 0, sizeof g_cprog); g_cprog.is_compute = 1; g_cprog.sh[0] = &g_fsh[0]; g_cprog.nent[0] = 1;
+    g_cprog.ent[0][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_SSBO, .src_kind = NVN_RB_SBUFP, .src_reg = 0, .count = 1, .access = NVN_GPU_ACC_W};
+    stream c = {0}; put_bind(&c, OP_BIND_SSBO, 5, 0, addr, size); put_dispatch1(&c); end(&c);
+    submit1(&c); fake_complete(NVN_GPU_DONE_OK);
+}
+static void cr_ssbo_draw(uint64_t addr, uint32_t size) {   // 片元读一段存储缓冲
+    stream s = {0}; q_env(&s);
+    g_fprog.nent[1] = 1;
+    g_fprog.ent[1][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_SSBO, .src_kind = NVN_RB_SBUFP, .src_reg = 0, .count = 1, .access = NVN_GPU_ACC_R};
+    p_bind_buf *b = put(&s, OP_BIND_SSBO, sizeof *b); b->stage = 1; b->index = 0; b->addr = addr; b->size = size;
+    q_draw(&s); end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+}
+static void cr_tex_draw(uint64_t handle) {   // 片元采样一张贴图
+    stream s = {0}; q_env(&s);
+    g_fprog.nent[1] = 1;
+    g_fprog.ent[1][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_TEX_SAMP, .src_kind = NVN_RB_TEX, .src_reg = 5,
+                                             .src_reg2 = UINT16_MAX, .count = 1, .access = NVN_GPU_ACC_R};
+    g_fprog.dtt[1][0] = NVN_TEXTURE_TARGET_2D + 1;
+    p_bind_handles *bh = put(&s, OP_BIND_TEX, sizeof *bh); bh->stage = 1; bh->first = 5; bh->n = 1; bh->h[0] = handle;
+    q_draw(&s); end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+}
+// 计算写读后检查的备忘：同一世代里重复读同一段命中（不再扫写集合）；换了区间 / 写集合后必须重扫。
+//   键用后端存储代号 + 区间 / 面 / 级 / 层：句柄地址复用不会命中旧结果。全部按真 dispatch / 真绘制走。
+static void t_compute_read_memo(void) {
+    pass_fresh(); memset(g_pmem, 0x11, sizeof g_pmem); nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+    cr_ssbo_dispatch(base + 2 * PG, 64);   // W1 [2PG, +64)
+    uint64_t sc = s2a_cr_scans, hi = s2a_cr_hits; int bar = g_compute_read_barriers;
+    cr_ssbo_draw(base + PG, 64);           // R1 [PG, +64)：不重叠 → 扫 1 次、不发布
+    CHECK(s2a_cr_scans == sc + 1 && s2a_cr_hits == hi && g_compute_read_barriers == bar);
+    sc = s2a_cr_scans; hi = s2a_cr_hits;
+    cr_ssbo_draw(base + PG, 64);           // 同段再读：备忘命中，不再扫
+    CHECK(s2a_cr_scans == sc && s2a_cr_hits == hi + 1 && g_compute_read_barriers == bar);
+    sc = s2a_cr_scans;
+    cr_ssbo_draw(base + 2 * PG, 64);       // 换到与 W1 重叠的区间：键里的区间必须让它重扫并发布
+    CHECK(s2a_cr_scans == sc + 1 && g_compute_read_barriers == bar + 1);
+    // 世代失效：R3 先记下「不重叠」，随后同一段被计算写覆盖（写集合世代变了），再读必须重扫并发布。
+    cr_ssbo_dispatch(base + PG, 64);       // W2 [PG, +64)
+    sc = s2a_cr_scans;
+    cr_ssbo_draw(base + 4 * PG, 64);       // R3 [4PG, +64)：与 W1/W2 都不重叠 → 0，记进备忘
+    CHECK(s2a_cr_scans == sc + 1 && g_compute_read_barriers == bar + 1);
+    cr_ssbo_dispatch(base + 4 * PG, 64);   // W3 覆盖 R3：世代 +1
+    sc = s2a_cr_scans;
+    cr_ssbo_draw(base + 4 * PG, 64);       // 世代变了：必须重扫（漏了世代就会命中旧的 0、少一道屏障）
+    CHECK(s2a_cr_scans == sc + 1 && g_compute_read_barriers == bar + 2);
+    nvn_be_pool_del(g_pmem);
+
+    // 视图：计算写图像 ta，片元先采 tb（不冲突，记备忘）、再采 ta（必须发布）。
+    pass_fresh(); res_fresh(); g_arena_used = 0;
+    tex_t ta = mk_tex(17101, 0, NVN_FORMAT_RGBA8, 8, 8, 1, NVN_TEXTURE_FLAGS_IMAGE);
+    tex_t tb = mk_tex(17102, 0x4000, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    samp_par sp; memset(&sp, 0, sizeof sp);
+    nvn_be_reg_tex(3, &ta, NULL); nvn_be_reg_tex(4, &tb, NULL); nvn_be_reg_samp(0, &sp); nvn_be_set_tex_pool_n(8);
+    memset(&g_cprog, 0, sizeof g_cprog); g_cprog.is_compute = 1; g_cprog.sh[0] = &g_fsh[0]; g_cprog.nent[0] = 1;
+    g_cprog.ent[0][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_IMAGE, .src_kind = NVN_RB_IMG, .src_reg = 2, .count = 1, .access = NVN_GPU_ACC_W};
+    rp_S.img[5][2] = 3;
+    nvn_be_sub_begin(); rp_dispatch(&g_fake_cmd, &(p_dispatch){.x = 1, .y = 1, .z = 1}, NULL); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    bar = g_compute_read_barriers;
+    sc = s2a_cr_scans; hi = s2a_cr_hits;
+    cr_tex_draw(4 | 0 << 20);              // 采 tb：与 ta 的存储不同 → 扫 1 次、不发布
+    CHECK(s2a_cr_scans == sc + 1 && s2a_cr_hits == hi && g_compute_read_barriers == bar);
+    sc = s2a_cr_scans; hi = s2a_cr_hits;
+    cr_tex_draw(4 | 0 << 20);              // 同视图再采：备忘命中
+    CHECK(s2a_cr_scans == sc && s2a_cr_hits == hi + 1 && g_compute_read_barriers == bar);
+    sc = s2a_cr_scans;
+    cr_tex_draw(3 | 0 << 20);              // 采 ta：与计算写同一存储 → 必须发布
+    CHECK(s2a_cr_scans == sc + 1 && g_compute_read_barriers == bar + 1);
+    memset(rp_S.img[5], 0, sizeof rp_S.img[5]);
+    pass_fresh(); res_fresh();
+}
+#endif
+
 static void t_compute_tex_from_image(void) {
     pass_fresh(); res_fresh(); g_arena_used = 0;
     tex_t t = mk_tex(663, 0, NVN_FORMAT_RGBA8, 8, 8, 1, NVN_TEXTURE_FLAGS_IMAGE);
@@ -11841,6 +11916,9 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--frec-gputex")) { t_frec_gputex_load(); t_frec_gputex_3d(); t_frec_end_cmp(); t_frec_memd(); t_frec_reg_changes(); t_frec_pass_reset(); t_frec_img_diff(); printf("frec gputex: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--pin-tmp-owner")) { t_pin_tmp_owner(); printf("pin tmp owner: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--view-memo-tmp")) { t_view_memo_tmp(); printf("view memo tmp: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+#ifdef S2A_TEST_TREG_SCRUB
+    if (argc > 1 && !strcmp(argv[1], "--compute-read-memo")) { t_compute_read_memo(); printf("compute read memo: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+#endif
     if (argc > 1 && !strcmp(argv[1], "--cbuf-device-range")) { t_cbuf_device_range(); printf("CBUF range: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--ds-none")) { g_flag_ds_none = 1; t_ds_next_stale_clear(); printf("ds none: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--sync-mid")) { t_sync_mid(); printf("sync mid: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
@@ -11989,6 +12067,9 @@ int main(int argc, char **argv) {
     t_dispatch_spill();
     t_dispatch_ubop_ro_skip();
     t_compute_image();
+#ifdef S2A_TEST_TREG_SCRUB
+    t_compute_read_memo();
+#endif
     t_compute_image_class();
     t_compute_image_lib_fallback();
     t_compute_tex_lib_fallback();

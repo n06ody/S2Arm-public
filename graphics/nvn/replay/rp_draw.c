@@ -1576,17 +1576,52 @@ static int compute_access_on(void) {
     if (g_compute_access_on < 0) g_compute_access_on = nvn_plat_flag("nvk_cgr", 1) != 0;
     return g_compute_access_on;
 }
+// 计算写读后检查的备忘：键是后端给的存储代号（storage，每个存储生命周期内唯一、释放后不复用）+ 区间 / 面 / 级 / 层 +
+// 「写集合世代」。句柄指针释放后可能复用，不能拿来作键；命中只跳过线性扫写集合，取范围仍照做（范围由句柄内容决定）。
+static uint64_t g_compute_access_gen = 1;
+static void compute_access_bump(void) { __atomic_add_fetch(&g_compute_access_gen, 1, __ATOMIC_RELEASE); }
+static void compute_access_clear(void) { g_compute_access.n = 0; compute_access_bump(); }
+enum { CR_MEMO_N = 64 };
+static struct cr_memo { uint64_t gen, storage, off, bytes, level, levels, layer, layers, aspects; int result; uint8_t used; } g_cr_memo[CR_MEMO_N];
+#ifdef S2A_TEST_TREG_SCRUB
+uint64_t s2a_cr_scans, s2a_cr_hits;   // 宿主单测：没命中（真扫写集合）/ 命中备忘的次数
+#endif
+static int compute_read_span(const nvn_gpu_access_span *s) {
+    uint64_t h = s->storage * 0x9E3779B97F4A7C15ull;
+    h = (h ^ s->off) * 0x100000001B3ull;
+    h = (h ^ s->bytes) * 0x100000001B3ull;
+    h = (h ^ ((uint64_t)s->level << 32 | s->levels)) * 0x100000001B3ull;
+    h = (h ^ ((uint64_t)s->layer << 32 | s->layers)) * 0x100000001B3ull;
+    h ^= s->aspects;
+    h ^= h >> 29;
+    struct cr_memo *m = &g_cr_memo[(unsigned)h & (CR_MEMO_N - 1)];
+    if (m->used && m->gen == g_compute_access_gen && m->storage == s->storage && m->off == s->off && m->bytes == s->bytes &&
+        m->level == s->level && m->levels == s->levels && m->layer == s->layer && m->layers == s->layers && m->aspects == s->aspects) {
+#ifdef S2A_TEST_TREG_SCRUB
+        s2a_cr_hits++;
+#endif
+        return m->result;
+    }
+    const int result = rp_access_read(&g_compute_access, s);
+    m->gen = g_compute_access_gen; m->storage = s->storage; m->off = s->off; m->bytes = s->bytes;
+    m->level = s->level; m->levels = s->levels; m->layer = s->layer; m->layers = s->layers; m->aspects = s->aspects;
+    m->result = result; m->used = 1;
+#ifdef S2A_TEST_TREG_SCRUB
+    s2a_cr_scans++;
+#endif
+    return result;
+}
 static int compute_read_buf(nvn_gpu_buf b, uint64_t off, uint64_t bytes) {
     nvn_gpu_access_span span;
     if (!b || !bytes) return 0;
     if (!nvn_gpu_buf_access_span(b, off, bytes, &span)) return -1;
-    return rp_access_read(&g_compute_access, &span);
+    return compute_read_span(&span);
 }
 static int compute_read_view(nvn_gpu_view v) {
     nvn_gpu_access_span span;
     if (!v) return 0;   // 缺资源交给原来的绑定校验具名拒绝
     if (!nvn_gpu_view_access_span(v, &span)) return -1;
-    return rp_access_read(&g_compute_access, &span);
+    return compute_read_span(&span);
 }
 // 弱链接[replay]：nvn_gpu_shader_write_end
 // 弱链接[replay]：rp_post_gpu_write_prefix
@@ -3236,7 +3271,7 @@ afbc_draw_rebind:;
             // 游戏屏障可能只挡片元（后端按 NVN 位收窄）：要顺带发布计算写给顶点阶段，带上着色器失效位让后端照旧全屏障
             if (game_barrier) nvn_gpu_barrier(c, game_barrier | NVN_BARRIER_INVALIDATE_SHADER_BIT);
             else nvn_gpu_compute_to_graphics(c);
-            g_compute_access.n = 0;   // 同一发布覆盖此前全部计算写；重复读不会再加屏障
+            compute_access_clear();   // 同一发布覆盖此前全部计算写；重复读不会再加屏障
         }
     }
     if (!xfb_prepare(c, rec)) return;
@@ -4064,11 +4099,11 @@ static int vac_dispatch(nvn_gpu_cmd c, const struct rp_prog *gp, const p_draw *d
     for (uint32_t i = 0; i < pg->nent[0]; i++) if (images[i] && (pg->ent[0][i].access & NVN_GPU_ACC_W)) rp_tex_mark_gpu_written(images[i]);
     // 之前的写对计算版可见：游戏待发的屏障（同 rp_dispatch）与还没发布的计算写（g_compute_access）合成一道
     { const uint32_t bar = rp_pass_take_barrier();
-      if (bar || g_compute_access.n) { nvn_gpu_barrier(c, g_compute_access.n ? bar | NVN_BARRIER_INVALIDATE_SHADER_BIT : bar); g_compute_access.n = 0; } }   // 有没发布的计算写：带着色器失效位（后端全屏障，同改前）
+      if (bar || g_compute_access.n) { nvn_gpu_barrier(c, g_compute_access.n ? bar | NVN_BARRIER_INVALIDATE_SHADER_BIT : bar); compute_access_clear(); } }   // 有没发布的计算写：带着色器失效位（后端全屏障，同改前）
     nvn_gpu_dispatch(c, cp, groups[0], groups[1], groups[2], NULL, 0);
     texel_wb_flush(c);
     nvn_gpu_barrier(c, NVN_BARRIER_INVALIDATE_SHADER_BIT);   // 计算写（客体存储缓冲）→ 这笔绘制与之后的一切读（后端按全屏障发）
-    g_compute_access.n = 0;
+    compute_access_clear();
     ok = 1;
 done:
     g_ntwb = 0;
@@ -4330,13 +4365,14 @@ cs_rebind:
     for (uint32_t i = 0; i < pg->nent[0]; i++) if (images[i] && (pg->ent[0][i].access & NVN_GPU_ACC_W)) rp_tex_mark_gpu_written(images[i]);
     // 游戏屏障（#978）：派发在通道外，等不到下一个通道开头，这里取走待发位交给后端；间接参数的那道合在同一次里
     uint32_t bar = rp_pass_take_barrier() | (g_disp_ind ? NVN_BARRIER_ORDER_INDIRECT_DATA_BIT | NVN_BARRIER_INVALIDATE_SHADER_BIT : 0);
-    if (bar) { nvn_gpu_barrier(c, g_compute_access.n ? bar | NVN_BARRIER_INVALIDATE_SHADER_BIT : bar); g_compute_access.n = 0; }   // 同上：清掉计算写记账前要真发布给所有阶段
+    if (bar) { nvn_gpu_barrier(c, g_compute_access.n ? bar | NVN_BARRIER_INVALIDATE_SHADER_BIT : bar); compute_access_clear(); }   // 同上：清掉计算写记账前要真发布给所有阶段
 #if defined(__OHOS__)
     if (nvk_prog_pairs_drawn) nvk_prog_pairs_drawn(rp_S.cser);
 #endif
     nvn_gpu_dispatch(c, cp, g_disp_dim[0], g_disp_dim[1], g_disp_dim[2], g_disp_ind, g_disp_ind_off);
     texel_wb_flush(c);   // imageBuffer 的对齐副本：派发写完拷回池镜像
     for (size_t i = 0; i < g_ndispatch_access; i++) rp_access_write(&g_compute_access, &g_dispatch_access[i]);
+    compute_access_bump();   // 写集合变了：读后检查的备忘全体作废
     if (nvk_pipe_warm_note_prog && nvn_plat_flag("nvk_compute_warm", 1)) {
         static const nvn_gpu_pipe_desc compute_recipe = {0};
         nvk_pipe_warm_note_prog(&compute_recipe, pg, cp);
@@ -4352,7 +4388,7 @@ done:
 }
 
 void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = g_draws; if (skips) *skips = g_skips; }
-void rp_draw_reset(void) { struct rp_rec *const R = rp_rec_cur; g_prebind.cmd = NULL; g_land_bound = -1; rp_access_reset(&g_compute_access); g_compute_access_on = -1; g_ndispatch_access = 0; g_caps_ok = 0; g_ubf_w = 0; g_ubf_done = 0; g_ubf_top_t = 0; memset(g_ubf, 0, sizeof g_ubf); memset(g_ubf_hot, 0, sizeof g_ubf_hot); g_ubf_steal = -1; g_arena_reason_n = 0; g_arena_reason_full = 0; rp_peek_reset(); g_misc_fast = -1; g_ib_c.ok = 0; g_sup_c.ok = 0;   // 会话重开：能力表重新取
+void rp_draw_reset(void) { struct rp_rec *const R = rp_rec_cur; g_prebind.cmd = NULL; g_land_bound = -1; rp_access_reset(&g_compute_access); compute_access_bump(); g_compute_access_on = -1; g_ndispatch_access = 0; g_caps_ok = 0; g_ubf_w = 0; g_ubf_done = 0; g_ubf_top_t = 0; memset(g_ubf, 0, sizeof g_ubf); memset(g_ubf_hot, 0, sizeof g_ubf_hot); g_ubf_steal = -1; g_arena_reason_n = 0; g_arena_reason_full = 0; rp_peek_reset(); g_misc_fast = -1; g_ib_c.ok = 0; g_sup_c.ok = 0;   // 会话重开：能力表重新取
     g_spill_on = -1; g_spill_said = 0;
     rp_tm_reset();   // 分时抽样的开关也重新读（#1103）
     memset(g_ind_drv_ok, 0, sizeof g_ind_drv_ok); memset(g_ind_drv, 0, sizeof g_ind_drv); memset(g_lb, 0, sizeof g_lb);   // #941
