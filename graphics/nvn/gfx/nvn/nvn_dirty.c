@@ -105,6 +105,10 @@ static retired_arrays *g_retired_arrays;   // g_slot_mu; never read by the signa
 static dirty_log *g_all_logs;            // g_slot_mu
 static size_t g_log_bytes;               // g_slot_mu
 static uint64_t g_log_ident;             // g_slot_mu；每次登记一条新日志加一（槽位复用后旧游标对不上）
+// 日志事件序号（进程内单调，不随会话重置回退）：ser 在 log_append 入口加一，pub 在槽的 seq 发布后加一。
+//   缺页路径先追加日志、后推页写代号；回放用 (ser, pub) 判断「有没有事件正写到一半」，关掉这段空窗。
+//   只增不减；多个日志共用同一对计数（回放只拿它当「任何池可能变了」的保守信号）。
+static _Atomic uint64_t g_log_ser, g_log_pub;
 enum { LOG_BYTES_LIMIT = 64 * 1024 * 1024, LOG_CAP_MIN = 64, LOG_CAP_MAX = 16384 };
 
 // ---- find_span 的有序索引（#1133；取代 #974 的线程内备忘）----
@@ -379,6 +383,14 @@ static uintptr_t chunk_last_page(range_t *r, uintptr_t p) {
 }
 // 追加一条事件（缺页路径可调：只有原子操作）。先把槽的 seq 清 0（读者见 0 = 正在写），写区间，最后发布 seq = 下标 + 1。
 static void log_append(dirty_log *lg, uintptr_t a, uintptr_t b) {
+    // 入口先记「已开始」：读方看到 ser 增加、pub 还没跟上，就知道不能拿这一笔的解析结果给下一笔。
+    // acq_rel：后面的槽写 / mprotect 不能跑到这次自增前面（写方先发布日志、再让页变可写）。
+    atomic_fetch_add_explicit(&g_log_ser, 1, memory_order_acq_rel);
+#ifdef S2A_TEST_DIRTY_LOG
+    // 测试钩子：停在「ser 已加、槽未发布」，核中途读者看到 settled=0。生产构建不编。
+    void nvn_dirty_test_log_append_mid(void) __attribute__((weak));
+    if (nvn_dirty_test_log_append_mid) nvn_dirty_test_log_append_mid();
+#endif
     const uint64_t i = atomic_fetch_add_explicit(&lg->head, 1, memory_order_acq_rel);
     __typeof__(&lg->ev[0]) e = &lg->ev[i % lg->cap];
     atomic_store_explicit(&e->seq, 0, memory_order_relaxed);
@@ -386,6 +398,7 @@ static void log_append(dirty_log *lg, uintptr_t a, uintptr_t b) {
     atomic_store_explicit(&e->a, a, memory_order_relaxed);
     atomic_store_explicit(&e->b, b, memory_order_relaxed);
     atomic_store_explicit(&e->seq, i + 1, memory_order_release);
+    atomic_fetch_add_explicit(&g_log_pub, 1, memory_order_release);
 }
 // 整段解除 first..last（含）：成功则整段记脏（代际推进）——共享块的另一半也必须看到写入，
 // 否则只更新发起方会让同块内另一张纹理读到旧内容（维护者指出的“两张纹理共块”反例）。
@@ -834,6 +847,21 @@ int nvn_dirty_log_read(const void *span, uint64_t ident, uint64_t *cursor, void 
     if (atomic_load(&lg->bad) || atomic_load(&g_track_unreliable)) return 0;   // 读的过程中作废了：这一轮读到的不算
     *cursor = next;
     return 1;
+}
+// 日志事件序号：返回最新「已开始」的事件号；*settled = 1 表示没有事件正在写（ser == pub 的同一快照）。
+//   读法 ser → pub → ser 双读：两次 ser 相等才信这次快照。若读 pub 期间有 append 开始 / 结束，ser 会变，重读；
+//   若某个 append 在两次 ser 之间完成，pub 可能已经变而 ser 没变，此时 ser == pub 说明它已经完整发布（槽的 seq 已 release），
+//   否则 ser != pub，settled = 0。这样绝不会在 append 中途看到 ser == pub。
+//   必须信号安全：只有原子读写，不取锁、不分配。
+uint64_t nvn_dirty_log_serial(int *settled) {
+    uint64_t s1, pub, s2;
+    do {
+        s1 = atomic_load_explicit(&g_log_ser, memory_order_acquire);
+        pub = atomic_load_explicit(&g_log_pub, memory_order_acquire);
+        s2 = atomic_load_explicit(&g_log_ser, memory_order_acquire);
+    } while (s1 != s2);
+    if (settled) *settled = pub == s2;
+    return s2;
 }
 int nvn_dirty_page_armed(const void *span, const void *addr) {
     range_t *r = (range_t *)span; uintptr_t a = (uintptr_t)addr;

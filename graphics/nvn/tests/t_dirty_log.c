@@ -14,7 +14,7 @@
 
 static void (*g_prep)(void *, size_t);
 static int (*g_fault)(void *, int, void *);
-static volatile sig_atomic_t g_fault_count;
+static _Atomic sig_atomic_t g_fault_count;   // 信号处理里加、测试线程读：原子量，TSan 才不报这条测试自身的竞争
 void dm_fault_hook_register(int (*fn)(void *, int, void *)) { g_fault = fn; }
 void dm_guest_write_prep_register(void (*fn)(void *, size_t)) { g_prep = fn; }
 void dm_log(const char *fmt, ...) { (void)fmt; }
@@ -40,6 +40,14 @@ static int mp_hook(void *addr, size_t len, int prot) {   // 解保护（PROT_WRI
     return 0;
 }
 static void *writer(void *p) { *(volatile uint8_t *)p = 0x6d; return NULL; }   // 真缺页：回调解保护后重新执行这次写
+
+// 追加中途停住（nvn_dirty.c 在 S2A_TEST_DIRTY_LOG 下调用）：ser 已加、槽还没发布，读者必须看到 settled=0。
+static _Atomic int g_log_mid_hold, g_log_mid_entered, g_log_mid_release;
+void nvn_dirty_test_log_append_mid(void) {
+    if (!atomic_load(&g_log_mid_hold)) return;
+    atomic_store(&g_log_mid_entered, 1);
+    while (!atomic_load(&g_log_mid_release)) sched_yield();
+}
 
 // 收事件：把 [a, b) 记成页位图（相对 mem，最多 256 页）
 static uint8_t *g_mem; static size_t g_pg; static uint8_t g_hit[256]; static int g_events;
@@ -178,6 +186,36 @@ static int publish_during_exact_fault(uint8_t *mem, size_t pg, unsigned chunk) {
     return 1;
 }
 
+// 并发：多写者持续制造缺页，读者同时读日志 / 序号；事件一条不漏，序号最终 settled。
+enum { CM_PAGES = 16, CM_WRITERS = 4, CM_PER = 4 };
+struct cm_ctx { const uint8_t *base; size_t pg; uint64_t seen; int events; };
+static void cm_collect(void *user, uintptr_t a, uintptr_t b) {
+    struct cm_ctx *c = user; c->events++;
+    for (uintptr_t x = a; x < b; x += c->pg) {
+        if (x < (uintptr_t)c->base) continue;
+        const size_t k = (x - (uintptr_t)c->base) / c->pg;
+        if (k < CM_PAGES) c->seen |= 1ull << k;
+    }
+}
+struct cm_read { const void *span; uint64_t id, cur; _Atomic int *stop; int rc; struct cm_ctx ctx; };
+static void *cm_reader(void *p) {
+    struct cm_read *r = p;
+    for (;;) {
+        uint64_t c = r->cur;
+        if (!nvn_dirty_log_read(r->span, r->id, &c, cm_collect, &r->ctx)) { r->rc = 0; break; }
+        r->cur = c;
+        if (atomic_load_explicit(r->stop, memory_order_acquire)) break;
+        sched_yield();
+    }
+    return NULL;
+}
+struct cm_writer { uint8_t *mem; size_t pg; int first; };
+static void *cm_writer_fn(void *p) {
+    struct cm_writer *w = p;
+    for (int i = 0; i < CM_PER; i++) w->mem[(w->first + i) * w->pg] = (uint8_t)(0x80 + i);
+    return NULL;
+}
+
 int main(void) {
     struct sigaction sa = {0}; sa.sa_sigaction = on_sig; sa.sa_flags = SA_SIGINFO;
     sigaction(SIGBUS, &sa, NULL); sigaction(SIGSEGV, &sa, NULL);
@@ -216,6 +254,10 @@ int main(void) {
     g_prep(mem + 32 * pg, 16 * pg);
     CK(read_log(span, id, &cur) && g_hit[32] && g_hit[47] && !g_hit[48] && !g_hit[31]);
 
+    // 日志序号：空闲时 settled=1；真缺页追加后序号前进、仍 settled=1
+    int st = -1;
+    const uint64_t s_idle = nvn_dirty_log_serial(&st);
+    CK(st == 1);
     // 事件先于页变可写：解保护停在 mprotect 之前时，读者已经看得到这一页的事件（写入只可能在它之后）
     atomic_store(&g_hold, 1); atomic_store(&g_entered, 0); atomic_store(&g_release, 0);
     pthread_t t1; if (pthread_create(&t1, NULL, writer, mem + 70 * pg)) return 2;
@@ -224,6 +266,20 @@ int main(void) {
     CK(mem[70 * pg] != 0x6d);   // 写入还没发生
     atomic_store(&g_release, 1); pthread_join(t1, NULL); atomic_store(&g_hold, 0);
     CK(mem[70 * pg] == 0x6d);
+    const uint64_t s_after = nvn_dirty_log_serial(&st);
+    CK(st == 1 && s_after > s_idle);
+
+    // 追加中途：ser 已加、槽未发布，读者必须看到 settled=0，且序号已是新事件号；发布完回到 settled=1。
+    nvn_dirty_protect(mem + 90 * pg, pg);
+    atomic_store(&g_log_mid_hold, 1); atomic_store(&g_log_mid_entered, 0); atomic_store(&g_log_mid_release, 0);
+    pthread_t t2; if (pthread_create(&t2, NULL, writer, mem + 90 * pg)) return 2;
+    while (!atomic_load(&g_log_mid_entered)) sched_yield();
+    const uint64_t s_mid = nvn_dirty_log_serial(&st);
+    CK(st == 0 && s_mid > s_after);
+    atomic_store(&g_log_mid_release, 1); pthread_join(t2, NULL); atomic_store(&g_log_mid_hold, 0);
+    const uint64_t s_done = nvn_dirty_log_serial(&st);
+    CK(st == 1 && s_done == s_mid);
+    CK(mem[90 * pg] == 0x6d);
 
     // 读者游标之后只有自己没读过的：另一个游标（另一份镜像）各读各的
     uint64_t id2 = 0, cur2 = 0; CK(nvn_dirty_log_open(span, &id2, &cur2) && id2 == id);
@@ -256,6 +312,31 @@ int main(void) {
 
     prep_across_reuse(mem, pg);
     if (!publish_during_exact_fault(mem, pg, 0) || !publish_during_exact_fault(mem, pg, 64)) return 2;
+
+    // 并发：4 个写者各写 4 页（一次性保护），读者同时按自己的游标读日志；16 条事件一条不漏，序号最终 settled=1。
+    {
+        uint8_t *cm = mem + 160 * pg;
+        nvn_dirty_add_range(cm, CM_PAGES * pg);
+        const void *cspan = nvn_dirty_span(cm, CM_PAGES * pg);
+        uint64_t cid = 0, ccur = 0;
+        CK(cspan && nvn_dirty_log_open(cspan, &cid, &ccur));
+        nvn_dirty_protect(cm, CM_PAGES * pg);
+        _Atomic int stop = 0;
+        struct cm_read rd = {.span = cspan, .id = cid, .cur = ccur, .stop = &stop, .rc = 1, .ctx = {.base = cm, .pg = pg}};
+        pthread_t rt;
+        if (pthread_create(&rt, NULL, cm_reader, &rd)) return 2;
+        struct cm_writer wr[CM_WRITERS]; pthread_t wt[CM_WRITERS];
+        for (int i = 0; i < CM_WRITERS; i++) {
+            wr[i] = (struct cm_writer){cm, pg, i * CM_PER};
+            if (pthread_create(&wt[i], NULL, cm_writer_fn, &wr[i])) return 2;
+        }
+        for (int i = 0; i < CM_WRITERS; i++) pthread_join(wt[i], NULL);
+        atomic_store(&stop, 1); pthread_join(rt, NULL);
+        CK(rd.rc == 1);
+        CK(rd.ctx.events >= CM_PAGES && (rd.ctx.seen & ((1ull << CM_PAGES) - 1)) == ((1ull << CM_PAGES) - 1));
+        CK(nvn_dirty_log_serial(&st) > s_done && st == 1);
+        nvn_dirty_remove_range(cm);
+    }
 
     // 跟踪不可靠（mprotect 失败过）：一律不可用、页不算只读。全局状态，放最后
     nvn_dirty_add_range(mem, 256 * pg); span = nvn_dirty_span(mem, 256 * pg);
