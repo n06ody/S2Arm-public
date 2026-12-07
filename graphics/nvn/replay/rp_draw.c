@@ -274,6 +274,36 @@ static void rp_fu_skip_note(int kind) {
         nvn_plat_log(NVN_PLAT_LOG_INFO, "draw", b);
     }
 }
+// 程序布局的不可变事实：每笔绘制原本要按「阶段 × 布局项」重扫几遍的判据，在这里一次算好。
+// 注册 / 编译完成后由来源调用；没调的（测试手工拼的程序）ready=0，热路径回退扫描。
+void rp_prog_facts_update(struct rp_prog *p) {
+    struct rp_prog_facts *f = &p->facts;
+    memset(f, 0, sizeof *f);
+    for (int st = 0; st < RP_PROG_STAGES; st++) {
+        const int pre = st != NVN_GPU_SH_FS;   // 前光栅：顶点 / 几何 / 细分控制 / 细分求值
+        for (uint32_t i = 0; i < p->nent[st]; i++) {
+            const nvn_gpu_layout_ent *e = &rp_prog_ent(p, st)[i];
+            const int w = (e->access & NVN_GPU_ACC_W) != 0;
+            if (w && (e->src_kind == NVN_RB_IMG || e->src_kind == NVN_RB_IMGU || e->src_kind == NVN_RB_IMGA ||
+                      e->src_kind == NVN_RB_SBUFP || e->src_kind == NVN_RB_GMEM || e->src_kind == NVN_RB_SBUFQ))
+                f->shader_writes = 1;
+            if (e->src_kind == NVN_RB_IMG) {
+                f->has_img = 1;
+                if (w) {
+                    if (f->n_img_write < RP_PROG_FACTS_MAX) f->img_write[f->n_img_write++] = (uint16_t)(st << 8 | i);
+                    else f->overflow = 1;
+                }
+            } else if (e->src_kind == NVN_RB_SBUFP) {
+                if (f->n_sbufp < RP_PROG_FACTS_MAX) f->sbufp[f->n_sbufp++] = (uint16_t)(st << 8 | i);
+                else f->overflow = 1;
+            } else if (pre && w && (e->src_kind == NVN_RB_GMEM || e->src_kind == NVN_RB_IMG ||
+                                    e->src_kind == NVN_RB_IMGU || e->src_kind == NVN_RB_IMGA || e->src_kind == NVN_RB_SBUFQ)) {
+                f->any_pre_write = 1;
+            }
+        }
+    }
+    f->ready = 1;
+}
 // 本笔会不会写 storage 的保守口径（还没有这笔程序的反射时用）：transform feedback / 绑了 SSBO / 程序声明了存储图像 → 不可丢。
 static int rp_fu_storage_bound(void) {
     struct rp_rec *const R = rp_rec_cur;
@@ -281,10 +311,12 @@ static int rp_fu_storage_bound(void) {
     for (int st = 0; st < 6; st++)
         for (int i = 0; i < 16; i++)
             if (rp_S.ssbo[st][i].addr) return 1;   // 地址有效、长度 0 的槽也写真实内存（见 sb_len）
-    if (g_prog)
+    if (g_prog) {
+        if (g_prog->facts.ready) return g_prog->facts.has_img;
         for (int st = 0; st < RP_PROG_STAGES; st++)
             for (uint32_t i = 0; i < g_prog->nent[st]; i++)
                 if (rp_prog_ent(g_prog, st)[i].src_kind == NVN_RB_IMG) return 1;
+    }
     return 0;
 }
 // 本笔访问的存储缓冲 / 顶点流地址段，以及前光栅阶段（顶点 / 几何 / 细分）会写哪些段（rp_pass.c rp_pass_sb_hit 的说明）。
@@ -306,16 +338,30 @@ static void sbo_add(uint64_t lo, uint64_t n, int w) {
 static void pass_store_order(nvn_gpu_cmd c, uint32_t streams) {
     struct rp_rec *const R = rp_rec_cur;
     g_sbo_n = 0; g_sbo_wany = 0; int any_w = 0;
-    for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
-        const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
-        const int pre_w = st != NVN_GPU_SH_FS && (e->access & NVN_GPU_ACC_W);
-        if (e->src_kind == NVN_RB_SBUFP) {
+    const struct rp_prog_facts *f = &g_prog->facts;
+    if (f->ready && !f->overflow) {   // 注册时算好的布局事实：只走真实存在的 SBUFP 项
+        g_sbo_wany = f->any_pre_write != 0;
+        for (uint8_t k = 0; k < f->n_sbufp; k++) {
+            const int st = f->sbufp[k] >> 8, i = f->sbufp[k] & 0xff;
+            const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
             const p_bind_buf *sb = e->src_reg < 16 ? &rp_S.ssbo[st][e->src_reg] : NULL;
-            const uint64_t n = sb ? sb_len(sb, 1) : 0;   // 游戏绑的那一段（不是对齐后的宿主窗口：对齐补出来的余数不是这块缓冲的）
-            if (!n) continue;   // 没绑真实内存（空缓冲照画，见 sb_unmapped）：不碰游戏内存
+            const uint64_t n = sb ? sb_len(sb, 1) : 0;
+            if (!n) continue;
+            const int pre_w = st != NVN_GPU_SH_FS && (e->access & NVN_GPU_ACC_W);
             sbo_add(sb->addr, n, pre_w); any_w |= pre_w;
-        } else if (pre_w && (e->src_kind == NVN_RB_GMEM || e->src_kind == NVN_RB_IMG || e->src_kind == NVN_RB_IMGU || e->src_kind == NVN_RB_IMGA || e->src_kind == NVN_RB_SBUFQ)) {
-            g_sbo_wany = 1;
+        }
+    } else {
+        for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
+            const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
+            const int pre_w = st != NVN_GPU_SH_FS && (e->access & NVN_GPU_ACC_W);
+            if (e->src_kind == NVN_RB_SBUFP) {
+                const p_bind_buf *sb = e->src_reg < 16 ? &rp_S.ssbo[st][e->src_reg] : NULL;
+                const uint64_t n = sb ? sb_len(sb, 1) : 0;   // 游戏绑的那一段（不是对齐后的宿主窗口：对齐补出来的余数不是这块缓冲的）
+                if (!n) continue;   // 没绑真实内存（空缓冲照画，见 sb_unmapped）：不碰游戏内存
+                sbo_add(sb->addr, n, pre_w); any_w |= pre_w;
+            } else if (pre_w && (e->src_kind == NVN_RB_GMEM || e->src_kind == NVN_RB_IMG || e->src_kind == NVN_RB_IMGU || e->src_kind == NVN_RB_IMGA || e->src_kind == NVN_RB_SBUFQ)) {
+                g_sbo_wany = 1;
+            }
         }
     }
     for (int i = 0; i < 16; i++) if (streams >> i & 1) sbo_add(nvn_ga2ca(rp_S.vbuf[i].address), rp_S.vbuf[i].size, 0);
@@ -329,6 +375,7 @@ static void pass_store_note(void) { struct rp_rec *const R = rp_rec_cur; for (in
 // 游戏随后发顺序屏障时据此在下一笔绘制前拆通道（rp_pass.c rp_pass_barrier）。
 static int prog_shader_writes(const struct rp_prog *pg) {
     if (!pg) return 0;
+    if (pg->facts.ready) return pg->facts.shader_writes;
     for (int st = 0; st < RP_PROG_STAGES; st++)
         for (uint32_t i = 0; i < pg->nent[st]; i++) {
             const nvn_gpu_layout_ent *e = &rp_prog_ent(pg, st)[i];
@@ -3450,8 +3497,16 @@ afbc_draw_rebind:;
     rp_occl_draw(c);
     if (!cold_active || !nvn_vk_cold_guard_draw(c, &a)) nvn_gpu_draw(c, &a);
     if (g_xfb_on) rp_S.tf_reset = 0;   // 从绑定起点写的槽已由这一笔开始写了（后端在第一笔绘制前开始捕获）
-    for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st]; i++)   // 图形阶段写了的存储图像：内容归 GPU（CPU 读前要回读）
-        if (g_gimg[st][i] && (rp_prog_ent(g_prog, st)[i].access & NVN_GPU_ACC_W)) rp_tex_mark_gpu_written(g_gimg[st][i]);
+    // 图形阶段写了的存储图像：内容归 GPU（CPU 读前要回读）。注册时算好的可写 IMG 项，只走真实绑上的那几张。
+    if (g_prog->facts.ready && !g_prog->facts.overflow) {
+        for (uint8_t k = 0; k < g_prog->facts.n_img_write; k++) {
+            const int st = g_prog->facts.img_write[k] >> 8, i = g_prog->facts.img_write[k] & 0xff;
+            if (g_gimg[st][i]) rp_tex_mark_gpu_written(g_gimg[st][i]);
+        }
+    } else {
+        for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st]; i++)
+            if (g_gimg[st][i] && (rp_prog_ent(g_prog, st)[i].access & NVN_GPU_ACC_W)) rp_tex_mark_gpu_written(g_gimg[st][i]);
+    }
     // 首用跳过判据的 seen 标记：本笔真画成了，每个颜色/深度目标记「近两帧画过」（跳过的笔不走到这里，故不记）。
     if (rp_fu_enabled()) {
         uint64_t ff = rp_frame();

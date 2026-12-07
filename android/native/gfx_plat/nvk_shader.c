@@ -1186,7 +1186,8 @@ static _Atomic uint64_t g_lp_link_refused;   // 出包预编程序因两段接�
 // v26 的 64 位程序对象为 12560 字节。新增的普通程序固定开销只包括指针和阶段元数据。
 // 回放核心与 S2Harmony 合成一份后 13432 字节（原 12656）：内部分辨率的片元取图证明 rs_norm / rs_si 各 [3][128]（768）、
 //   选层折叠 layer_sel、顶点存储拆分 vac 指针。rs 两表按内联阶段数（3）开，细分阶段不占（读处只看片元阶段）。
-_Static_assert(sizeof(void *) != 8 || sizeof(struct rp_prog) <= 13432, "rp_prog inline layout grew");
+//   程序静态事实 facts（SBUFP / IMG 可写项各 24 项，见 rp_shader.h）再加 104 字节：注册时算一次，热路径不再逐项扫。
+_Static_assert(sizeof(void *) != 8 || sizeof(struct rp_prog) <= 13536, "rp_prog inline layout grew");
 static struct entry *build(const uint8_t *bytes, size_t len, const struct s2a_source_entry_view views[RP_PROG_STAGES], uint32_t stages,
                            const uint8_t identity[32], int lib) {
     struct entry *e = calloc(1, sizeof *e);
@@ -1311,6 +1312,7 @@ static struct entry *build(const uint8_t *bytes, size_t len, const struct s2a_so
     }
     nvn_vk_program_free(&fp);
     if (e->failed) for (int st = 0; st < RP_PROG_STAGES; st++) if (e->prog.sh[st]) { nvn_gpu_shader_release(e->prog.sh[st]); e->prog.sh[st] = NULL; }
+    if (!e->failed) rp_prog_facts_update(&e->prog);   // 布局定了：每笔绘制要重扫的静态事实在这里算一次
     return e;
 }
 
@@ -3165,6 +3167,7 @@ static struct entry *build_compute(const uint8_t *bytes, size_t len, const struc
         prog_c1_take(&e->prog, 0, src->c1, src->c1_bytes);
     }
     nvn_vk_program_free_compute(&cp);
+    if (!e->failed) rp_prog_facts_update(&e->prog);   // 布局定了：每笔派发要重扫的静态事实在这里算一次
     return e;
 }
 

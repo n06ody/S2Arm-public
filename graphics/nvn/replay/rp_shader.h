@@ -29,6 +29,20 @@ struct rp_tess_layout {
     nvn_gpu_layout_ent ent[RP_PROG_ENT_MAX];
     uint8_t dtt[RP_PROG_ENT_MAX], dcls[RP_PROG_ENT_MAX], difmt[RP_PROG_ENT_MAX];
 };
+// 程序绑定布局的不可变事实（rp_prog_facts_update 在注册 / 编译完成时算一次）：
+//   每笔绘制要按「阶段 × 布局项」扫好几遍的判据都从这里读；表满时 overflow=1，热路径回退到逐项扫描。
+//   ready=0（测试里手工拼的程序 / 未来没走注册的路径）同样回退，结果与扫描一致。
+enum { RP_PROG_FACTS_MAX = 24 };
+struct rp_prog_facts {
+    uint8_t ready;          // 下面这些已按最终布局算好
+    uint8_t overflow;       // 列表装不下：热路径回退扫描
+    uint8_t shader_writes;  // 任一布局项写着色器存储（prog_shader_writes 的判据）
+    uint8_t has_img;        // 任一 NVN_RB_IMG 项（rp_fu_storage_bound 用）
+    uint8_t any_pre_write;  // 前光栅阶段有说不清范围的写（GMEM / IMG* / SBUFQ）
+    uint8_t n_sbufp, n_img_write;
+    uint16_t sbufp[RP_PROG_FACTS_MAX];      // 所有 NVN_RB_SBUFP 项：(阶段 << 8) | 布局项号
+    uint16_t img_write[RP_PROG_FACTS_MAX];  // 有写访问位的 NVN_RB_IMG 项
+};
 struct rp_prog {
     nvn_gpu_shader sh[RP_PROG_STAGES];                        // 0 顶点 1 片元 2 几何 3 细分控制 4 细分求值
     nvn_gpu_layout_ent ent[RP_PROG_INLINE_STAGES][RP_PROG_ENT_MAX];  // 与交给后端装载的布局同一份：核心按 src_kind / src_reg 逐项绑定
@@ -68,7 +82,10 @@ struct rp_prog {
     uint8_t warm_identity[32];
     const struct rp_cold_proof *cold;
     const struct rp_vac *vac;                                 // 顶点存储拆分（编译结果 vertexCompute）：这笔绘制之前派发的计算版；NULL = 没有。来源持有，随程序释放
+    struct rp_prog_facts facts;                               // 注册时算好的布局事实（见上）；热路径只读
 };
+// 按最终布局重算 facts。程序发布后布局不再变；来源在注册 / 编译完成时调一次。
+void rp_prog_facts_update(struct rp_prog *p);
 static inline const nvn_gpu_layout_ent *rp_prog_ent(const struct rp_prog *p, unsigned st) {
     return st < RP_PROG_INLINE_STAGES ? p->ent[st] : p->tess[st - RP_PROG_INLINE_STAGES].ent;
 }
