@@ -18,6 +18,9 @@
 #undef nvn_plat_flag
 #undef rp_shader_resolve
 #undef main
+#ifdef S2A_TEST_POOL_UID
+void rp_test_pool_uid_bump(nvn_gpu_pool_table t);   // 负对照：同一张快照指针换新 uid
+#endif
 #include <stdio.h>
 #include <sys/mman.h>
 #if defined(__APPLE__)
@@ -343,7 +346,121 @@ static void t_res_bind_fast(void) {
     pass_fresh();
 }
 
-// ---------- ③ B2 换管线按布局立脏（rp_draw.c）----------
+// ---------- ③ 整池数组阶段沿用（C1，rp_draw.c / rp_res.c）----------
+// 片元阶段布局 [TEXP 8 项, SAMPP 4 项]，同一段里：
+//   ① 首笔：建 2 张池快照、绑 2 次；
+//   ② 同状态第二笔：快照指针 + uid 都没变 → 整组沿用，0 次 pool_bind；
+//   ③ 换管线 A→B→A：后端换管线会清 pool_binds，两笔都必须重发 2 次；
+//   ④ 只换同一指针的 uid（测试钩子，模拟旧表释放、新表落在同一地址）：必须重发 2 次，不能只比指针；
+//   ⑤ 换段：新命令段 pool_binds 是空的，必须重发 2 次。
+static void pool_reuse_prog(void) {
+    res_prog_min();
+    g_fprog.nent[1] = 2;
+    nvn_gpu_layout_ent *te = &g_fprog.ent[1][0], *se = &g_fprog.ent[1][1];
+    te->cls = NVN_GPU_RES_TEX; te->src_kind = NVN_RB_TEXP; te->src_reg2 = UINT16_MAX; te->count = 9; te->access = NVN_GPU_ACC_R;
+    se->cls = NVN_GPU_RES_SAMP; se->src_kind = NVN_RB_SAMPP; se->src_reg2 = UINT16_MAX; se->count = 5; se->access = NVN_GPU_ACC_R;
+    g_fprog.dtt[1][0] = NVN_TEXTURE_TARGET_2D + 1;
+}
+static void t_res_pool_reuse(void) {
+    pass_fresh(); res_fresh(); g_arena_used = 0; g_resolve_rc = 0;
+    tex_t rtt = mk_tex(945, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0), a = mk_tex(946, 0, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    samp_par sp; memset(&sp, 0, sizeof sp);
+    nvn_be_reg_tex(2, &a, NULL); nvn_be_reg_samp(1, &sp); nvn_be_set_tex_pool_n(8);
+    rp_S.tex_base = 0; rp_S.samp_base = 0; rp_S.tex_pool_n = 8; rp_S.samp_pool_n = 4;
+    pool_reuse_prog();
+    stream s = {0}; put_set_rt(&s, &rtt, NULL);
+    enum { ND = 6 }; size_t off[ND]; int nd = 0;
+    for (int i = 0; i < ND; i++) { p_draw *d = put(&s, OP_DRAW, sizeof *d); d->prim = 4; d->count = 3; d->instances = 1; off[nd++] = s.n; }
+    end(&s);
+    nvn_be_sub_begin();
+    const op_hdr eh = {OP_END, 8}; uint8_t sv[8]; uint64_t pf[RP_PERF_N];
+    for (int i = 0; i < nd; i++) {
+        if (i == 2) { g_pipe_alt = 1; rp_pso_dirty = 1; }     // A → B
+        if (i == 3) { g_pipe_alt = 0; rp_pso_dirty = 1; }     // B → A
+#ifdef S2A_TEST_POOL_UID
+        if (i == 4) rp_test_pool_uid_bump(g_pool_bind_log[0].t);   // 同一指针、新 uid：模拟地址复用
+#endif
+        memcpy(sv, s.b + off[i], 8); memcpy(s.b + off[i], &eh, 8);
+        g_pool_bind_n = 0; rp_perf_take(pf);
+        const int pb0 = g_pool_binds;
+        nvn_be_exec(i ? s.b + off[i - 1] : s.b);
+        memcpy(s.b + off[i], sv, 8);
+        rp_perf_take(pf);
+        const int pb = g_pool_binds - pb0;
+        if (i == 0) CHECK(pb == 2 && g_pool_bind_n == 2);
+        else if (i == 1) { CHECK(pb == 0); CHECK(pf[RP_PERF_BIND_FAST] > 0); CHECK(pf[RP_PERF_BIND_POOL_KEEP] == 1); }
+        else if (i == 2 || i == 3) CHECK(pb == 2);
+#ifdef S2A_TEST_POOL_UID
+        else if (i == 4) CHECK(pb == 2);
+#endif
+    }
+    // ⑤ 新段：命令段的 pool_binds 是空的，同状态也必须重发。
+    //   新段本来会 rp_dirty_all；这里清掉脏位，只留段号变化，专门核段号这道闸（后端新命令的 pool_binds 是空的）。
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); nvn_be_sub_begin();
+    memset(rp_args_dirty, 0, sizeof rp_args_dirty); memset(rp_bind_dirty, 0, sizeof rp_bind_dirty);
+    stream s2 = {0}; p_draw *d = put(&s2, OP_DRAW, sizeof *d); d->prim = 4; d->count = 3; d->instances = 1; end(&s2);
+    g_pool_bind_n = 0; const int pb0 = g_pool_binds;
+    nvn_be_exec(s2.b);
+    CHECK(g_pool_binds - pb0 == 2 && g_pool_bind_n == 2);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_tex_release(&rtt); nvn_be_tex_release(&a);
+    rp_S.tex_base = rp_S.samp_base = 0; rp_S.tex_pool_n = rp_S.samp_pool_n = 0;
+    g_pipe_alt = 0;
+    pass_fresh();
+}
+
+// 快照 uid 契约：同键同纪元原表 uid 不变；登记变化走增量新表，uid 必须变（不能复用旧序号）。
+static void t_res_pool_uid(void) {
+    nvn_be_sub_begin(); res_fresh();
+    tex_t a = mk_tex(947, 0, NVN_FORMAT_RGBA8, 8, 8, 1, 0), b = mk_tex(948, 0x4000, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    nvn_be_set_tex_pool_n(8); nvn_be_reg_tex(2, &a, NULL);
+    const char *why = NULL; uint64_t u1 = 0, u2 = 0;
+    nvn_gpu_pool_table t1 = rp_pool_table_x(&g_fake_cmd, 0, 0, 8, NVN_TEXTURE_TARGET_2D + 1, 0, &why, &u1);
+    CHECK(t1 && !why && u1);
+    nvn_gpu_pool_table t1b = rp_pool_table_x(&g_fake_cmd, 0, 0, 8, NVN_TEXTURE_TARGET_2D + 1, 0, &why, &u2);
+    CHECK(t1b == t1 && u2 == u1);                                  // 同一张表：uid 不变
+    nvn_be_reg_tex(5, &b, NULL);                                   // 增量：新表
+    nvn_gpu_pool_table t2 = rp_pool_table_x(&g_fake_cmd, 0, 0, 8, NVN_TEXTURE_TARGET_2D + 1, 0, &why, &u2);
+    CHECK(t2 && t2 != t1 && u2 && u2 != u1);                       // 新表必须换 uid
+    nvn_be_unreg_tex_range(0, 8);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_tex_release(&a); nvn_be_tex_release(&b);
+    pass_fresh();
+}
+
+// 超表上限：一个阶段 9 个整池项 > RP_POOL_LB_MAX（8）→ 不留作沿用，每次都必须重发全部 9 次。
+static void t_res_pool_overflow(void) {
+    pass_fresh(); res_fresh(); g_arena_used = 0; g_resolve_rc = 0;
+    tex_t rtt = mk_tex(949, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0), a = mk_tex(950, 0, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    nvn_be_reg_tex(2, &a, NULL); nvn_be_set_tex_pool_n(8);
+    rp_S.tex_base = 0; rp_S.samp_base = 0; rp_S.tex_pool_n = 8; rp_S.samp_pool_n = 0;
+    res_prog_min();
+    g_fprog.nent[1] = 9;
+    for (int i = 0; i < 9; i++) {
+        nvn_gpu_layout_ent *e = &g_fprog.ent[1][i];
+        e->cls = NVN_GPU_RES_TEX; e->src_kind = NVN_RB_TEXP; e->src_reg2 = UINT16_MAX; e->count = 9; e->access = NVN_GPU_ACC_R;
+        g_fprog.dtt[1][i] = NVN_TEXTURE_TARGET_2D + 1;
+    }
+    stream s = {0}; put_set_rt(&s, &rtt, NULL);
+    size_t off[2]; int nd = 0;
+    for (int i = 0; i < 2; i++) { p_draw *d = put(&s, OP_DRAW, sizeof *d); d->prim = 4; d->count = 3; d->instances = 1; off[nd++] = s.n; }
+    end(&s);
+    nvn_be_sub_begin();
+    const op_hdr eh = {OP_END, 8}; uint8_t sv[8];
+    for (int i = 0; i < nd; i++) {
+        memcpy(sv, s.b + off[i], 8); memcpy(s.b + off[i], &eh, 8);
+        g_pool_bind_n = 0; const int pb0 = g_pool_binds;
+        nvn_be_exec(i ? s.b + off[i - 1] : s.b);
+        memcpy(s.b + off[i], sv, 8);
+        CHECK(g_pool_binds - pb0 == 9 && g_pool_bind_n == 9);   // 超上限不回退成沿用
+    }
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_tex_release(&rtt); nvn_be_tex_release(&a);
+    rp_S.tex_base = rp_S.samp_base = 0; rp_S.tex_pool_n = rp_S.samp_pool_n = 0;
+    pass_fresh();
+}
+
+// ---------- ④ B2 换管线按布局立脏（rp_draw.c）----------
 // 用的是「换管线之后这一笔被裁剪掉」的路径：绘制没发出，rp_args_dirty 留在原地，正好核对换管线时立了什么脏。
 //   ① 基线（程序 A）；
 //   ② 换成程序对象 B（布局与 A 相同）：布局等同 → 一个阶段的绑定都不立脏；
@@ -982,6 +1099,9 @@ int main(int argc, char **argv) {
     t_res_tex_unarmed();
     t_linear_unarmed_retry();
     t_res_bind_fast();
+    t_res_pool_reuse();
+    t_res_pool_uid();
+    t_res_pool_overflow();
     t_res_pipe_layout();
     t_res_tex_before_pool();
     t_res_tex_window_gpu();

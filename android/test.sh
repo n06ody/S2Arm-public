@@ -425,6 +425,8 @@ s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/pass_area_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/thin_pass_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/gwp_seq_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/bind_dirty_split_mutation_test.py"
+# 整池数组阶段沿用：换管线 / 换段 / 只比指针 / 增量新表不换 uid / 超表上限不回退，5 个变异各撤一处必红（纯宿主 C）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/pool_stage_reuse_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/bind_part_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/hot_cheap_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/view_reuse_mutation_test.py"

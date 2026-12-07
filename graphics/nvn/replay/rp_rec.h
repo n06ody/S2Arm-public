@@ -26,12 +26,19 @@ struct sub;   // 完成后副作用表（rp_exec.c 内部类型）
 // 一个阶段的「绑定沿用」表项（rp_draw.c）：段号 + 程序 + 逐项落地句柄；
 //   以下四项随同步版（S2Harmony）绑定部分沿用 nvk_bind_part 加入：ub_*：常量缓冲项上次按哪段地址 / 长度、走的是不是暂存；
 //   cpu：逐项暂存片的 CPU 地址（nvk_bind_part=2 逐项比对内容用）
+enum { RP_POOL_LB_MAX = 8 };   // 一个阶段能沿用的整池数组项数上限；超过就 ok=0，照旧每笔重绑
 struct rp_lb {
     nvn_gpu_cmd c;
     uint64_t seg, gen, reg_gen;
     const struct rp_prog *pg;
+    nvn_gpu_pipe pipe;   // 上一组绑定时用的管线：后端换管线会清 pool_binds，管线指针变了必须重发整池绑定
+    uint64_t pipe_gen;   // 绑定时「交给后端的管线变化」代数：A→B→A 或中途插一次别的管线都要能看出来
     uint32_t base_instance, n;
     int ok;
+    uint8_t npool, pool_overflow;   // 上一组里的整池数组项（bf 上限内）：布局项号 + 快照指针 + 核心单调 uid
+    uint16_t pool_i[RP_POOL_LB_MAX];
+    nvn_gpu_pool_table pool_t[RP_POOL_LB_MAX];
+    uint64_t pool_uid[RP_POOL_LB_MAX];
     uint16_t bof[RP_PROG_ENT_MAX];
     nvn_gpu_binding b[RP_PROG_ENT_MAX];
     uint64_t ub_a[RP_PROG_ENT_MAX], ub_s[RP_PROG_ENT_MAX];
@@ -60,6 +67,8 @@ struct rp_rec {
     // ---- 每笔绘制 / 每段（rp_draw.c）----
     const struct rp_prog *prog;   // 这一笔用的程序
     nvn_gpu_pipe pipe;            // 这一笔的管线（NULL = 还没建）
+    nvn_gpu_pipe sent_pipe;       // 最后一次真正交给后端的管线（图形 / 计算共用）
+    uint64_t pipe_gen;            // 每次交给后端的管线指针变化 +1：后端换管线会清 pool_binds，整池沿用要核它
     nvn_gpu_cmd pipe_cmd;         // 管线建在哪个段上
     uint64_t pipe_seg;            // 段号：段换了这个管线要重建
     uint32_t prim; int quads, raster;   // 原始图元 / 索引展开方式 / 光栅化开关

@@ -200,6 +200,8 @@ int rp_rec_on_default(void) { return rp_rec_cur == &g_rec_def; }
 // rp_rec_cur 是 __thread（安卓动态库走 TLS 描述符），每个函数进来只解一次，不在每笔绘制里反复解。
 #define g_prog     (R->prog)
 #define g_pipe     (R->pipe)
+#define g_sent_pipe (R->sent_pipe)
+#define g_pipe_gen  (R->pipe_gen)
 #define g_pipe_cmd (R->pipe_cmd)
 #define g_pipe_seg (R->pipe_seg)
 static int g_layer_iter; static uint32_t g_layer_cur;   // 选层折叠逐层画：正在逐层重画 / 当前层（rp_draw）；单笔私有，暂留全局（未进 rp_rec）
@@ -1642,6 +1644,11 @@ static int flag_read(const char *name) {
     return nvn_plat_flag(name, 1) != 0;
 }
 
+// 整池数组：开通道前取好的池快照（rp_pool_table），bind_stage_at 在普通绑定之后逐项 nvn_gpu_pool_bind。
+//   行 = 图形阶段 0..RP_PROG_STAGES-1，最后一行（RP_PROG_STAGES）是计算阶段（硬件阶段 5，见 pool_row）
+static nvn_gpu_pool_table g_ptd[RP_PROG_STAGES + 1][RP_PROG_ENT_MAX];
+static uint64_t g_ptd_uid[RP_PROG_STAGES + 1][RP_PROG_ENT_MAX];   // 同 g_ptd：这张快照的核心单调序号（沿用判据比它）
+static int pool_row(int st) { return st == 5 ? RP_PROG_STAGES : st >= 0 && st < RP_PROG_STAGES ? st : -1; }
 // B1 快路的前置检查：这个阶段的布局里有没有「每笔都必须在本笔重做」的项。
 //   · 可写存储缓冲：每笔要 rp_post_gpu_write 登记 GPU 写回，跳过就不回写了；
 //   · 间接寻址存储缓冲（UBOA）：每笔要读 UBO 里的指针、解析目标范围，内容可能刚变；
@@ -1683,7 +1690,16 @@ static int fast_items_ok(const struct rp_prog *pg, int pi, int st, const nvn_gpu
         case NVN_RB_UBOA: case NVN_RB_SBUFQ: return 0;   // 每笔重读指针（UBO 里 / 推常量槽里）
         case NVN_RB_TBUF: return 0;  // 临时缓冲视图每笔重新建并绑定
         case NVN_RB_FBC: return 0;   // 高级混合的目标快照：视图跟着这笔的颜色附件，后端每笔按需重拍快照
-        case NVN_RB_TEXP: case NVN_RB_SAMPP: return 0;   // 池快照不在 b[] 里，每笔在普通绑定之后重发 pool_bind
+        case NVN_RB_TEXP: case NVN_RB_SAMPP: {   // 池快照不在 b[] 里：上一组记了 (布局项, 指针, uid)，同一张快照才允许沿用
+            if (g_lb[pi].pool_overflow) return 0;
+            const int pr = pool_row(st);
+            int found = 0;
+            for (uint8_t k = 0; k < g_lb[pi].npool; k++) if (g_lb[pi].pool_i[k] == (uint16_t)i) {
+                found = g_lb[pi].pool_t[k] == g_ptd[pr][i] && g_lb[pi].pool_uid[k] == g_ptd_uid[pr][i];
+                break;
+            }
+            if (!found) return 0;
+            break; }
         case NVN_RB_SPILL: return 0;   // 每次派发一片新的溢出缓冲
         case NVN_RB_TEX: case NVN_RB_TEXU: {
             // 这一笔刚解析出来的视图 / 采样器必须与上一组里的逐项相同：视图被轮转重建过就交给完整构造重发。
@@ -1717,10 +1733,6 @@ static int prog_layout_same(const struct rp_prog *a, const struct rp_prog *b, in
     }
     return 1;
 }
-// 整池数组：开通道前取好的池快照（rp_pool_table），bind_stage_at 在普通绑定之后逐项 nvn_gpu_pool_bind。
-//   行 = 图形阶段 0..RP_PROG_STAGES-1，最后一行（RP_PROG_STAGES）是计算阶段（硬件阶段 5，见 pool_row）
-static nvn_gpu_pool_table g_ptd[RP_PROG_STAGES + 1][RP_PROG_ENT_MAX];
-static int pool_row(int st) { return st == 5 ? RP_PROG_STAGES : st >= 0 && st < RP_PROG_STAGES ? st : -1; }
 // 取一项整池数组（NVN_RB_TEXP / SAMPP）的池快照，存进 g_ptd[row][i]；绘制与计算派发共用，行为一致。
 //   count = 池长 + 1（表尾 dummy），池长须与编译时一致；返回 NULL = 取到了，否则是具名跳过的原因
 static const char *pool_table_resolve(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, uint32_t i, int row) {
@@ -1730,7 +1742,7 @@ static const char *pool_table_resolve(nvn_gpu_cmd c, const struct rp_prog *pg, i
     if (row < 0 || i >= RP_PROG_ENT_MAX) return "pool_table_unresolved";
     if (pn != (uint32_t)(sp ? rp_S.samp_pool_n : rp_S.tex_pool_n)) return "pool_length_mismatch";
     const char *why = NULL;
-    g_ptd[row][i] = rp_pool_table(c, sp, sp ? rp_S.samp_base : rp_S.tex_base, pn, rp_prog_dtt(pg, pi)[i], rp_prog_dcls(pg, pi)[i], &why);
+    g_ptd[row][i] = rp_pool_table_x(c, sp, sp ? rp_S.samp_base : rp_S.tex_base, pn, rp_prog_dtt(pg, pi)[i], rp_prog_dcls(pg, pi)[i], &why, &g_ptd_uid[row][i]);
     return g_ptd[row][i] ? NULL : why ? why : "pool_table_unresolved";
 }
 static const char *uboa_snapshot(const nvn_gpu_layout_ent *e, int st, uint64_t *target) {
@@ -1776,6 +1788,9 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
     // 图形阶段的这一组：顶点存储拆分的计算版（g_bind_vac）状态也取 st = 0 的槽，但绑在计算管线上，不进图形阶段的沿用 / 预解析缓存（那些按图形程序的布局项编号）
     const int gfx = st < RP_PROG_STAGES && !g_bind_vac;
     int has_tbuf = 0, npool = 0;
+    // 这一组用到的整池快照：布局项号 + 指针 + 核心单调 uid（超过上限就整组不留作沿用）
+    uint16_t pool_i[RP_POOL_LB_MAX]; nvn_gpu_pool_table pool_t[RP_POOL_LB_MAX]; uint64_t pool_uid[RP_POOL_LB_MAX];
+    int pool_overflow = 0;
     // 沿用上一笔：只限图形两个阶段；存储缓冲（要同步镜像、登记 GPU 写）和贴图（视图会轮转）每笔照取
     int keep = 0;
     {   // 逐条判「整组沿用」能不能成立，并记下失败原因（读数：真机上这一条几乎从不成立，要先看清是被哪一项否掉的）
@@ -1787,6 +1802,7 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
             else if (g_lb[pi].reg_gen != rp_tex_reg_gen()) why = RP_PERF_KEEP_F_REG;
             else if (g_lb[pi].pg != pg) why = RP_PERF_KEEP_F_PG;
             else if (g_lb[pi].base_instance != base_instance) why = RP_PERF_KEEP_F_BI;
+            else if (g_lb[pi].npool && (g_lb[pi].pipe != g_pipe || g_lb[pi].pipe_gen != g_pipe_gen)) why = RP_PERF_KEEP_F_PIPESET;   // 换管线后端会清 pool_binds：整池必须重发
             else keep = 1;
         }
         if (keep) rp_perf_add(RP_PERF_KEEP_OK, 1); else if (why >= 0) rp_perf_add(why, 1);
@@ -1799,7 +1815,11 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
     // 全被这条挡掉了（读数见「分时（绑定）」行）。
     const int patch_ubo = keep && rp_args_ubo[st];
     if (keep && !patch_ubo && flag_read("nvk_bind_fast")) {
-        if (fast_items_ok(pg, pi, st, tv, ts)) { if (g_pipe_set) rp_perf_add(RP_PERF_KEEP_F_PIPESET, 1); rp_perf_add(RP_PERF_BIND_FAST, 1); return 1; }
+        if (fast_items_ok(pg, pi, st, tv, ts)) {
+            if (g_lb[pi].npool) rp_perf_add(RP_PERF_BIND_POOL_KEEP, 1);
+            if (g_pipe_set) rp_perf_add(RP_PERF_KEEP_F_PIPESET, 1);
+            rp_perf_add(RP_PERF_BIND_FAST, 1); return 1;
+        }
         rp_perf_add(RP_PERF_KEEP_F_ITEMS, 1);
     }
     // 部分沿用：只换了常量缓冲地址的阶段（条件同整组沿用，只差「绑定状态没变」换成「只有常量缓冲地址变了」）
@@ -1816,6 +1836,8 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
         if (e->src_kind == NVN_RB_TEXP || e->src_kind == NVN_RB_SAMPP) {   // 池快照不占 b[]：普通绑定发完再 pool_bind（见函数末尾）
             const int pr = pool_row(st);
             if (pr < 0 || i >= RP_PROG_ENT_MAX || !g_ptd[pr][i]) return skip("pool_table_unresolved", rec);
+            if (npool < RP_POOL_LB_MAX) { pool_i[npool] = (uint16_t)i; pool_t[npool] = g_ptd[pr][i]; pool_uid[npool] = g_ptd_uid[pr][i]; }
+            else pool_overflow = 1;
             npool++; continue;
         }
         nvn_gpu_binding *o = &b[n]; memset(o, 0, sizeof *o); o->ent = (uint16_t)i; o->cls = e->cls;
@@ -2091,10 +2113,20 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
         if (!rp_access_reserve(&g_compute_access, g_ndispatch_access)) return skip("compute_write_tracking_alloc_failed", rec);
     }
     if (gfx) {
-        // 和上一笔逐项相同、管线也没重设：后端手里的就是这一组，不用再发
-        const int same = keep && !has_tbuf && !npool && g_lb[pi].n == n && !memcmp(g_lb[pi].b, b, (size_t)n * sizeof *b);
-        g_lb[pi].c = c; g_lb[pi].seg = rp_seg_serial(); g_lb[pi].gen = rp_cpu_write_gen; g_lb[pi].reg_gen = rp_tex_reg_gen(); g_lb[pi].pg = pg; g_lb[pi].base_instance = base_instance; g_lb[pi].n = n; g_lb[pi].ok = !has_tbuf && !g_ind_drv_ok[st];   // #941：用 GPU 写出 DRV0 的这一组不留作下一笔沿用；纹素缓冲视图是本笔临时建的，也不留
-        if (same) { rp_perf_add(RP_PERF_BIND_SKIP, 1); return 1; }
+        // 和上一笔逐项相同、管线也没重设、整池快照也没换：后端手里的就是这一组，不用再发
+        int pool_same = !pool_overflow && !g_lb[pi].pool_overflow && npool == g_lb[pi].npool;
+        for (int k = 0; pool_same && k < npool && k < RP_POOL_LB_MAX; k++)
+            pool_same = g_lb[pi].pool_i[k] == pool_i[k] && g_lb[pi].pool_t[k] == pool_t[k] && g_lb[pi].pool_uid[k] == pool_uid[k];
+        const int same = keep && !has_tbuf && pool_same && g_lb[pi].n == n && !memcmp(g_lb[pi].b, b, (size_t)n * sizeof *b);
+        g_lb[pi].c = c; g_lb[pi].seg = rp_seg_serial(); g_lb[pi].gen = rp_cpu_write_gen; g_lb[pi].reg_gen = rp_tex_reg_gen(); g_lb[pi].pg = pg;
+        g_lb[pi].base_instance = base_instance; g_lb[pi].n = n; g_lb[pi].pipe = g_pipe; g_lb[pi].pipe_gen = g_pipe_gen;
+        g_lb[pi].ok = !has_tbuf && !g_ind_drv_ok[st] && !pool_overflow;   // #941：用 GPU 写出 DRV0 的这一组不留作下一笔沿用；纹素缓冲视图 / 超上限的池表也不留
+        g_lb[pi].npool = (uint8_t)(npool < RP_POOL_LB_MAX ? npool : RP_POOL_LB_MAX);
+        g_lb[pi].pool_overflow = (uint8_t)pool_overflow;
+        for (int k = 0; k < npool && k < RP_POOL_LB_MAX; k++) {
+            g_lb[pi].pool_i[k] = pool_i[k]; g_lb[pi].pool_t[k] = pool_t[k]; g_lb[pi].pool_uid[k] = pool_uid[k];
+        }
+        if (same) { if (g_lb[pi].npool) rp_perf_add(RP_PERF_BIND_POOL_KEEP, 1); rp_perf_add(RP_PERF_BIND_SKIP, 1); return 1; }
         memcpy(g_lb[pi].b, b, (size_t)n * sizeof *b);
     }
     const nvn_gpu_stage gst = st == 5 || g_bind_vac ? NVN_GPU_SH_CS : (nvn_gpu_stage)st;   // 普通绑定与池表绑定同一阶段
@@ -2111,7 +2143,6 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
                 return 0;
             }
         }
-        if (gfx) g_lb[pi].ok = 0;   // 有池表的这组不留作下一笔整组沿用
     }
     return 1;
 }
@@ -3399,6 +3430,7 @@ afbc_draw_rebind:;
         if (pf_have) rp_pfail_ok(&pfk);
         g_pipe = np; g_pipe_cmd = c; g_pipe_seg = seg_serial;
         if (recipe_new && nvk_pipe_warm_note_prog) nvk_pipe_warm_note_prog(&pd, g_prog, np);   // 下一局按这份配方提前建（验收看后端 warm 命中）；np 带清单标签，已记过的管线只加计数
+        if (g_pipe != g_sent_pipe) { g_pipe_gen++; g_sent_pipe = g_pipe; }   // 与后端 nvn_gpu_set_pipe 的清池绑定条件对齐（指针变才清）
         nvn_gpu_set_pipe(c, g_pipe); g_pipe_set = 1;
         if (tm_) rp_perf_add(RP_PERF_D_PGET, dt_now() - pg0_);   // 后端取管线 + 设管线（含在取管线那一项里）
         // 换管线：只有绑定布局（set / binding / 类别 / 数量）变了的阶段才立脏重发；布局没变时后端按管线布局自己判描述符组归属。
@@ -4055,6 +4087,7 @@ static int vac_dispatch(nvn_gpu_cmd c, const struct rp_prog *gp, const p_draw *d
         }
         nvn_hm_put(&g_cpipes, &key, cp);
     }
+    if (cp != g_sent_pipe) { g_pipe_gen++; g_sent_pipe = cp; }   // 计算管线也会清后端的整池绑定
     nvn_gpu_set_pipe(c, cp);
     g_pipe = NULL; g_pipe_cmd = NULL; rp_dirty_all();   // 后端的当前管线换成了计算管线：这笔绘制的管线与绑定全部重发
     g_bind_vac = 1;
@@ -4322,6 +4355,7 @@ cs_rebind:
         nvn_hm_put(&g_cpipes, &key, cp);
     }
     struct timespec tsd; clock_gettime(CLOCK_MONOTONIC, &tsd); uint64_t b0 = (uint64_t)tsd.tv_sec * 1000000000ull + (uint64_t)tsd.tv_nsec;
+    if (cp != g_sent_pipe) { g_pipe_gen++; g_sent_pipe = cp; }   // 计算管线也会清后端的整池绑定
     nvn_gpu_set_pipe(c, cp);
     g_pipe = NULL; g_pipe_cmd = NULL; g_pipe_seg = 0; rp_dirty_all();   // 后端的当前管线换成了计算管线：下一笔绘制全部重发
     g_disp_dim[0] = dp->ind ? 0 : (uint32_t)dp->x; g_disp_dim[1] = dp->ind ? 0 : (uint32_t)dp->y; g_disp_dim[2] = dp->ind ? 0 : (uint32_t)dp->z;
@@ -4356,6 +4390,7 @@ void rp_draw_reset(void) { struct rp_rec *const R = rp_rec_cur; g_prebind.cmd = 
     g_spill_on = -1; g_spill_said = 0;
     rp_tm_reset();   // 分时抽样的开关也重新读（#1103）
     memset(g_ind_drv_ok, 0, sizeof g_ind_drv_ok); memset(g_ind_drv, 0, sizeof g_ind_drv); memset(g_lb, 0, sizeof g_lb);   // #941
+    g_pipe_gen = 1; g_sent_pipe = NULL;   // 新会话：后端没有管线，池绑定沿用代数从头算
     memset(g_hzt, 0, sizeof g_hzt); g_hzi = 0; g_hz_mask = 0; g_hz_on = hz_mode(nvn_plat_flag("nvk_binst_hoist", 2));   // 批量拷开关会话打开时读定
     free(g_cpipes.keys); free(g_cpipes.vals); nvn_hm_init(&g_cpipes, 8); free(g_cpipe_bad.keys); free(g_cpipe_bad.vals); nvn_hm_init(&g_cpipe_bad, 16); rp_pfail_reset(); g_prog = NULL; g_pipe = NULL; g_pipe_cmd = NULL; g_pipe_seg = 0; g_draws = g_skips = 0; g_prim = ~0u; g_quads = -1; g_raster = -1; g_ms_off = 0; };
 #include "rp_peek.inc"   // 首遇推演：用上面的配方推导（prim_shape / replay_pipe_desc …），所以收在末尾

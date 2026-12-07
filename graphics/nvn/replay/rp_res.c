@@ -3370,9 +3370,11 @@ struct rp_pool_cache {
     struct pool_watch *watch;
     uint64_t *wake;
     nvn_gpu_pool_table t;
+    uint64_t uid;   // 这张快照的核心单调序号（全进程递增、不复用）：绑定沿用它，不能比指针（释放后地址会被新表复用）
 };
 static struct rp_pool_cache g_pcache[POOL_CACHE_N];
 static uint32_t g_pcache_next; static uint64_t g_pool_builds, g_pool_items;
+static uint64_t g_pool_uid;   // 核心侧池快照序号：__atomic_add_fetch 单调递增，不复用
 static nvn_hmap g_pool_watches = {.klen = 8};   // g_rmu，实际后备图像 → 已进入快照、会被 GPU 动态索引的槽
 
 static void pool_image_wake_locked(nvn_gpu_tex tex) {
@@ -3492,14 +3494,18 @@ static nvn_gpu_pool_table pool_update_delta(struct rp_pool_cache *p, uint64_t tg
     }
     free(changes);
     if (!nvn_gpu_ok(rc) || !next) return NULL;
-    if (next != p->t) nvn_gpu_pool_release(p->t);
+    if (next != p->t) {
+        nvn_gpu_pool_release(p->t);
+        p->uid = __atomic_add_fetch(&g_pool_uid, 1, __ATOMIC_RELAXED);   // 新表的键必须换：旧的 uid 不能留给同址新表
+    }
     p->t = next;
     p->treg_gen = tg;
     return next;
 }
 
-nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, uint8_t dtt, uint8_t dcls, const char **why) {
+nvn_gpu_pool_table rp_pool_table_x(nvn_gpu_cmd c, int samp, int base, uint32_t n, uint8_t dtt, uint8_t dcls, const char **why, uint64_t *uid) {
     *why = NULL;
+    if (uid) *uid = 0;
     if (!n || n >= 0xffff) { *why = "pool_length_unsupported"; return NULL; }
     pthread_mutex_lock(&g_rmu);
     if (g_pool_delta_on < 0) g_pool_delta_on = nvn_gpu_pool_update && nvn_plat_flag("nvk_bindless_inc_sync", 1) != 0;
@@ -3515,6 +3521,7 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
         if (g_pcache[k].treg_gen == tg &&
             (incremental ? samp || (g_pcache[k].backing_gen == bg && !g_pcache[k].wake_pending)
                          : g_pcache[k].ser_gen == sg && (samp || g_pcache[k].backing_gen == bg))) {
+            if (uid) *uid = g_pcache[k].uid;
             pthread_mutex_unlock(&g_rmu);
             return g_pcache[k].t;
         }
@@ -3523,7 +3530,7 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
     pthread_mutex_unlock(&g_rmu);
     if (incremental && slot >= 0) {
         nvn_gpu_pool_table next = pool_update_delta(&g_pcache[slot], tg, bg, c);
-        if (next) return next;
+        if (next) { if (uid) *uid = g_pcache[slot].uid; return next; }
     }
     nvn_gpu_pool_item *items = calloc(n, sizeof *items);
     if (!items) { *why = "pool_table_alloc_failed"; return NULL; }
@@ -3569,6 +3576,8 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
     g_pcache[slot].used = 1; g_pcache[slot].samp = samp; g_pcache[slot].base = base; g_pcache[slot].n = n;
     g_pcache[slot].dtt = dtt; g_pcache[slot].dcls = dcls; g_pcache[slot].treg_gen = tg; g_pcache[slot].ser_gen = sg; g_pcache[slot].t = t;
     g_pcache[slot].backing_gen = incremental && !samp && content != g_sample_content ? 0 : bg;
+    g_pcache[slot].uid = __atomic_add_fetch(&g_pool_uid, 1, __ATOMIC_RELAXED);   // 新快照：全进程单调序号，指针复用也不会误认
+    if (uid) *uid = g_pcache[slot].uid;
     if (incremental) pool_watch_init_locked(&g_pcache[slot]);
     pthread_mutex_unlock(&g_rmu);
     if (retired) nvn_gpu_pool_release(retired);
@@ -3579,6 +3588,20 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
     }
     return t;
 }
+nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, uint8_t dtt, uint8_t dcls, const char **why) {
+    return rp_pool_table_x(c, samp, base, n, dtt, dcls, why, NULL);
+}
+#ifdef S2A_TEST_POOL_UID
+// 负对照用：同一张快照指针换一个新 uid，模拟「旧表释放、新表正好落在同一地址」。
+// 沿用判据必须同时比指针和 uid；只比指针的变异体会错误命中。
+void rp_test_pool_uid_bump(nvn_gpu_pool_table t) {
+    if (!t) return;
+    pthread_mutex_lock(&g_rmu);
+    for (int k = 0; k < POOL_CACHE_N; k++)
+        if (g_pcache[k].used && g_pcache[k].t == t) g_pcache[k].uid = __atomic_add_fetch(&g_pool_uid, 1, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&g_rmu);
+}
+#endif
 // 核心侧视图缓存现存量（后端持有者普查打完分组行后请求、下一次 rp_view_pin_end 入口报，grep "memacct holders core"）：登记表 / 视图表 / 窗口钉住 / 池快照缓存各拿着多少，
 // 池快照里过期（登记纪元或序号纪元已变、还没被同键重建替掉）的有几张——过期表照旧持着建表时每一项的视图。
 void nvn_be_view_census(char *out, size_t n);
