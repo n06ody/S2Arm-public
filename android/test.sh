@@ -433,6 +433,8 @@ s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/bind_dirty_split_mutation_test
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/drv0_binst_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/bind_part_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/hot_cheap_mutation_test.py"
+# 首用 seen 标记按通道 / 帧去重（rp_draw.c rp_pass_gen）：每笔都标 / 再也不标 / 标完不记 / 收通道与换目标不升代际，各改一处必红（纯宿主 C）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/fu_seen_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/view_reuse_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/tex_bl_dirty_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/ts_true_mutation_test.py"

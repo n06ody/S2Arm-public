@@ -30,6 +30,16 @@ static int g_fail, g_checks;
 // 后面的用例可能读写池外而崩溃（崩不崩取决于平台的静态布局），没刷出的红行会随进程一起丢，脚本就看不到「红在哪条断言」。
 #define CHECK(c) do { g_checks++; if (!(c)) { g_fail++; printf("【红】 %s:%d  %s\n", __FILE__, __LINE__, #c); fflush(stdout); } } while (0)
 
+#ifdef S2A_TEST_FU_STUBS
+// 首用 seen / fresh 标记的计数替身：生产 nvn_first_use.c 不进回放核宿主单测，这里给同签名实现并可控开关。
+// 只在 native-test-nvn_replay 的主编法里定义（nvk_pipe_async_draw_test.c 直接包含本文件并链真 nvn_first_use.c，不能重复定义）。
+static int g_fu_test_on;
+static unsigned g_fu_seen_calls, g_fu_fresh_calls;
+int nvn_vk_pipe_demand_on(void) { return g_fu_test_on; }
+void s2a_fu_rt_mark_seen(uint64_t serial, uint64_t storage_key, uint64_t fmt, uint64_t frame) { (void)storage_key; (void)fmt; (void)frame; if (serial) g_fu_seen_calls++; }
+void s2a_fu_rt_mark_fresh(uint64_t serial, uint64_t frame) { (void)frame; if (serial) g_fu_fresh_calls++; }
+#endif
+
 // ---------- 平台替身 ----------
 static int g_red_lines; static char g_last_red[200];
 static int g_pf_red; static char g_pf_last[640];   // 图形管线失败分类的红行（rp_pfail_note）
@@ -1054,7 +1064,12 @@ static void t_view_pin(void) {
     // 窗口结束后它可以被淘汰。淘汰哪一路取全局插入计数 % 8（rp_res.c rp_view_for），不是逐组轮转：first 那一组之后进几次插入、
     //   每次轮到哪一路随存储编号（全局累加）与散列而变，固定再插 3000 个时约 5% 的布局一次都轮不到 first（11-15 前面多一个用例就红）。
     //   所以一直插不同的视图记录，直到 first 被放掉；上限 60000 次（first 那组约进 470 次插入，轮不到的概率 (7/8)^470，可以不计）
-    for (int i = NWIN; i < NWIN + 60000 && first && !was_view_released(first_id); i++) { view_t w = vk_layer(i); (void)rp_view_for(&tp, &w, &g_fake_cmd); }
+    // 记录表 8192 条：这一路可能要放掉上万项才轮到 first（轮转起点随前面用例的插入次数走）。每查过一次就清一批，
+    // 只保证「这一批里放掉的」查得到；first 若在更早的批里放掉，当时那一轮的检查已经红过了。
+    for (int i = NWIN; i < NWIN + 60000 && first && !was_view_released(first_id); i++) {
+        if ((i & 1023) == 0) g_nrel = 0;
+        view_t w = vk_layer(i); (void)rp_view_for(&tp, &w, &g_fake_cmd);
+    }
     CHECK(first && was_view_released(first_id));                                   // 窗口结束：它可以被淘汰
     res_fresh();
     // 一帧里轮着用 300 个目标（真机一款 3D 游戏每帧一百多个通道）：第二遍取到的必须是第一遍那些视图，一个都不重建。
@@ -5010,6 +5025,32 @@ static void t_pass_rt_continue(void) {   // 同目标续接：通道开着、没
     CHECK(g_gdraws - d0 == 4 && g_npd - npd1 == 2 && p3[RP_PERF_P_CONT] == 0);
     g_flag_rt_cont = 1; pass_fresh();
 }
+
+#ifdef S2A_TEST_FU_STUBS
+// 首用 seen 标记按通道 / 帧去重：同一通道里目标集合不变，只在第一笔真画成时标一次（nvn_first_use.c 同帧重复 mark 幂等）；
+// 零笔绘制不消耗这一次；换目标 = 新通道，重新标。期望调用：通道 1 标颜色 + 深度各一次，通道 2 标颜色一次 = 3。
+static void t_fu_seen_per_pass(void) {
+    pass_fresh(); g_flag_rt_cont = 1; g_resolve_rc = g_cresolve_rc = 0;
+    tex_t a = mk_tex(861, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    tex_t z = mk_tex(862, 0x4000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 36, 1, 0);
+    tex_t b = mk_tex(863, 0x8000, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    stream s = {0}; q_env(&s);
+    put_set_rt(&s, &a, &z);
+    p_draw *d = put(&s, OP_DRAW, sizeof *d); d->prim = 4; d->count = 0; d->instances = 1;   // 零笔：不画、不消耗这一次标记
+    q_draw(&s);                                   // 第一笔真画：标 a、z
+    q_draw(&s);                                   // 同通道第二笔：目标集合没变，不再标
+    put_set_rt(&s, &b, NULL);                     // 换目标：新通道
+    q_draw(&s); q_draw(&s);                       // 只标 b 一次
+    end(&s);
+    const int d0 = g_gdraws;
+    g_fu_test_on = 1; g_fu_seen_calls = g_fu_fresh_calls = 0;
+    submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    g_fu_test_on = 0;
+    CHECK(g_gdraws - d0 == 4);                    // 两遍各两笔；零笔那笔不算绘制
+    CHECK(g_fu_seen_calls == 3);                  // 通道 1：a + z；通道 2：b（同通道第二笔不再标）
+    pass_fresh();
+}
+#endif
 
 static void t_pass_state_keep(void) {   // 通道边界不再等于状态边界（开关 nvk_state_keep）：跨两个不同目标的通道，新通道第一笔不重发管线与绑定
     int second[2] = {-1, -1}, first = -1;
@@ -12021,6 +12062,9 @@ int main(int argc, char **argv) {
     t_pass_target_persists();
     t_pass_switch_and_partial();
     t_pass_rt_continue();
+#ifdef S2A_TEST_FU_STUBS
+    t_fu_seen_per_pass();
+#endif
     t_pass_zero_mask();
     t_hot_flags();
     t_sel_memo();

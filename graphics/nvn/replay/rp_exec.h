@@ -134,6 +134,7 @@ int rp_pass_is_open(void);
 int rp_pass_draws(void);      // 当前通道已画的笔数（通道没开 = 0）
 int rp_pass_split_ok(void);   // 当前通道能否在两笔之间切开续开（见 rp_pass.c）
 const p_set_rt *rp_pass_target(void); // 当前目标（没设过 NULL）
+uint64_t rp_pass_gen(void);            // 通道 / 目标代际：收一次通道、设一次目标、重置会话都变；同一代际里目标集合不变
 float rp_pass_rscale(void);            // 内部分辨率：当前开着的通道的比例（没开 / 原尺寸 = 1；rp_rscale.h）
 
 // ---------- 上屏（rp_present.c）----------

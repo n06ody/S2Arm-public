@@ -42,6 +42,7 @@ static int rp_pass_fu_enabled(void) { return nvn_vk_pipe_demand_on && nvn_vk_pip
 #pragma weak rp_rs_pass_pre
 #pragma weak rp_rs_pass_post
 
+static uint64_t g_pass_gen = 1;   // 通道 / 目标代际：每收一次通道、每设一次目标、会话重置都加一（首用 seen 标记按它 + 帧号去重）
 static struct {
     p_set_rt rt; tex_t kept[9]; int has_rt;
     int open;                 // 后端通道开着
@@ -1075,7 +1076,7 @@ static int pass_end_checked(nvn_gpu_cmd c) {
     if (was_open && c && P.has_rt && rp_cap_pass_end) rp_cap_pass_end(c, &P.rt);   // 通道已收：此处读回不额外切通道
     return copied;
 }
-void rp_pass_end(nvn_gpu_cmd c) { (void)pass_end_checked(c); }
+void rp_pass_end(nvn_gpu_cmd c) { g_pass_gen++; (void)pass_end_checked(c); }
 
 // 开通道（已开着直接回 1）。0 = 开不了（已记账）：调用方跳过这笔绘制。
 static uint64_t pb_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
@@ -1654,6 +1655,7 @@ static int rt_shader_same(const p_set_rt *a, const p_set_rt *b) {
     return 1;
 }
 void rp_pass_set_rt(nvn_gpu_cmd c, const p_set_rt *r) {
+    g_pass_gen++;
     rp_pass_flags_refresh();
     if (!P.has_rt || !rt_shader_same(&P.rt, r)) rp_pso_dirty = 1;
     // 同目标续接（对齐 nvn_mtl.m:15060 的 g_enc && g_enc_mode != 1 && !pend && R.has_rt && rt_same → 只换逻辑目标）：
@@ -1886,6 +1888,7 @@ int rp_pass_parked(void) {
     return n;
 }
 void rp_pass_reset(void) {
+    g_pass_gen++;
     rp_tex_clear_active = 0;
     g_tex_clear_write_count = 0;
     for (int i = 0; i < RP_TF_N; i++) __atomic_store_n(&g_tex_fold_stats.counts[i], 0, __ATOMIC_RELAXED);
@@ -1911,6 +1914,7 @@ int rp_pass_split_ok(void) {
     return 1;
 }
 const p_set_rt *rp_pass_target(void) { return P.has_rt ? &P.rt : NULL; }
+uint64_t rp_pass_gen(void) { return g_pass_gen; }
 
 // ---------- 首遇推演（rp_draw.c rp_peek.inc）：从回放此刻的通道往后推，一笔绘制开通道会挂哪些颜色槽、挂不挂深度 ----------
 // 与上面真开通道同一套判据（超集挂法 rp_pass_superset_extra + rp_pass_prepare_draw、深度按需 rp_pass_ds_next + pass_begin_colors），只是目标与通道都是推演态，
