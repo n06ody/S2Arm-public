@@ -193,7 +193,10 @@ int s2a_nvn_render_cond(void);  // 宿主：这一款的条件渲染开没开（
 #define g_split_base (R->split_base)
 #define g_ret_n    (R->ret_n)
 #define g_pass_cuts (R->pass_cuts)
+#define g_idle_pass_cuts (R->idle_pass_cuts)
 #define g_exec_skip_defer (R->skip_defer)
+// 中途交段的时间线 / 碎片上限：SUB_STEP = 64，每个中途段占一格；给前置段和本段收尾留 16 格。
+#define NVK_ANDROID_SPLIT_LIMITS (g_mid + (g_pre != NULL) >= SUB_STEP - 16)
 static uint64_t g_sub_serial;  // 第几次提交（资源按它判断「本次提交里已经用过」）
 uint64_t rp_sub_serial(void) { return g_sub_serial; }
 static uint64_t g_seg_serial;  // 第几个后端段（一次提交中途交过段就不止一个）。段里的暂存内容随段回收，按它判能不能复用
@@ -636,7 +639,7 @@ void nvn_be_sub_begin(void) {
     rc_retire(); g_rc_npend = 0; g_rc_skip = g_rc_active = 0;
     g_occ_seg = g_occ_used; g_occ_next = 0; g_occ_base = 0; g_occ_cur = -1; g_occ_pass = 0;
     nvn_gpu_err err = {0}; nvn_gpu_cmd_desc d = {g_occ_seg ? OCC_SLOTS : 0, "nvn submit"};
-    g_cmd = NULL; g_pre = NULL; g_sub_serial++; g_seg_serial++; g_mid = 0; g_pass_cuts = 0; { uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns); g_split_base = nd; }
+    g_cmd = NULL; g_pre = NULL; g_sub_serial++; g_seg_serial++; g_mid = 0; g_pass_cuts = g_idle_pass_cuts = 0; { uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns); g_split_base = nd; }
     if (!nvn_gpu_ok(nvn_gpu_cmd_begin(&d, &g_cmd, &err))) { g_cmd = NULL; static int said; if (!said++) red("开提交段失败（之后同样的失败不再逐条报）：%s", err.why); }
     g_split_pass_thr = nvn_plat_flag("nvk_split_pass", rp_split_pass_draws); rp_pass_flags_refresh();
     rp_dirty_all();   // 新段：已发给后端的状态全部重发；rp_S / rp_R 不动
@@ -688,15 +691,22 @@ static void sub_split(void) {
 // 收掉这个通道交段，下一笔在新段里按同一组目标重开通道（附件一律 STORE / LOAD，清除已在前半个通道落地）。
 // 只在绘制之间、没有攒着的多笔间接绘制组时调；做法同第一次遮挡复位的就地交段（occ_first_reset_cut）。
 int rp_split_idle_pass_draws = -1;   // 用例改它；-1 = 读开关 nvk_split_idle_pass（缺省 64）。整次提交只交一段（rp_split_draws / nvk_split 为 0）时也不在通道中间交
+int rp_split_idle_pass_max = 8;      // 每次提交里显卡空闲通道中交段最多切几次（防碎片爆炸）
 static void sub_split_pass(void) {
     struct rp_rec *const R = rp_rec_cur;
     static int thr_flag = -1; if (thr_flag < 0) thr_flag = nvn_plat_flag("nvk_split_idle_pass", NVK_SPLIT_IDLE_PASS_DEFAULT);
     const int thr = rp_split_idle_pass_draws >= 0 ? rp_split_idle_pass_draws : thr_flag;
-    if (thr <= 0 || rp_split_draws <= 0 || !g_cmd || !g_sub || g_mid >= SUB_STEP - 4 || !rp_pass_is_open()) return;
+    if (thr <= 0 || rp_split_draws <= 0 || !g_cmd || !g_sub || NVK_ANDROID_SPLIT_LIMITS ||
+        g_idle_pass_cuts >= rp_split_idle_pass_max || !rp_pass_is_open()) return;
+    // 与超长通道切分同一套形态判据：影子附件、多重采样、挂着待折清除、载入 / 存储 DONTCARE 都不切。
+    // 遮挡计数不拦：rp_pass_end 会结束当前查询，seg_cut(g_occ_seg) 把本段槽位攒进 mid，下一笔在新段开新槽；
+    //   只挡槽位余量（给本次提交后面还要开的槽留 16 个）。
+    if (!rp_pass_split_ok()) return;
+    if (g_occ_seg && g_occ_next + 16 >= OCC_SLOTS) return;
     uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns);
     if (nd - g_split_base < (uint64_t)thr || !gpu_idle()) return;
-    if (!nvn_gpu_cmd_pass_cut_ok(g_cmd)) { pf_add(RP_PERF_SPLIT_PASS_FB, 1); return; }   // 反馈快照沿用中：等它作废（屏障）再交
-    g_split_base = nd; pf_add(RP_PERF_SPLIT_PASS, 1);
+    if (!nvn_gpu_cmd_pass_cut_ok(g_cmd)) { pf_add(RP_PERF_SPLIT_PASS_FB, 1); return; }   // 后端：活动查询 / 多重采样 / 未录完的快照，保守不交
+    g_split_base = nd; pf_add(RP_PERF_SPLIT_PASS, 1); g_idle_pass_cuts++;
     rp_pass_end(g_cmd);   // 只收通道，挂起的清除照旧留着折进之后的通道（同换目标处交段：sub_split）
     seg_cut(g_occ_seg);
 }

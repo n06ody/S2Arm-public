@@ -788,6 +788,7 @@ nvn_gpu_rc nvn_gpu_arena_alloc(nvn_gpu_cmd c, uint64_t bytes, uint32_t align, nv
     out->buf = &g_arena_buf; out->off = g_arena_used; out->cpu = g_arena + g_arena_used; out->va = 0; g_arena_used += bytes; return (nvn_gpu_rc){NVN_GPU_OK}; }
 
 static const uint64_t *g_fake_occ; static uint32_t g_fake_nocc;   // 下一次完成时交给回调的各槽样本数
+static const uint64_t *g_fake_occ_seg[8]; static uint32_t g_fake_nocc_seg[8]; static int g_fake_nseg;   // 按完成次序给每个段各一份（拆过段的提交用）
 #ifdef S2A_GPU_LAND_TEST
 static int g_fake_bitmap;
 static uint32_t g_fake_mask_n;
@@ -808,7 +809,10 @@ uint64_t nvn_gpu_readback_record(nvn_gpu_cmd c, nvn_gpu_readback_span *spans, ui
 #endif
 static void fake_complete(uint32_t status) {
     for (int i = 0; i < g_npend; i++) { nvn_gpu_done d = {0}; d.signal = g_pend[i].signal; d.status = status; d.why = "替身失败";
-        if (status != NVN_GPU_DONE_FAILED) { d.occlusion = g_fake_occ; d.nocclusion = g_fake_nocc; d.timestamps = g_pend[i].ts; d.ntimestamps = g_pend[i].nts; if (g_seg_i < g_nseg_t) { d.time_kind = NVN_GPU_TIME_DEVICE; d.gpu_t0 = g_seg_t[g_seg_i][0]; d.gpu_t1 = g_seg_t[g_seg_i][1]; d.gpu_dur_ns = d.gpu_t1 - d.gpu_t0; g_seg_i++; } }
+        if (status != NVN_GPU_DONE_FAILED) {
+            if (g_fake_nseg) { d.occlusion = i < g_fake_nseg ? g_fake_occ_seg[i] : NULL; d.nocclusion = i < g_fake_nseg ? g_fake_nocc_seg[i] : 0; }
+            else { d.occlusion = g_fake_occ; d.nocclusion = g_fake_nocc; }
+            d.timestamps = g_pend[i].ts; d.ntimestamps = g_pend[i].nts; if (g_seg_i < g_nseg_t) { d.time_kind = NVN_GPU_TIME_DEVICE; d.gpu_t0 = g_seg_t[g_seg_i][0]; d.gpu_t1 = g_seg_t[g_seg_i][1]; d.gpu_dur_ns = d.gpu_t1 - d.gpu_t0; g_seg_i++; } }
 #ifdef S2A_GPU_LAND_TEST
         if (g_fake_bitmap && i == g_npend - 1) {
             d.readback_masks = g_fake_masks;
@@ -816,7 +820,7 @@ static void fake_complete(uint32_t status) {
         }
 #endif
         g_pend[i].fn(g_pend[i].user, &d); if (status != NVN_GPU_DONE_FAILED) g_fdone = g_pend[i].signal; }
-    g_npend = 0; g_fake_occ = NULL; g_fake_nocc = 0;
+    g_npend = 0; g_fake_occ = NULL; g_fake_nocc = 0; g_fake_nseg = 0;
 }
 
 // ---------- 录制替身：按 nvn_obj.h 的记录格式写 ----------
@@ -6773,6 +6777,35 @@ static void t_split_pass(void) {
     rp_split_draws = keep; rp_split_idle_pass_draws = keep_p; pass_fresh();
 }
 
+// 开着遮挡计数时在通道中间交段：查询在旧通道末尾结束、新段按 OCC_SLOTS 开新槽，段完成时按 m->base 合并。
+// 第一段 7、第二段 11：报告必须精确等于 18（#2653 的续数同机制，不丢不重）。
+static void t_split_pass_occl(void) {
+    int keep_idle = rp_split_idle_pass_draws, keep_split = rp_split_draws;
+    pass_fresh(); g_gdraws = 0; g_npd = 0; g_nocc_log = 0; g_tick = 5;
+    tex_t A = mk_tex(121, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0); const tex_t *a_[1] = {&A};
+    // 先开一次计数（复位后画一笔就提交，不报告）：下一次提交进来时 g_occ_used=1 / g_occ_seg=1 / 计数仍开着。
+    stream s1 = {0}; q_env(&s1); put_set_rt_n(&s1, a_, 1, NULL);
+    q_counter(&s1, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL); q_draw(&s1); end(&s1);
+    submit1(&s1); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_occ_slots_decl > 0);
+    // 第二次提交：同一通道里画 20 笔，第 9 笔前 sub_split_pass 收通道交段；报告在最后。
+    rp_split_idle_pass_draws = 8; rp_split_draws = 300;
+    uint64_t reported[2] = {~0ull, 0};
+    stream s2 = {0}; q_env(&s2); put_set_rt_n(&s2, a_, 1, NULL);
+    for (int i = 0; i < 20; i++) q_draw(&s2);
+    q_counter(&s2, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, reported); end(&s2);
+    g_npd = 0; g_gdraws = 0;
+    submit1(&s2);
+    CHECK(g_npd == 2 && g_pd[1].color[0].load == NVN_GPU_LOAD_LOAD);   // 前后两段、第二段 LOAD 续开
+    { static const uint64_t o0[1] = {7}, o1[1] = {11};
+      g_fake_occ_seg[0] = o0; g_fake_nocc_seg[0] = 1; g_fake_occ_seg[1] = o1; g_fake_nocc_seg[1] = 1; g_fake_nseg = 2;
+      fake_complete(NVN_GPU_DONE_OK); g_fake_nseg = 0; }
+    printf("split-idle occl: reported=%llu passes=%d\n", (unsigned long long)reported[0], g_npd);
+    CHECK(reported[0] == 18);   // 7 + 11，跨段续数不丢不重
+    CHECK(nvn_unimpl_kinds() == 0);
+    rp_split_idle_pass_draws = keep_idle; rp_split_draws = keep_split; pass_fresh();
+}
+
 // 超长通道中途先交（rp_exec.c pass_split）：同一个通道里自开（或上次切）以来画满 N 笔，下一笔之前结束通道、交出这一段，下一笔按 LOAD 续开。
 // 期望值手算（N = 12，用例把 rp_split_pass_draws 改小）：40 笔 → 在第 13、25、37 笔之前各切一次，主段 4 个，各段提交时累计 12 / 24 / 36 / 40 笔；
 // 第一个通道吃掉整屏清除（CLEAR），续开的三个都是 LOAD，四个通道存储都是 STORE、挂的是同一张图。12 笔正好满阈值但没有第 13 笔：不切。
@@ -12065,6 +12098,7 @@ int main(int argc, char **argv) {
     t_pass_bc_shadow_3d();
     t_autoflush();
     t_split_pass();
+    t_split_pass_occl();
     t_split_long_pass();
     t_pass_fresh_zero();
     t_frame_overlap();

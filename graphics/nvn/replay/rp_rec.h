@@ -49,6 +49,7 @@ struct rp_rec {
     uint64_t split_base;   // 上次中途交段时的累计绘制笔数
     int ret_n;             // OP_CALL 嵌套深度
     int pass_cuts;         // 这次提交里已在通道中途切过几次
+    int idle_pass_cuts;    // 这次提交里显卡空闲通道中交段切过几次
     int skip_defer;        // 并行录制者模式：defer 类的 CPU 侧已由前缀走做过
     // ---- 预扫临时（每次提交重算）----
     rp_split_bound sp_b[RP_SPLIT_MAX_BOUNDS];
