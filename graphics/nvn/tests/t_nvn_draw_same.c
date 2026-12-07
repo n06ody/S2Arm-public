@@ -50,7 +50,12 @@ void nvn_gpu_buf_write(nvn_gpu_cmd c, nvn_gpu_buf dst, uint64_t off, const void 
 void nvn_gpu_tex_upload(nvn_gpu_cmd c, nvn_gpu_tex t, uint32_t l, uint32_t y, const NVNcopyRegion *r, const void *src, uint64_t rb, uint64_t ib) { if (g_rec) { g_pend_h = mix(g_pend_h, 2); g_pend_h = mix(g_pend_h, t ? (uint64_t)t->ord : 0); g_pend_h = blk(g_pend_h, src, ib < 256 ? (size_t)ib : 256); } base_tex_upload(c, t, l, y, r, src, rb, ib); }
 static const void *g_freed_view; static int g_freed_hit; void nvn_gpu_view_release(nvn_gpu_view v) { if (g_freed_view && v == g_freed_view) g_freed_hit++; base_view_release(v); }
 static char g_same_red1[1200];   // 第一条「说相同而结果不同」
-void nvn_plat_log(int level, const char *cls, const char *text) { if (text && strstr(text, "短路判定说") && !g_same_red1[0]) snprintf(g_same_red1, sizeof g_same_red1, "%s", text); base_plat_log(level, cls, text); }
+static int g_report_lines;       // 短路判定周期行（每 20000 笔）实际打了几条
+void nvn_plat_log(int level, const char *cls, const char *text) {
+    if (text && strstr(text, "短路判定（")) g_report_lines++;
+    if (text && strstr(text, "短路判定说") && !g_same_red1[0]) snprintf(g_same_red1, sizeof g_same_red1, "%s", text);
+    base_plat_log(level, cls, text);
+}
 static uint8_t g_pm_unarmed[NPG];   // 1 = 这一页加保护被并发解保护挡住：日志路同步了也不清旧页，之后的写不进日志
 int nvn_dirty_page_armed(const void *span, const void *addr) { if (span == g_pmem) { const size_t k = (size_t)((const uint8_t *)addr - g_pmem) / PG; if (k < NPG && g_pm_unarmed[k]) return 0; } return base_page_armed(span, addr); }
 static uint32_t g_seed; static uint32_t rnd(void) { g_seed ^= g_seed << 13; g_seed ^= g_seed >> 17; g_seed ^= g_seed << 5; return g_seed; }
@@ -215,6 +220,18 @@ static int unit(void) {   // 取视图跟踪：不归备忘管的不沿用；沿
         q_draw(&s3b); end(&s3b); nvn_be_exec(s3b.b);
         nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
         CHECK(g_fb[2][0].u.ts.view && g_fb[2][0].u.ts.view->of->d.d.width == 16);
+    }
+    {   // same_report：每 20000 笔一行；档 1 + diag=0 不打 logcat；g_sm_draws 每笔都数（rp_draw_same_stats 契约）
+        void rp_draw_same_test_report(int);
+        void rp_draw_same_stats(uint64_t *, uint64_t *, uint64_t *);
+        void rp_same_reset(void);
+        rp_same_reset(); g_report_lines = 0;
+        for (int i = 0; i < 20001; i++) rp_draw_same_test_report(1);
+        uint64_t sm[5], rd[5], draws = 0; rp_draw_same_stats(sm, rd, &draws);
+        CHECK(draws == 20001 && g_report_lines == 0);
+        rp_same_reset(); g_report_lines = 0;
+        for (int i = 0; i < 20001; i++) rp_draw_same_test_report(2);
+        CHECK(g_report_lines == 1);
     }
     printf("unit %d 项 %d 红\n", g_checks, g_fail); printf("%s t_nvn_draw_same：单元 %s\n", g_fail ? "✗" : "✓", g_fail ? "有红" : "全过"); return g_fail;
 }

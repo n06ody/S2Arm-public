@@ -2759,15 +2759,15 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
             if (!va || !vn) { skip("vertex_stream_unbound", rec); return; }
             vaddr[nv] = va; vlen[nv] = vn; nv++;
         }
-        const int sv = same_list(SM_VB, c, streams, nv, vaddr, vlen, g_prog);
+        struct sm_env vb_env; const int sv = same_list(SM_VB, c, streams, nv, vaddr, vlen, g_prog, &vb_env);
         if (nv && sm_take(SM_VB, sv)) {
             for (int i = 0; i < 16; i++) if (streams >> i & 1) { vb_buf[i] = g_sm.vb[i]; vb_off[i] = g_sm.vo[i]; }
         } else if (nv) {
             nvn_gpu_buf vbuf[16];
             const int batch_ib = ib_reg && ib_bytes && !ib_pre_ok && nv < 16;
             struct sm_env ib_open = {0};
-            if (batch_ib) { vaddr[nv] = di->ibuf; vlen[nv] = ib_bytes; ib_open = sm_env_now(c); }
-            same_open(SM_VB);
+            if (batch_ib) { vaddr[nv] = di->ibuf; vlen[nv] = ib_bytes; ib_open = vb_env; }
+            same_open(SM_VB, &vb_env);
             rp_buf_resolve_multi(nv + batch_ib, vaddr, vlen, vbuf, voff, vok);
             int k = 0;
             for (int i = 0; i < 16; i++) if (streams >> i & 1) {
@@ -2805,11 +2805,11 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
             if (nb < SB_BATCH) { bs[nb] = st; bi[nb] = (int)i; ba[nb] = wa; bl[nb] = wl; nb++; }
             else { over = 1; ov_s[nov & 1] = st; nov++; }
         }
-        const int ss = over ? 0 : same_list(SM_SB, c, (uint32_t)nb, nb, ba, bl, g_prog);
+        struct sm_env sb_env = {0}; const int ss = over ? 0 : same_list(SM_SB, c, (uint32_t)nb, nb, ba, bl, g_prog, &sb_env);
         if (sm_take(SM_SB, ss)) { }   // 上一笔的 g_sb_* 还是这一笔要的（同一程序、同一串窗口、代号没变）
         else {
         for (int st = 0; st < RP_PROG_STAGES; st++) memset(g_sb_ok[st], 0, ent_n(g_prog, st));   // 只清本程序用得到的项：之后的读都按 nent 夹住，换程序回到 draw_rebind 会再清
-        same_open(SM_SB);
+        same_open(SM_SB, over ? NULL : &sb_env);
         if (over) { for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {   // 超出一批的照旧逐段解析（一批里的下面再解析一次，同一提交里第二次就是快路）
             const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
             if (e->src_kind != NVN_RB_SBUFP && e->src_kind != NVN_RB_UBOP) continue;
@@ -2841,11 +2841,11 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
         if (nu == SM_NB) { uover = 1; break; }
         ua[nu] = rp_S.ubo[st][e->src_reg].addr; ul[nu] = rp_S.ubo[st][e->src_reg].size; nu++;
     }
-    const int su = uover ? 0 : same_list(SM_UB, c, (uint32_t)nu, nu, ua, ul, g_prog);
+    struct sm_env ub_env = {0}; const int su = uover ? 0 : same_list(SM_UB, c, (uint32_t)nu, nu, ua, ul, g_prog, &ub_env);
     uint8_t pq_was[RP_PROG_STAGES][RP_PROG_ENT_MAX], ok_was[RP_PROG_STAGES][RP_PROG_ENT_MAX]; if (su == 1 && g_sm_mode == 2) { memcpy(pq_was, g_ub_pq, sizeof pq_was); memcpy(ok_was, g_ub_ok, sizeof ok_was); }
     if (!sm_take(SM_UB, su)) {
     for (int st = 0; st < RP_PROG_STAGES; st++) { const size_t n = ent_n(g_prog, st); memset(g_ub_ok[st], 0, n); memset(g_ub_pq[st], 0, n); }
-    same_open(SM_UB);
+    same_open(SM_UB, uover ? NULL : &ub_env);
     for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
         const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
         if (e->src_kind != NVN_RB_CBUF || e->src_reg >= 16) continue;
