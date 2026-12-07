@@ -80,6 +80,54 @@ struct rp_tex {
     uint8_t *diag_prev; uint64_t diag_bytes, diag_version;   // 仅诊断开关开启时保存整份原始字节
     uint64_t *sers; uint32_t nsers, csers; uint8_t sers_lost;   // 指过这份存储的序号（序号表的反查，接管撤序号用；可能有过时项，用时按序号表核对）；sers_lost：记账分配失败过，接管退回整表扫
 };
+// 线程内热状态合成一个对象（Wave M5）：每个独立 _Thread_local 在动态装载的 .so 里每次取址都要走 TLS
+// 描述符解析；原先 14+ 个变量在取视图 / 取采样器 / 上传路径上各解析各的。合成一个对象后，热函数入口取一次
+// 指针，后面只做偏移访问（同 rp_entry.c 的 pool_tls 模式）。大数组（视图 / 采样器备忘）也在这里，语义不变。
+enum { VM_N = 1024, SM_N = 256 };
+struct vm_ent { int id; int slot; uint8_t dtt, dcls, ok, cpu, probed, nar, ru; uint64_t stamp, dnow, dmap, seg; nvn_gpu_view view; uint64_t serial, uid; uint32_t rid, rser, ruid, rall; };   // probed：在出库绑定核对（g_decl_probe）里取到的，目标与数值类型都核过
+struct samp_memo_ent { int sid, tid; uint64_t stamp; nvn_gpu_samp s; };
+struct view_track_tls { int on, bad, cpu, n, lbusy; int slot[64]; uint64_t dnow, dmap, seg, lser; };
+struct decl_at_tls { int stage, slot; uint8_t key[8]; };
+struct rp_res_tls {
+    uint64_t afbc_generation;
+    int res_volatile, res_cpu, vm_slot;
+    uint64_t tl_uploads, tl_up_serial, tl_up_prevser;
+    int tl_up_how;
+    struct decl_at_tls decl_at;
+    int vtag, in_pool_build;
+    int attach_intent;
+    int gland_in_sync;
+    int res_frec_gpu;
+    int pin, ntmp;
+    struct vm_ent vm[VM_N];
+    uint64_t vm_stamp, vm_key[4];
+    struct view_track_tls vt;
+    struct samp_memo_ent sm[SM_N];
+};
+static _Thread_local struct rp_res_tls g_res_tls = { .vm_slot = -1, .decl_at = { -1, -1, {0} } };
+static inline struct rp_res_tls *res_tls(void) { return &g_res_tls; }   // 同一函数里多次访问由编译器归并成一次 TLS 取址
+// 兼容原变量名：先用宏把现有访问接到同一个对象上；热函数再在入口取 `tl` 做局部指针（见 rp_tex_resolve / rp_view_for）。
+#define g_afbc_generation (res_tls()->afbc_generation)
+#define g_res_volatile   (res_tls()->res_volatile)
+#define g_res_cpu        (res_tls()->res_cpu)
+#define g_vm_slot        (res_tls()->vm_slot)
+#define g_tl_uploads     (res_tls()->tl_uploads)
+#define g_tl_up_serial   (res_tls()->tl_up_serial)
+#define g_tl_up_prevser  (res_tls()->tl_up_prevser)
+#define g_tl_up_how      (res_tls()->tl_up_how)
+#define g_decl_at        (res_tls()->decl_at)
+#define g_vtag           (res_tls()->vtag)
+#define g_in_pool_build  (res_tls()->in_pool_build)
+#define g_attach_intent  (res_tls()->attach_intent)
+#define g_gland_in_sync  (res_tls()->gland_in_sync)
+#define g_res_frec_gpu   (res_tls()->res_frec_gpu)
+#define t_pin            (res_tls()->pin)
+#define t_ntmp           (res_tls()->ntmp)
+#define g_vm             (res_tls()->vm)
+#define g_vm_stamp       (res_tls()->vm_stamp)
+#define g_vm_key         (res_tls()->vm_key)
+#define g_vt             (res_tls()->vt)
+#define g_sm             (res_tls()->sm)
 // 内部分辨率的存储状态（rp_rscale.inc）：未定 / 已缩 / 不缩（拉黑）/ 报告模式下判成会缩
 enum { RS_NONE = 0, RS_SCALED = 1, RS_BLACK = 2, RS_WOULD = 3 };
 static int g_rs_live;   // 现在 RS_SCALED / RS_WOULD 的存储份数（rp_rs_live）
@@ -149,7 +197,6 @@ enum { AFBC_RT_KEYS = 64 };
 static struct { alias_key key; uint32_t usage; } g_afbc_keys[AFBC_RT_KEYS];
 static unsigned g_afbc_key_count;
 static _Atomic uint64_t g_afbc_created, g_afbc_storage, g_afbc_format, g_afbc_premarked;
-static _Thread_local uint64_t g_afbc_generation;
 // 弱链接[replay]：nvn_gpu_cmd_record_ok
 #pragma weak nvn_gpu_cmd_record_ok
 // 弱链接[replay]：nvn_gpu_tex_copy_storage
@@ -198,9 +245,6 @@ static void rev_id(int id) { if (id >= 0) rev_bump(g_rev_id, (uint32_t)id); }
 static void rev_ser(uint64_t serial) { rev_bump(g_rev_ser, serial); }
 static void rev_uid(uint64_t uid) { rev_bump(g_rev_uid, uid); }
 static void rev_all(void) { __atomic_fetch_add(&g_rev_all, 1, __ATOMIC_SEQ_CST); __atomic_fetch_add(&g_rev_any, 1, __ATOMIC_SEQ_CST); }
-static _Thread_local int g_res_volatile;   // 最近一次 rp_tex_resolve 的存储每次取用都可能要做事（CPU 内容 / 待清零 / 内部分辨率）：不进备忘
-static _Thread_local int g_res_cpu;   // 最近一次取视图经过了纪元快路成立的 CPU 内容存储：备忘项要带写代号
-static _Thread_local int g_vm_slot = -1;   // 最近一次 rp_view_for 交出的视图在 g_vf 里的格号（-1 = 不是表里的）；备忘命中时照样标「本轮已交出」
 static uint64_t g_ser_gen = 1;                              // 任何「序号 → 存储」映射变了就 +1：各贴图号缓存的视图据此重验
 static inline void ser_gen_bump(void) { __atomic_add_fetch(&g_ser_gen, 1, __ATOMIC_RELEASE); }
 uint64_t rp_tex_ser_gen(void) { return __atomic_load_n(&g_ser_gen, __ATOMIC_ACQUIRE); }
@@ -213,7 +257,6 @@ static inline void zero_pend_set(struct rp_tex *x, uint8_t v) {
 }
 static uint64_t g_bc1_upload_sub;                         // 最近一次完整 BC1 快照所录制的提交序号
 static uint64_t g_tex_uid;                                  // rp_tex 创建序号（只增、会话重置也不清）
-static _Thread_local uint64_t g_tl_uploads, g_tl_up_serial, g_tl_up_prevser; static _Thread_local int g_tl_up_how;   // 本线程上传次数 / 最近一次的贴图序号与方式（1 整张 / 2 只传脏行，+4 走日志，+8 加保护没落地）
 static int g_built; static uint64_t g_uploads, g_alias_taken, g_alias_dead;   // g_alias_taken：被新贴图占了存储而出表的共用存储数；g_alias_dead：其中还有对象指着的
 
 // ---------- GPU 写进「CPU 可见」贴图的内容按需落回游戏内存（块线性） ----------
@@ -659,7 +702,6 @@ static struct { nvn_gpu_tex tex; nvn_gpu_view view; } g_zero[NVN_TEXTURE_TARGET_
 static int g_zero_cube_logged;
 // 声明与实际目标不符的组合（声明目标、实际目标、宽×高×深）：每种首次打一行，最多记 16 种（#1810）；持 g_rmu；换局清零。
 static struct { int want, have; uint32_t w, h, d; } g_mm_seen[16]; static int g_mm_n;
-static _Thread_local struct { int stage, slot; uint8_t key[8]; } g_decl_at = {-1, -1, {0}};
 void rp_decl_where(int stage, int slot, const uint8_t key[8]) {
     g_decl_at.stage = stage; g_decl_at.slot = slot;
     if (key) memcpy(g_decl_at.key, key, 8); else memset(g_decl_at.key, 0, 8);
@@ -684,7 +726,6 @@ static int mismatch_pair_new(int want, int have, const tex_t *t) {
 enum { VTAG_OTHER = 0, VTAG_TREG, VTAG_VF, VTAG_VF_ATT, VTAG_PIN_TMP, VTAG_PRESENT, VTAG_ZERO };
 // 第 3 位（VTAG_POOL_BUILD）= 建于整池数组快照建表期间（rp_pool_table 逐项取视图时）：那时建出的存储 / 视图会被池快照整张拿着。
 enum { VTAG_POOL_BUILD = 8 };
-static _Thread_local int g_vtag, g_in_pool_build;
 static uint64_t g_pool_tex_made;   // 建池快照逐项取视图时新建的存储份数（含给已 Finalize 的旧序号重建的；持 g_rmu 加）
 int nvn_be_view_tag(void) { return g_vtag; }
 static nvn_gpu_rc view_make(int tag, nvn_gpu_tex g, const view_t *v, nvn_gpu_view *out, nvn_gpu_err *err) {
@@ -1785,7 +1826,6 @@ static int init_from_storage(const tex_t *t) {
 static uint64_t g_new_sizes[64]; static int g_new_nsizes;   // 诊断读数：这一窗口里新建贴图的宽高（只在提交线程记，呈现线程取时可能少看一条，不要紧）
 static void new_size_note(uint32_t w, uint32_t h) { uint64_t k = (uint64_t)w << 32 | h; for (int i = 0; i < g_new_nsizes; i++) if (g_new_sizes[i] == k) return; if (g_new_nsizes < 64) g_new_sizes[g_new_nsizes++] = k; }
 int rp_res_new_sizes_take(void) { int n = g_new_nsizes; g_new_nsizes = 0; return n; }
-static _Thread_local int g_attach_intent;   // 正在给颜色附件取视图（rp_view_for_attach）
 // 填零能不能交给第一个通道的清零载入：zero_fill 会填的格式里，只有一级一层的二维图（一个附件视图盖住整张图）
 static int zero_deferrable(const tex_t *t) {
     int bw = 1, bh = 1; int bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
@@ -2072,10 +2112,8 @@ static void res_lock(void) {
     pthread_mutex_lock(&g_rmu);
     rp_perf_add(RP_PERF_RES_LOCK, res_now() - r0_);
 }
-static _Thread_local int g_gland_in_sync;   // 同步落回后从头重取的那一次：再推迟就照旧返回空，不再同步（防来回）
 // 从没传过的存储被推迟（-2）：同步落回做成了就从头重取一次（仍持 g_rmu，gland_sync 本来就在锁里做）；做不到照旧返回空（调用方具名跳过）
 static struct rp_tex *tex_resolve_locked(const tex_t *t, nvn_gpu_cmd c, int plain);
-static _Thread_local int g_res_frec_gpu;
 // 帧回放核对：同址共享表里有帧回放载回的存储（同录制时内容只在 GPU 上的那份），本帧却另建了一份（多半内容空白）——录制时它们共用一张图，
 //   回放没共用就是画面错的来处。记次数，前 8 次逐条打出对象、格式、尺寸与没共用的原因（持 g_rmu 调）
 static uint64_t g_frec_share_miss;
@@ -2421,7 +2459,6 @@ static int pin_lf_on(void) { if (g_pin_lf < 0 || !(++g_pin_lfk & 255)) g_pin_lf 
 // 诊断（12-06 停帧：钉住临时视图在 pass_begin 登记引用之前被窗口收尾放掉）：每个线程记自己开着几层窗口。
 //   线程没开窗口却收窗口 = 多收了一次（会把别人开着的窗口提前收到 0、放掉人家还要用的视图）；临时视图被别的线程的收尾放掉 = 跨线程收尾。
 //   两种都报红（首 8 次与 2 的幂次），带收尾方调用点（相对 rp_view_pin_end 的偏移，按导出符号换算）与全局深度。
-static __thread int t_pin, t_ntmp;   // 本线程开着几层窗口、本线程建的临时视图还挂着几个
 void rp_view_pin_end(void);
 static void pin_red(const char *what, unsigned long k, const void *ra, const char *more) {
     if (k > 8 && (k & (k - 1))) return;
@@ -2869,10 +2906,6 @@ void rp_test_scalar_lookup(int sampler);
 // 缺省值：鸿蒙 1，其余平台 0。依据（docs/harmony/渲染优化结论.md）：Pura X 一款大型 3D 游戏静止场景，同一个包只切这一项、交替各 3 局（插电）：
 //   帧率 25.0 / 25.2 / 25.1 → 26.8 / 26.7 / 27.1，取视图 7.5 → 3.5 ms、回放 38.5 → 36.2 ms，画面无新增差异；其余平台没有同口径读数，不跟着改。设 0 回到原行为。
 static int view_memo_on(void) { static int v = -1; static unsigned k; if (v < 0 || !(++k & 1023)) v = nvn_plat_flag("nvk_view_memo", NVK_VIEW_MEMO_DEFAULT) != 0; return v; }
-enum { VM_N = 1024 };
-struct vm_ent { int id; int slot; uint8_t dtt, dcls, ok, cpu, probed, nar, ru; uint64_t stamp, dnow, dmap, seg; nvn_gpu_view view; uint64_t serial, uid; uint32_t rid, rser, ruid, rall; };   // probed：在出库绑定核对（g_decl_probe）里取到的，目标与数值类型都核过
-static _Thread_local struct vm_ent g_vm[VM_N];
-static _Thread_local uint64_t g_vm_stamp, g_vm_key[4];
 static _Atomic uint64_t g_vm_hit, g_vm_miss, g_vm_why[4], g_vm_nopin, g_vm_way2;   // g_vm_way2：两路时命中落在第二格的次数
 // 命中路上的三个计数（取视图命中、窄作废命中、落在第二格）：回放主线程（rp_hot_own，开关 nvk_hot_cheap）记在只有它写的那份里，
 //   不做原子加（鸿蒙剖析：这三个原子加约占回放线程 1.9%）；读数时两份相加。别的线程照旧原子加。
@@ -2912,7 +2945,6 @@ static nvn_gpu_view view_by_id_decl_raw(int id, uint8_t dtt, uint8_t dcls, int e
 // 弱链接[replay]：nvn_dirty_log_serial
 uint64_t nvn_dirty_log_serial(int *settled) __attribute__((weak));
 static uint64_t vt_lser(int *settled) { *settled = 1; return nvn_dirty_log_serial ? nvn_dirty_log_serial(settled) : 0; }   // 缺页时先追加日志、后推代际：只比写代号会在空窗里说「没变」
-static _Thread_local struct { int on, bad, cpu, n, lbusy; int slot[64]; uint64_t dnow, dmap, seg, lser; } g_vt;
 void rp_view_track_begin(void) { g_vt.on = 1; g_vt.bad = g_vt.cpu = g_vt.n = 0; { int st; g_vt.lser = vt_lser(&st); g_vt.lbusy = !st; } g_vt.dnow = nvn_dirty_now(); g_vt.dmap = nvn_dirty_mapping_generation(); g_vt.seg = rp_seg_serial(); }
 static void vt_view(int slot, int cpu) { if (!g_vt.on) return; g_vt.cpu |= cpu; if (slot < 0) return; if (g_vt.n == 64) { g_vt.bad = 1; return; } g_vt.slot[g_vt.n++] = slot; }
 static void vt_bad(void) { if (g_vt.on) g_vt.bad = 1; }
@@ -3232,8 +3264,6 @@ static int samp_linear(const samp_par *p) {
 // 采样器备忘（同取视图备忘一个开关）：同一组（采样器号、贴图号）在登记表没变的这段时间里取到的一定是同一个采样器。
 //   只在钉住窗口里用：别的线程这时重登记采样器，旧的会挂到窗口结束才放（nvn_be_reg_samp），交出去的一定活着。
 //   只记「照原样交出」的结果；建不出来、要换最近点采样器的不记（后者每次要具名计数）。
-enum { SM_N = 256 };
-static _Thread_local struct { int sid, tid; uint64_t stamp; nvn_gpu_samp s; } g_sm[SM_N];
 static nvn_gpu_samp samp_for_tex_raw(int sid, int tid, int *plain) {
 #ifdef S2A_TEST_TREG_SCRUB
     rp_test_scalar_lookup(1);   // 按号取采样器的真取用点（鸿蒙把它并进一次持锁，不再经 rp_samp_by_id）
