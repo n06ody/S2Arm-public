@@ -436,6 +436,41 @@ static void t_res_empty_stage_skip(void) {
 }
 
 // ---------- ⑤ B2 换管线按布局立脏（rp_draw.c）----------
+// ---------- ③ 程序静态事实（rp_shader.h rp_prog_facts / rp_draw.c rp_prog_facts_update）----------
+// 注册时一次算好每笔绘制要重扫的判据：
+//   阶段 0：SBUFP 读写、GMEM 写（前光栅、范围说不清）、SBUFQ 写、DRV0 读；
+//   阶段 1：SBUFP 只读、IMG 可写、IMG 只读；阶段 2：IMGU 写（前光栅、说不清）。
+// 期望：shader_writes=1（SBUFP / SBUFQ / GMEM / IMG / IMGU 写）；has_img=1；any_pre_write=1（GMEM / SBUFQ / IMGU）；
+//   sbufp 2 项（阶段 0 / 1 各一）；img_write 1 项（只算可写的那张）；ready=1、overflow=0。
+//   超过表长（RP_PROG_FACTS_MAX + 1 个 SBUFP）→ overflow=1，热路径回退扫描。
+static void t_res_prog_facts(void) {
+    res_prog_min();
+    g_fprog.nent[0] = 4;
+    g_fprog.ent[0][0].cls = NVN_GPU_RES_SSBO; g_fprog.ent[0][0].src_kind = NVN_RB_SBUFP; g_fprog.ent[0][0].src_reg = 1; g_fprog.ent[0][0].access = NVN_GPU_ACC_RW;
+    g_fprog.ent[0][1].src_kind = NVN_RB_GMEM; g_fprog.ent[0][1].access = NVN_GPU_ACC_W;
+    g_fprog.ent[0][2].src_kind = NVN_RB_DRV0;
+    g_fprog.ent[0][3].src_kind = NVN_RB_SBUFQ; g_fprog.ent[0][3].access = NVN_GPU_ACC_W;
+    g_fprog.nent[1] = 3;
+    g_fprog.ent[1][0].cls = NVN_GPU_RES_SSBO; g_fprog.ent[1][0].src_kind = NVN_RB_SBUFP; g_fprog.ent[1][0].src_reg = 2; g_fprog.ent[1][0].access = NVN_GPU_ACC_R;
+    g_fprog.ent[1][1].cls = NVN_GPU_RES_IMAGE; g_fprog.ent[1][1].src_kind = NVN_RB_IMG; g_fprog.ent[1][1].access = NVN_GPU_ACC_W;
+    g_fprog.ent[1][2].cls = NVN_GPU_RES_IMAGE; g_fprog.ent[1][2].src_kind = NVN_RB_IMG; g_fprog.ent[1][2].access = NVN_GPU_ACC_R;
+    g_fprog.nent[2] = 1;
+    g_fprog.ent[2][0].src_kind = NVN_RB_IMGU; g_fprog.ent[2][0].access = NVN_GPU_ACC_W;
+    memset(&g_fprog.facts, 0, sizeof g_fprog.facts);
+    rp_prog_facts_update(&g_fprog);
+    CHECK(g_fprog.facts.ready && !g_fprog.facts.overflow);
+    CHECK(g_fprog.facts.shader_writes == 1 && g_fprog.facts.has_img == 1 && g_fprog.facts.any_pre_write == 1);
+    CHECK(g_fprog.facts.n_sbufp == 2 && g_fprog.facts.sbufp[0] == ((0 << 8) | 0) && g_fprog.facts.sbufp[1] == ((1 << 8) | 0));
+    CHECK(g_fprog.facts.n_img_write == 1 && g_fprog.facts.img_write[0] == ((1 << 8) | 1));
+    res_prog_min();
+    g_fprog.nent[0] = RP_PROG_FACTS_MAX + 1;
+    for (uint32_t i = 0; i < g_fprog.nent[0]; i++) { g_fprog.ent[0][i].src_kind = NVN_RB_SBUFP; g_fprog.ent[0][i].src_reg = 0; }
+    rp_prog_facts_update(&g_fprog);
+    CHECK(g_fprog.facts.ready && g_fprog.facts.overflow && g_fprog.facts.n_sbufp == RP_PROG_FACTS_MAX);
+    res_prog_min();
+}
+
+// ---------- ④ B2 换管线按布局立脏（rp_draw.c）----------
 // 用的是「换管线之后这一笔被裁剪掉」的路径：绘制没发出，rp_args_dirty 留在原地，正好核对换管线时立了什么脏。
 //   ① 基线（程序 A）；
 //   ② 换成程序对象 B（布局与 A 相同）：布局等同 → 一个阶段的绑定都不立脏；
@@ -1076,6 +1111,7 @@ int main(int argc, char **argv) {
     t_res_bind_fast();
     t_res_drv0_binst();
     t_res_empty_stage_skip();
+    t_res_prog_facts();
     t_res_pipe_layout();
     t_res_tex_before_pool();
     t_res_tex_window_gpu();

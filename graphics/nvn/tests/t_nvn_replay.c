@@ -7006,13 +7006,14 @@ static void t_pass_layer_select(void) {
 //   W b1 b20 R、W b20 b1 R → 2（两次屏障合起来只拆一次，位并起来 0x21，顺序位在前在后都算）；W b1 R b1 R → 2（拆开后新通道里没有写，第二次屏障不再拆）；W b1 W b1 R → 3（每个写后面的屏障各拆一次）。
 //   同一张表跑两种「写」：img = 0 顶点阶段的存储缓冲（NVN_RB_SBUFP，槽没绑 → 64 KiB 空缓冲照画，见 t_storage_null_binding）；img = 1 片元阶段的存储图像（NVN_RB_IMG，见 t_graphics_image）。
 struct sw_op { char k; int32_t bits; };   // k：'W' / 'R' 一笔绘制，'b' 一次游戏屏障
-static void sw_run(int img, const struct sw_op *ops, int n, int *passes, uint64_t *cuts, uint32_t *bar_bits, int *bar_at, int *draws) {
+static void sw_run(int img, int facts, const struct sw_op *ops, int n, int *passes, uint64_t *cuts, uint32_t *bar_bits, int *bar_at, int *draws) {
     static struct rp_prog wp, rd; static tex_t it;
     q_env(&(stream){0});   // 只为把 g_fprog 复位成固定布局（流丢弃）
     wp = g_fprog;
     if (img) { wp.nent[1] = 1; wp.ent[1][0].cls = NVN_GPU_RES_IMAGE; wp.ent[1][0].src_kind = NVN_RB_IMG; wp.ent[1][0].src_reg = 2; wp.ent[1][0].count = 1; wp.ent[1][0].access = NVN_GPU_ACC_RW; }
     else     { wp.nent[0] = 1; wp.ent[0][0].cls = NVN_GPU_RES_SSBO; wp.ent[0][0].src_kind = NVN_RB_SBUFP; wp.ent[0][0].src_reg = 0; wp.ent[0][0].access = NVN_GPU_ACC_RW; }
     rd = wp; rd.ent[img][0].access = NVN_GPU_ACC_R;   // 同一布局、只读：两种程序除了写访问位一模一样
+    if (facts) { rp_prog_facts_update(&wp); rp_prog_facts_update(&rd); }
     pass_fresh(); g_resolve_rc = 0; g_gdraws = 0;
     if (img) { it = mk_tex(669, 0, NVN_FORMAT_RGBA8, 8, 8, 1, NVN_TEXTURE_FLAGS_IMAGE); nvn_be_reg_tex(3, &it, NULL); nvn_be_set_tex_pool_n(8); memset(rp_S.img[1], 0, sizeof rp_S.img[1]); rp_S.img[1][2] = 3; }   // pass_fresh 会清登记：在它之后登
     int nd = 0; for (int i = 0; i < n; i++) if (ops[i].k != 'b') { CHECK(nd < 4); g_resolve_seq[nd++] = ops[i].k == 'W' ? &wp : &rd; }
@@ -7038,12 +7039,13 @@ static void sw_run(int img, const struct sw_op *ops, int n, int *passes, uint64_
 //   R(A) W(B) W(A) → 2 / 1（第三笔与第一笔同址）；负对照：R(A) W(B) → 1 / 0（不同址）；W(A) R(A) → 1 / 0（先写后读归游戏屏障管，见 t_shader_write_barrier_split）；
 //   R(B) R(A) W(A) W(B) → 2 / 1（拆开后的新通道只记新账：第四笔的 B 只在旧通道里读过）；
 //   R(A) F(A) → 1 / 0（片元阶段的写不在分块归属那一遍里）；W(A) → 1 / 0；R(A) W(0) → 1 / 0（空缓冲不碰游戏内存）
-static void vsw_run(const char *seq, int *passes, uint64_t *cuts, uint32_t *bar_bits, int *bar_at, int *draws) {
+static void vsw_run(const char *seq, int facts, int *passes, uint64_t *cuts, uint32_t *bar_bits, int *bar_at, int *draws) {
     static struct rp_prog pr, pw, pf;
     q_env(&(stream){0});
     pr = g_fprog; pr.nent[0] = 1; pr.ent[0][0].cls = NVN_GPU_RES_SSBO; pr.ent[0][0].src_kind = NVN_RB_SBUFP; pr.ent[0][0].src_reg = 0; pr.ent[0][0].access = NVN_GPU_ACC_R;
     pw = pr; pw.ent[0][0].access = NVN_GPU_ACC_RW;
     pf = g_fprog; pf.nent[1] = 1; pf.ent[1][0] = pw.ent[0][0];
+    if (facts) { rp_prog_facts_update(&pr); rp_prog_facts_update(&pw); rp_prog_facts_update(&pf); }
     pass_fresh(); g_resolve_rc = 0; g_gdraws = 0;
     memset(g_pmem, 0, sizeof g_pmem); nvn_be_pool_add(g_pmem, sizeof g_pmem);
     const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
@@ -7069,18 +7071,19 @@ static void t_vtx_store_war(void) {
         {"RAWA", 2, 1}, {"WAWA", 2, 1}, {"RARAWA", 2, 1}, {"RAWBWA", 2, 1}, {"RBRAWAWB", 2, 1},
         {"RAWB", 1, 0}, {"WARA", 1, 0}, {"RAFA", 1, 0}, {"WA", 1, 0}, {"RAW0", 1, 0},
     };
-    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
-        int passes, bar_at, draws; uint64_t cuts; uint32_t bar_bits;
-        vsw_run(t[i].seq, &passes, &cuts, &bar_bits, &bar_at, &draws);
-        const int nd = (int)strlen(t[i].seq) / 2;
-        if (passes != t[i].passes || cuts != t[i].cuts || draws != nd)
-            printf("t_vtx_store_war %s：通道 %d（期望 %d）拆 %llu（期望 %llu）画 %d（期望 %d）\n", t[i].seq, passes, t[i].passes, (unsigned long long)cuts, (unsigned long long)t[i].cuts, draws, nd);
-        CHECK(passes == t[i].passes && cuts == t[i].cuts && draws == nd);
-        if (t[i].cuts) {
-            if (!(bar_bits & NVN_BARRIER_ORDER_PRIMITIVES_BIT) || bar_at != 1) printf("t_vtx_store_war %s：顺序屏障位 %#x、交后端时已开通道 %d（期望含 0x1、1）\n", t[i].seq, bar_bits, bar_at);
-            CHECK((bar_bits & NVN_BARRIER_ORDER_PRIMITIVES_BIT) && bar_at == 1);
+    for (int facts = 0; facts <= 1; facts++)
+        for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
+            int passes, bar_at, draws; uint64_t cuts; uint32_t bar_bits;
+            vsw_run(t[i].seq, facts, &passes, &cuts, &bar_bits, &bar_at, &draws);
+            const int nd = (int)strlen(t[i].seq) / 2;
+            if (passes != t[i].passes || cuts != t[i].cuts || draws != nd)
+                printf("t_vtx_store_war facts=%d %s：通道 %d（期望 %d）拆 %llu（期望 %llu）画 %d（期望 %d）\n", facts, t[i].seq, passes, t[i].passes, (unsigned long long)cuts, (unsigned long long)t[i].cuts, draws, nd);
+            CHECK(passes == t[i].passes && cuts == t[i].cuts && draws == nd);
+            if (t[i].cuts) {
+                if (!(bar_bits & NVN_BARRIER_ORDER_PRIMITIVES_BIT) || bar_at != 1) printf("t_vtx_store_war facts=%d %s：顺序屏障位 %#x、交后端时已开通道 %d（期望含 0x1、1）\n", facts, t[i].seq, bar_bits, bar_at);
+                CHECK((bar_bits & NVN_BARRIER_ORDER_PRIMITIVES_BIT) && bar_at == 1);
+            }
         }
-    }
     pass_fresh();
 }
 // 高级混合每笔强制重拍反馈快照（rp_draw.c rp_pass_force_feedback）：片元读「本笔之前」的颜色附件，同一通道里连着几笔，后一笔要看到前一笔，
@@ -7133,18 +7136,18 @@ static void t_shader_write_barrier_split(void) {
         { "W b01 R b01 R", { {'W', 0}, {'b', BB_P}, {'R', 0}, {'b', BB_P}, {'R', 0} },             5, 2, 1 },
         { "W b01 W b01 R", { {'W', 0}, {'b', BB_P}, {'W', 0}, {'b', BB_P}, {'R', 0} },             5, 3, 2 },
     };
-    for (int img = 0; img < 2; img++) {
+    for (int img = 0; img < 2; img++) for (int facts = 0; facts <= 1; facts++) {
         for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
             int passes, bar_at, draws; uint64_t cuts; uint32_t bar_bits; int nd = 0;
             for (int k = 0; k < t[i].n; k++) if (t[i].ops[k].k != 'b') nd++;
-            sw_run(img, t[i].ops, t[i].n, &passes, &cuts, &bar_bits, &bar_at, &draws);
-            if (passes != t[i].passes || cuts != t[i].cuts || draws != nd) printf("t_shader_write_barrier_split img=%d %s：通道 %d（期望 %d）被屏障结束 %llu（期望 %llu）画 %d（期望 %d）\n", img, t[i].name, passes, t[i].passes, (unsigned long long)cuts, (unsigned long long)t[i].cuts, draws, nd);
+            sw_run(img, facts, t[i].ops, t[i].n, &passes, &cuts, &bar_bits, &bar_at, &draws);
+            if (passes != t[i].passes || cuts != t[i].cuts || draws != nd) printf("t_shader_write_barrier_split img=%d facts=%d %s：通道 %d（期望 %d）被屏障结束 %llu（期望 %llu）画 %d（期望 %d）\n", img, facts, t[i].name, passes, t[i].passes, (unsigned long long)cuts, (unsigned long long)t[i].cuts, draws, nd);
             CHECK(passes == t[i].passes && cuts == t[i].cuts && draws == nd);
         }
         // 拆开的那一次：屏障位在第二个通道开始前交后端（此前只开过 1 个），合并后的位 0x21
         { int passes, bar_at, draws; uint64_t cuts; uint32_t bar_bits;
           struct sw_op ops[] = { {'W', 0}, {'b', BB_P}, {'b', BB_ISH}, {'R', 0} };
-          sw_run(img, ops, 4, &passes, &cuts, &bar_bits, &bar_at, &draws);
+          sw_run(img, facts, ops, 4, &passes, &cuts, &bar_bits, &bar_at, &draws);
           CHECK(passes == 2 && bar_bits == (BB_P | BB_ISH) && bar_at == 1); }
     }
     memset(rp_S.img[1], 0, sizeof rp_S.img[1]);
