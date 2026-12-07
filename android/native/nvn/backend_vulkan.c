@@ -468,6 +468,7 @@ struct nvn_gpu_cmd_s {
     uint32_t fb_epoch, fb_epoch_cs;   // 反馈快照代号：游戏的贴图可见性屏障 / 写存储图像的计算派发各加一；本段已拍的快照两个代号都没变才可借用（见 feedback_borrow）
     uint32_t fb_pass_serial;     // 读数：通道开始次数（借用是否跨了通道）
     uint16_t feedback_read_mask; // 颜色 bit0..7、深度模板物理附件 bit8：本物理通道 LOAD / NONE
+    uint16_t feedback_dirty;     // 上一笔反馈快照替换过描述符的组（bit0..3）：下一笔只需重绑这些组换回原视图
     int recording;
     int in_pass;
     unsigned area_cuts;
@@ -798,6 +799,9 @@ static void pc_fb_note_desc(const nvn_gpu_pass_desc *d, int slot, uint32_t gen, 
 static void pc_destroy_all(void);
 enum { PIPE_HT_N = 1024 };
 static uint64_t g_desc_ns[4], g_desc_nw, g_desc_sets, g_desc_hit;   // 描述符四步：分配 / 构造写入项 / 写入 / 绑定；写入的描述符条数；重写的组数
+#ifdef S2A_LAND_READBACK_TEST
+static uint64_t g_desc_bind_calls; static uint32_t g_desc_last_first, g_desc_last_count;   // 用例：绑定次数与最近一次 first / count（核「只从最低脏组起绑」）
+#endif
 static uint32_t g_max_dyn_ubo, g_max_dyn_ubo_dev;   // 设备 maxDescriptorSetUniformBuffersDynamic（开会话时读；契约头不动，只在本后端里存）；后一个是设备真值（宿主用例压低前者之后还原用）
 // 动态 UBO 偏移的拆分掩码：偏移 & 掩码 = 低位，走 vkCmdBindDescriptorSets 的动态偏移（Vulkan 的动态偏移只有 32 位）；偏移 & ~掩码 = 高位，放进描述符。
 // 生产恒为 0xffffffff（低 32 位 / 高 32 位）；只有宿主用例经 nvn_vk_dbg_dyn_split 压低它：宿主设备（lavapipe）单次分配上限 2 GiB，造不出 ≥ 4 GiB 的缓冲，
@@ -8309,11 +8313,20 @@ static int bind_descriptor_groups(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_
     const uint64_t t3 = tm ? now_ns() : 0;
     c->desc_dirty = 0; c->dyn_dirty = 0;
     if ((dirty || dynd) && p->nset) {
-        uint32_t offs[32], no = 0;   // 动态偏移按（组号、组内动态序号）顺序拼成一串；每次绑定都把所有组的偏移一并给出
-        if (p->dyn_all) for (uint32_t s = 0; s < p->nset && s < 4; s++) for (uint32_t k = 0; k < p->ndyn[s]; k++) offs[no++] = c->dyn_off[s][k];
-        vkCmdBindDescriptorSets(c->cb, compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                p->layout, 0, p->nset, c->desc_sets, no, no ? offs : NULL);
-        if (tm && !dirty) __atomic_fetch_add(&g_dyn_rebind, 1, __ATOMIC_RELAXED);
+        // 只有描述符内容变了、动态偏移没变：低于最低脏组的组在命令缓冲里还绑着上一笔的同一批组对象，不必重绑；
+        // 从最低脏组起绑到最后一组。动态偏移有变化时不知道是哪一组，保守从 0 绑（offset 串要按组序一起给）。
+        uint32_t first = 0;
+        if (!dynd) while (first < p->nset && !(dirty >> first & 1u)) first++;
+        if (first < p->nset) {
+            uint32_t offs[32], no = 0;
+            if (p->dyn_all) for (uint32_t s = first; s < p->nset && s < 4; s++) for (uint32_t k = 0; k < p->ndyn[s]; k++) offs[no++] = c->dyn_off[s][k];
+#ifdef S2A_LAND_READBACK_TEST
+            g_desc_last_first = first; g_desc_last_count = p->nset - first; __atomic_fetch_add(&g_desc_bind_calls, 1, __ATOMIC_RELAXED);
+#endif
+            vkCmdBindDescriptorSets(c->cb, compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    p->layout, first, p->nset - first, c->desc_sets + first, no, no ? offs : NULL);
+            if (tm && !dirty) __atomic_fetch_add(&g_dyn_rebind, 1, __ATOMIC_RELAXED);
+        }
     }
     if (tm) { const uint64_t t4 = now_ns();
         __atomic_fetch_add(&g_desc_ns[0], (t1 - t0) + ta, __ATOMIC_RELAXED); __atomic_fetch_add(&g_desc_ns[1], (t2 - t1) - ta, __ATOMIC_RELAXED);
@@ -8322,6 +8335,13 @@ static int bind_descriptor_groups(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_
     return 1;
 }
 
+#ifdef S2A_LAND_READBACK_TEST
+void nvn_vk_dbg_desc_bind(uint64_t *calls, uint32_t *first, uint32_t *count) {
+    if (calls) *calls = __atomic_load_n(&g_desc_bind_calls, __ATOMIC_RELAXED);
+    if (first) *first = g_desc_last_first;
+    if (count) *count = g_desc_last_count;
+}
+#endif
 #include "backend_vulkan_feedback.inc"
 
 

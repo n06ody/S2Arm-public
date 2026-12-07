@@ -148,6 +148,7 @@ static unsigned g_desc_sets_total;
 uint64_t nvn_vk_dbg_dset_stat(int which);
 uint64_t nvn_vk_dbg_dyn_stat(int which);   // C208：0 = 选了动态 UBO 的管线条数、1 = 建过的带 UBO 的管线条数（进程内累计）、2 = 当前的动态 UBO 上限（设备值，或被下面压低后的值）、3 = 绑定表里「只换偏移」直接放过的项数（进程内累计）
 void nvn_vk_dbg_dyn_limit(uint32_t v);     // C208：把上限压低到 v（只降不升），0 = 还原设备值
+void nvn_vk_dbg_desc_bind(uint64_t *calls, uint32_t *first, uint32_t *count);   // 描述符重绑：累计绑定次数与最近一次 first / count
 void nvn_vk_dbg_dyn_split(uint32_t bits);  // C208：把动态偏移的拆分点（低位走动态偏移、高位放描述符）从 32 位压到 bits 位，0 = 还原 32 位
 uint64_t nvn_vk_dbg_dlay_get(const uint32_t *k4, uint32_t nb);   // 直接按结构取一个布局（不经管线）：nb 条 {binding, 类型, 数量, 阶段}，返回布局句柄的数值，0 = 失败
 void nvn_vk_dbg_dset_hold(int on);     // 1 = 测试线程自己持着回收表的锁（取组碰锁退回老路径）；0 = 放开。持着期间只能读 nvn_vk_dbg_dset_stat(9 / 11)
@@ -6971,6 +6972,70 @@ static void c208_split(struct c208_env *E, nvn_gpu_buf bh, nvn_gpu_pipe pipe, in
         CHECK(fast == (dyn ? 7u : 0u), "C208 %s：「只换偏移」直接放过的绑定项数期望 %u → %llu", tag, dyn ? 7u : 0u, (unsigned long long)fast);
     }
 }
+// C209（C5）：只重绑从最低脏组起的描述符组。两笔共用同一布局：第一笔两组都新；第二笔只换 set 1 的缓冲（set 0 不变）→ 只从 1 绑；
+//   第三笔两组都不变 → 一次也不绑；第四笔只换 set 0 → 从 0 绑。像素逐笔核（少绑一个脏组就会读到旧缓冲）。
+static void c208_dirty_rebind(const char *dir) {
+    memset(&g_desc, 0, sizeof g_desc); g_desc.host_device = &g_dev; g_desc.app_label = "desc-dirty-rebind";
+    if (!open_backend()) { CHECK(0, "C209 开会话失败"); return; }
+    struct c208_env E; memset(&E, 0, sizeof E);
+    nvn_gpu_layout_ent fe[2]; memset(fe, 0, sizeof fe);
+    fe[0].set = 0; fe[0].binding = 0; fe[0].cls = NVN_GPU_RES_UBO; fe[0].access = NVN_GPU_ACC_R; fe[0].count = 1; fe[0].stages = 1u << NVN_GPU_SH_FS;
+    fe[1] = fe[0]; fe[1].set = 1; fe[1].binding = 3;
+    nvn_gpu_layout fl; memset(&fl, 0, sizeof fl); fl.ent = fe; fl.nent = 2;
+    nvn_gpu_shader vs = NULL, fs = NULL; void *vm = NULL, *fm = NULL;
+    nvn_gpu_err e; memset(&e, 0, sizeof e);
+    nvn_gpu_pipe pipe = NULL;
+    if (!load_shader_pair(dir, "tri3.vert", "ubo_dyn.frag", NULL, &fl, &vs, &fs, &vm, &fm)) { CHECK(0, "C209 读不到 ubo_dyn"); goto done; }
+    { nvn_gpu_pipe_desc pd; fill_gpipe_desc(&pd, vs, fs, 0);
+      CHECK(OK(nvn_gpu_pipe_get(&pd, NVN_GPU_PIPE_SYNC, &pipe, &e)), "C209 建管线：%d %s", e.rc.code, e.why); if (!pipe) goto done; }
+    {
+        float tab[16] = {0}, tabc[16] = {0};
+        tabc[0] = tabc[1] = 0.8f;   // R/G = 0.8 × 255 = 204
+        E.ba = make_buf(sizeof tab, NVN_GPU_MEM_SHARED, tab);
+        E.bb = make_buf(sizeof tab, NVN_GPU_MEM_SHARED, tab);
+        E.bc = make_buf(sizeof tabc, NVN_GPU_MEM_SHARED, tabc);
+        E.vb = full_vb(); E.out = make_tex(10, 1, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER); E.ov = make_view(E.out); E.rb = make_buf(64, NVN_GPU_MEM_SHARED, NULL);
+        if (!E.ba || !E.bb || !E.bc || !E.vb || !E.out || !E.ov || !E.rb) { CHECK(0, "C209 资源建不出"); goto done; }
+        nvn_gpu_cmd c; c208_begin(&c, &E, pipe);
+        uint64_t calls = 0; uint32_t first = UINT32_MAX, count = 0;
+        nvn_gpu_binding bs[2]; memset(bs, 0, sizeof bs);
+        bs[0].ent = 0; bs[0].cls = NVN_GPU_RES_UBO; bs[0].u.b.len = 16;
+        bs[1].ent = 1; bs[1].cls = NVN_GPU_RES_UBO; bs[1].u.b.len = 16;
+        const uint8_t want[4][4] = {{0, 0, 0, 255}, {0, 204, 0, 255}, {0, 204, 0, 255}, {204, 204, 0, 255}};
+        bs[0].u.b.buf = E.ba; bs[1].u.b.buf = E.bb; nvn_gpu_bind(c, NVN_GPU_SH_FS, bs, 2);
+        c208_pixel_draw(c, 0); c208_draw(c);
+        nvn_vk_dbg_desc_bind(&calls, &first, &count);
+        CHECK(first == 0 && count == 2, "C209 首笔应绑 0..2：first=%u count=%u", first, count);
+        { uint64_t c0 = calls;
+          bs[1].u.b.buf = E.bc; nvn_gpu_bind(c, NVN_GPU_SH_FS, bs, 2);
+          c208_pixel_draw(c, 1); c208_draw(c);
+          nvn_vk_dbg_desc_bind(&calls, &first, &count);
+          CHECK(calls == c0 + 1 && first == 1 && count == 1, "C209 只换 set 1 应绑 1..2：calls=%llu first=%u count=%u", (unsigned long long)(calls - c0), first, count); }
+        { uint64_t c0 = calls;
+          nvn_gpu_bind(c, NVN_GPU_SH_FS, bs, 2);
+          c208_pixel_draw(c, 2); c208_draw(c);
+          nvn_vk_dbg_desc_bind(&calls, &first, &count);
+          CHECK(calls == c0, "C209 两组都不变不应重绑：calls +%llu", (unsigned long long)(calls - c0)); }
+        bs[0].u.b.buf = E.bc; bs[1].u.b.buf = E.bc; nvn_gpu_bind(c, NVN_GPU_SH_FS, bs, 2);
+        c208_pixel_draw(c, 3); c208_draw(c);
+        nvn_vk_dbg_desc_bind(&calls, &first, &count);
+        CHECK(first == 0 && count == 2, "C209 只换 set 0 应绑 0..2：first=%u count=%u", first, count);
+        c208_finish(c, &E, 401, 4, want, "C209 dirty-rebind");
+    }
+done:
+    if (E.ba) nvn_gpu_buf_release(E.ba, NULL, NULL);
+    if (E.bb) nvn_gpu_buf_release(E.bb, NULL, NULL);
+    if (E.bc) nvn_gpu_buf_release(E.bc, NULL, NULL);
+    if (E.vb) nvn_gpu_buf_release(E.vb, NULL, NULL);
+    if (E.rb) nvn_gpu_buf_release(E.rb, NULL, NULL);
+    if (E.ov) nvn_gpu_view_release(E.ov);
+    if (E.out) nvn_gpu_tex_release(E.out);
+    if (vs) nvn_gpu_shader_release(vs);
+    if (fs) nvn_gpu_shader_release(fs);
+    free(vm); free(fm);
+    nvn_gpu_err ce; memset(&ce, 0, sizeof ce);
+    CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "C209 close：%d %s", ce.rc.code, ce.why);
+}
 static void c208_arm(const char *dir, uint32_t lim2, uint32_t lim9) {
     if (!open_backend()) { CHECK(0, "C208 (%u,%u) 开会话失败", lim2, lim9); return; }
     struct c208_env E; memset(&E, 0, sizeof E);
@@ -11832,6 +11897,11 @@ int main(int argc, char **argv) {
         s2a_vk_device_destroy(&g_dev, 1);
         printf("C36–C40 index failures=%d\n", g_fail);
         return g_fail ? 1 : 0;
+    }
+    if (argc > 2 && !strcmp(argv[2], "--desc-dirty-rebind")) {
+        c208_dirty_rebind(argv[1]);
+        printf("DESC_DIRTY failures=%d\n", g_fail);
+        return g_fail != 0;
     }
     if (argc > 2 && !strcmp(argv[2], "--high-binding")) {   // 只跑绑定号 ≥ 256 的布局用例（默认档里也跑）；给红 / 绿取证用
         memset(&g_desc, 0, sizeof g_desc); g_desc.host_device = &g_dev; g_desc.app_label = "high-binding-test";
