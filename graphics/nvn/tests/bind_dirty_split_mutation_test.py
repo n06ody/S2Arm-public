@@ -31,6 +31,12 @@ mutations = [
     ('推送常量退回重取程序', STATE,
      ('else LIVE(memset(rp_bind_dirty, 1, 5));', 'else LIVE(memset(rp_args_dirty, 1, 5));'),
      'g_resolves == want_resolves'),
+    # 旧行为：把「常量缓冲只换地址」也当成取程序的脏位（rp_draw.c 原先 args_dirty |= rp_args_ubo）。
+    # 默认档 mode 0 期望只取 1 次程序；这个变异会取 3 次。
+    ('只换地址也重取程序（旧行为）', DRAW,
+     ('int args_dirty = rp_args_dirty[0] || rp_args_dirty[1] || rp_args_dirty[2] || rp_args_dirty[3] || rp_args_dirty[4];',
+      'int args_dirty = rp_args_ubo[0] || rp_args_ubo[1] || rp_args_ubo[2] || rp_args_ubo[3] || rp_args_ubo[4];'),
+     'g_resolves == want_resolves'),
 ]
 srcs = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',
         *('graphics/nvn/replay/' + x for x in ('rp_exec.c', 'rp_split.c', 'rp_copy_t2b.c', 'rp_clear_tex.c', 'rp_draw_tex.c', 'rp_state.c', 'rp_draw.c', 'rp_entry.c', 'rp_res.c', 'rp_buf.c', 'rp_pass.c', 'rp_present.c', 'nvn_unimpl.c')),

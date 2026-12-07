@@ -771,6 +771,7 @@ static void compute_ubo_handle_fact_test(void) {
     CHECK(nvn_unimpl_count("shader", "compute_compile_failed") == 0,
           "a rejection that taught a coordinate is a learning step, not an unimplemented compute_compile_failed (count=%llu)", (unsigned long long)nvn_unimpl_count("shader", "compute_compile_failed"));
     CHECK(cs_ubo_fact_in_request("2d", 1), "retry request carries the (cs,40,c6) fact of texture 78");
+    CHECK(rp_ubo_facts_live == 1, "learning a UBO handle coordinate marks UBO content as program identity (rp_ubo_facts_live)");
     // 之后同一份着色器：句柄指向同一张贴图 → 不再编（第一次是学习那一笔留下的旧键，第二次起走快路）
     const int calls = compiler_calls;
     CHECK(rp_shader_resolve_compute(&b) == 0 && b == a && compiler_calls == calls, "same UBO texture reuses the program (calls=%d)", compiler_calls - calls);
@@ -786,8 +787,8 @@ static void compute_ubo_handle_fact_test(void) {
     const int before = compiler_calls; captured[0] = 0; nvn_unimpl_reset();
     CHECK(rp_shader_resolve_compute(&b) == -1 && compiler_calls == before && !captured[0], "unreadable cs handle word reuses the fact-less failure (calls=%d)", compiler_calls - before);
     CHECK(nvn_unimpl_count("shader", "ubo_handle_unreadable") >= 1, "unreadable cs handle word is reported by name, not skipped silently");
-    // 换局清表：同样的输入要重新学（两次编译）
-    rp_shader_reset(); rp_S.ubo[5][3].size = sizeof ubo_mem; ubo_mem[40] = 78; compiler_calls = 0;
+    // 换局清表：同样的输入要重新学（两次编译）；UBO 内容参与程序身份的状态也随局清零
+    rp_shader_reset(); CHECK(rp_ubo_facts_live == 0, "session reset clears rp_ubo_facts_live"); rp_S.ubo[5][3].size = sizeof ubo_mem; ubo_mem[40] = 78; compiler_calls = 0;
     CHECK(rp_shader_resolve_compute(&b) == 0 && b && compiler_calls == 2, "session reset forgets learned cs coordinates (calls=%d)", compiler_calls);
     // 反例：编译器报的不是用户常量缓冲坐标（c2，cbufSlot 2）→ 不学、不重试，照旧 compute_compile_failed
     rp_shader_reset(); fake_cs_ubo_missing = 0; fake_cs_success = 0; compiler_calls = 0; nvn_unimpl_reset(); reject_lines[0] = 0;

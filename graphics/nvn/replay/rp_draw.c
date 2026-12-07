@@ -2666,8 +2666,8 @@ static void rp_draw_body(nvn_gpu_cmd c, const p_draw *dr, const p_draw_idx *di, 
     int args_dirty = rp_args_dirty[0] || rp_args_dirty[1] || rp_args_dirty[2] || rp_args_dirty[3] || rp_args_dirty[4];
     int lib_retry = 0;   // 出库版绑定核对失败只回退现编一次：现编版再失败照旧具名跳过
     const int split_ubo = rp_ubo_dirty_split_on();
-    if (split_ubo && !args_dirty)
-        for (unsigned st = 0; st < RP_PROG_STAGES; ++st) args_dirty |= rp_args_ubo[st];
+    // rp_args_ubo 只表示「常量缓冲只换地址 / 长度」：程序身份只看槽有没有绑（见 rp_state.c / input_sig），
+    // 不需要重取程序；绑定重建由 bind_stage_at 的 patch_ubo 分支负责。有没有绑变了 / 有程序从内容学句柄时 state_apply 已立 rp_args_dirty。
     int vac_done = 0;    // 顶点存储拆分的计算版已派发（出库回退换程序重来时不派发第二次：同一份客体代码，写的是同样的值）
     if (!g_prog || rp_pso_dirty || args_dirty) {
         struct rp_shader_req q; memset(&q, 0, sizeof q); q.prim = prim; q.rt_count = rt->n;

@@ -173,8 +173,12 @@ static int state_apply(struct rp_state *S, struct rp_target *R, int live, uint8_
                     const int bind_only = op == OP_BIND_UBO && !rp_ubo_facts_live && (d->size != 0) == (b->size != 0);   // 常量缓冲只换地址 / 长度、有没有绑不变
                     if (op == OP_BIND_UBO) VERL(ubo[b->stage]); else VERL(ssbo[b->stage]);
                     *d = *b;
-                    if (op == OP_BIND_UBO && b->stage < RP_PROG_STAGES && rp_ubo_dirty_split_on()) LIVE(rp_args_ubo[b->stage] = 1);   // 常量缓冲脏位拆分（S2Arm）：只重发常量缓冲，不动管线
-                    else if (bind_only) LIVE(rp_bind_dirty[b->stage] = 1);
+                    // 常量缓冲脏位拆分（S2Arm）：只换地址 / 长度时只重发常量缓冲，不重取程序——
+                    // input_sig / fill_facts 只按「槽有没有绑」（size != 0）出编译事实，地址与长度不进程序身份。
+                    // 例外是两个都依赖 UBO 内容的地方：rp_ubo_facts_live（有程序从常量缓冲内容里学句柄）时按原路立 ARGS；
+                    // 有没有绑变了（bind_only 为假）同样立 ARGS。这两种情况仍保留 rp_args_ubo，让绑定走 patch 分支。
+                    if (op == OP_BIND_UBO && b->stage < RP_PROG_STAGES && rp_ubo_dirty_split_on()) LIVE(rp_args_ubo[b->stage] = 1);
+                    if (bind_only) { if (!rp_ubo_dirty_split_on()) LIVE(rp_bind_dirty[b->stage] = 1); }
                     else ARGS(b->stage);
                 }
             }

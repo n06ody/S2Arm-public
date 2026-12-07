@@ -5707,11 +5707,11 @@ static void t_tessellation(void) {
       p_bind_buf *ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = NVN_GPU_SH_TCS; ub->index = 0; ub->addr = base + PG; ub->size = 64;
       ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = NVN_GPU_SH_TES; ub->index = 0; ub->addr = base + PG + 64; ub->size = 64;
       p_draw *d = put(&s, OP_DRAW, sizeof *d); d->prim = NVN_DRAW_PRIMITIVE_PATCHES; d->count = 4; d->instances = 1;
-      // 仅改 TCS UBO 必须标脏并触发重新解析与重绑
+      // 仅改 TCS UBO 必须重绑（内容 0x77），但常量缓冲只换地址不影响程序身份：不重取程序
       ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = NVN_GPU_SH_TCS; ub->index = 0; ub->addr = base + PG + 128; ub->size = 64;
       d = put(&s, OP_DRAW, sizeof *d); d->prim = NVN_DRAW_PRIMITIVE_PATCHES; d->count = 4; d->instances = 1;
       end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK); }
-    CHECK(g_gdraws == 2 && g_resolves == 2);
+    CHECK(g_gdraws == 2 && g_resolves == 1);
     CHECK(g_last_da.prim == NVN_DRAW_PRIMITIVE_PATCHES && g_last_pdesc.prim == NVN_DRAW_PRIMITIVE_PATCHES && g_last_pdesc.patch_size == 4);
     CHECK(g_last_pdesc.st[NVN_GPU_SH_TCS].sh == &g_fsh[NVN_GPU_SH_TCS] && g_last_pdesc.st[NVN_GPU_SH_TES].sh == &g_fsh[NVN_GPU_SH_TES]);
     CHECK(g_bind_calls[NVN_GPU_SH_TCS] == 2 && g_bind_calls[NVN_GPU_SH_TES] == 1);
@@ -5855,6 +5855,18 @@ static __attribute__((unused)) void t_bind_dirty_split(int mode) {   // 只在 -
     CHECK(g_resolves == want_resolves);
     CHECK(nlog == 3 && got[0] == 0x11 && got[1] == 0x22 && got[2] == 0x33);
     g_snap_prog = NULL; pass_fresh();
+}
+// 默认档（nvk_ubo_dirty_split=1）：只换常量缓冲地址 / 长度时程序身份不变（input_sig / fill_facts 只看 size != 0），
+// 不该重取程序；有没有绑变了、或有程序从 UBO 内容学句柄（rp_ubo_facts_live）时必须重取。
+// 复用 t_bind_dirty_split 的三组手算场景（0 = 只换地址、1 = 内容学句柄、2 = 解绑再绑），只把开关拨到 1。
+static void t_ubo_split_no_resolve(void) {
+    const int f0 = g_ubo_split_flag;
+    g_ubo_split_flag = 1;
+    t_bind_dirty_split(0);   // 只换地址：resolves 1，且三笔各自暂存 11/22/33
+    t_bind_dirty_split(1);   // rp_ubo_facts_live：换地址照旧重取 3
+    t_bind_dirty_split(2);   // 有没有绑变了：解绑 / 重绑各取一次，共 3
+    g_ubo_split_flag = f0;
+    rp_state_reset();        // 开关缓存重新读（后续用例按缺省档）
 }
 // 热覆写 UBO 页预测表（g_ubf_hot，4 KiB 页粒度，开关 nvk_ub_opt）：
 // 同一 4 KiB 页连续被 OP_UPDATE_UB 撞车代拷 2 次后，后续绘制绕过异步 OP_FILL 直接就地拷（不再产生无效 OP_FILL 与代拷/等待），
@@ -11981,6 +11993,9 @@ int main(int argc, char **argv) {
     t_jump_call(); t_call_reused();
     t_bad_record();
     t_dirty_bits();
+#ifdef S2A_TEST_TREG_SCRUB
+    t_ubo_split_no_resolve();   // 默认档：只换 UBO 地址不重取程序；presence / 内容学句柄时必重取
+#endif
     t_deferred_bind();
     t_program_stages();
     t_program_bind_stages();
