@@ -70,7 +70,8 @@ uint64_t rp_frame(void){return 1;}
 int rp_depth_zero(void){return 0;}int rp_origin_lower_left(void){return 1;}
 static uint64_t serial=1;
 static uint64_t mirror_ubo_binds;
-void rp_perf_add(int i,uint64_t n){if(i==RP_PERF_UBO_MIRROR_N)mirror_ubo_binds+=n;}uint64_t rp_seg_serial(void){return serial;}
+int rp_perf_active = 1;   // 宿主替身：打开 rp_perf_add 的内联门
+void rp_perf_add_slow(int i,uint64_t n){if(i==RP_PERF_UBO_MIRROR_N)mirror_ubo_binds+=n;}uint64_t rp_seg_serial(void){return serial;}
 uint64_t rp_sub_serial(void){return serial;}uint64_t rp_sub_fence(void){return serial;}
 int rp_fence_done(uint64_t f){return f<=nvn_gpu_fence_done();}
 static nvn_gpu_cmd active;

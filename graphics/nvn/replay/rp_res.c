@@ -2871,8 +2871,14 @@ void rp_test_scalar_lookup(int sampler);
 static int view_memo_on(void) { static int v = -1; static unsigned k; if (v < 0 || !(++k & 1023)) v = nvn_plat_flag("nvk_view_memo", NVK_VIEW_MEMO_DEFAULT) != 0; return v; }
 enum { VM_N = 1024 };
 struct vm_ent { int id; int slot; uint8_t dtt, dcls, ok, cpu, probed, nar, ru; uint64_t stamp, dnow, dmap, seg; nvn_gpu_view view; uint64_t serial, uid; uint32_t rid, rser, ruid, rall; };   // probed：在出库绑定核对（g_decl_probe）里取到的，目标与数值类型都核过
-static _Thread_local struct vm_ent g_vm[VM_N];
-static _Thread_local uint64_t g_vm_stamp, g_vm_key[4];
+// 一张 TLS 表：备忘项、纪元戳、四个代号、沿用跟踪窗口收在一起。热函数入口取一次 &g_vmemo，
+// 不再为每个变量各走一次 TLS 描述符（NDK arm64 每次 TLS 访问都是一次 tlsdesc）。
+struct rp_vt_state { int on, bad, cpu, n, lbusy; int slot[64]; uint64_t dnow, dmap, seg, lser; };
+struct rp_view_memo { struct vm_ent e[VM_N]; uint64_t stamp, key[4]; struct rp_vt_state vt; };
+static _Thread_local struct rp_view_memo g_vmemo;
+#define g_vm (g_vmemo.e)
+#define g_vm_stamp (g_vmemo.stamp)
+#define g_vm_key (g_vmemo.key)
 static _Atomic uint64_t g_vm_hit, g_vm_miss, g_vm_why[4], g_vm_nopin, g_vm_way2;   // g_vm_way2：两路时命中落在第二格的次数
 // 命中路上的三个计数（取视图命中、窄作废命中、落在第二格）：回放主线程（rp_hot_own，开关 nvk_hot_cheap）记在只有它写的那份里，
 //   不做原子加（鸿蒙剖析：这三个原子加约占回放线程 1.9%）；读数时两份相加。别的线程照旧原子加。
@@ -2899,12 +2905,13 @@ static int vr_fresh(const struct vm_ent *e) {
 }
 static int vr_live(const struct vm_ent *e) { return e->ruid == __atomic_load_n(&g_rev_uid[e->uid & (REV_N - 1)], __ATOMIC_SEQ_CST); }
 static uint64_t vm_stamp_now(void) {
+    struct rp_view_memo *M = &g_vmemo;
     if (!__atomic_load_n(&g_pin_depth, __ATOMIC_ACQUIRE)) return 0;
     const uint64_t k[4] = {__atomic_load_n(&g_treg_gen, __ATOMIC_ACQUIRE), __atomic_load_n(&g_ser_gen, __ATOMIC_ACQUIRE),
                            __atomic_load_n(&g_memo_gen, __ATOMIC_ACQUIRE), 0};
-    if (memcmp(k, g_vm_key, sizeof k)) { for (int i = 0; i < 4; i++) if (k[i] != g_vm_key[i]) atomic_fetch_add_explicit(&g_vm_why[i], 1, memory_order_relaxed);
-        memcpy(g_vm_key, k, sizeof k); g_vm_stamp++; }
-    return g_vm_stamp + 1;   // 0 留给「不可用」
+    if (memcmp(k, M->key, sizeof k)) { for (int i = 0; i < 4; i++) if (k[i] != M->key[i]) atomic_fetch_add_explicit(&g_vm_why[i], 1, memory_order_relaxed);
+        memcpy(M->key, k, sizeof k); M->stamp++; }
+    return M->stamp + 1;   // 0 留给「不可用」
 }
 static nvn_gpu_view view_by_id_decl_raw(int id, uint8_t dtt, uint8_t dcls, int elem, nvn_gpu_cmd c, tex_t *t_out);
 // 一笔里取视图 / 采样器能不能整段沿用上一笔（nvk_draw_same）：跟踪窗口里只要有一次取法不归备忘管，就不沿用；归备忘管的，沿用的前提就是备忘的前提
@@ -2912,7 +2919,7 @@ static nvn_gpu_view view_by_id_decl_raw(int id, uint8_t dtt, uint8_t dcls, int e
 // 弱链接[replay]：nvn_dirty_log_serial
 uint64_t nvn_dirty_log_serial(int *settled) __attribute__((weak));
 static uint64_t vt_lser(int *settled) { *settled = 1; return nvn_dirty_log_serial ? nvn_dirty_log_serial(settled) : 0; }   // 缺页时先追加日志、后推代际：只比写代号会在空窗里说「没变」
-static _Thread_local struct { int on, bad, cpu, n, lbusy; int slot[64]; uint64_t dnow, dmap, seg, lser; } g_vt;
+#define g_vt (g_vmemo.vt)
 void rp_view_track_begin(void) { g_vt.on = 1; g_vt.bad = g_vt.cpu = g_vt.n = 0; { int st; g_vt.lser = vt_lser(&st); g_vt.lbusy = !st; } g_vt.dnow = nvn_dirty_now(); g_vt.dmap = nvn_dirty_mapping_generation(); g_vt.seg = rp_seg_serial(); }
 static void vt_view(int slot, int cpu) { if (!g_vt.on) return; g_vt.cpu |= cpu; if (slot < 0) return; if (g_vt.n == 64) { g_vt.bad = 1; return; } g_vt.slot[g_vt.n++] = slot; }
 static void vt_bad(void) { if (g_vt.on) g_vt.bad = 1; }
@@ -2934,12 +2941,13 @@ nvn_gpu_view rp_view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem, nvn
 #ifdef S2A_TEST_TREG_SCRUB
     rp_test_scalar_lookup(0);
 #endif
+    struct rp_view_memo *M = &g_vmemo;   // 一张 TLS 表：下面不再逐变量走 TLS 描述符
     if (elem || t_out || !c || id < 0 || !view_memo_on() || rp_rs_on()) { vt_bad(); return view_by_id_decl_raw(id, dtt, dcls, elem, c, t_out); }
     const int nr = view_reuse_mode();
     const uint64_t st = nr && __atomic_load_n(&g_pin_depth, __ATOMIC_ACQUIRE) ? 1 : vm_stamp_now();
     if (!st) { vt_bad(); atomic_fetch_add_explicit(&g_vm_nopin, 1, memory_order_relaxed); return view_by_id_decl_raw(id, dtt, dcls, elem, c, t_out); }
     const uint32_t vh = ((uint32_t)id * 2654435761u ^ (uint32_t)dtt << 3 ^ dcls) % VM_N; const int ways = view_memo_ways();
-    struct vm_ent *e = &g_vm[vh], *e2 = ways == 2 ? &g_vm[vh ^ 1u] : NULL;
+    struct vm_ent *e = &M->e[vh], *e2 = ways == 2 ? &M->e[vh ^ 1u] : NULL;
 #define VM_KEY(x) ((x)->ok && (x)->id == id && (x)->dtt == dtt && (x)->dcls == dcls)
     if (e2 && !VM_KEY(e) && VM_KEY(e2)) { struct vm_ent *t = e; e = e2; e2 = t; }   // 键在第二格：拿它来核，另一格作伙伴
     // 出库绑定核对中（g_decl_probe）只认核对时记下的项：没核对过的项可能是声明桥接不了的零贴图、或数值类型不符的视图，
@@ -2953,7 +2961,7 @@ nvn_gpu_view rp_view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem, nvn
         int live = 1;
         if (e->slot >= 0) {
             __atomic_store_n(&g_vf_seen[e->slot], __atomic_load_n(&g_pin_token, __ATOMIC_RELAXED), __ATOMIC_SEQ_CST);
-            live = nr ? vr_live(e) : __atomic_load_n(&g_memo_gen, __ATOMIC_SEQ_CST) == g_vm_key[2];
+            live = nr ? vr_live(e) : __atomic_load_n(&g_memo_gen, __ATOMIC_SEQ_CST) == M->key[2];
         }
         if (live && nr == 2) {
             atomic_fetch_add_explicit(&g_vr_chk, 1, memory_order_relaxed);
@@ -2966,7 +2974,7 @@ nvn_gpu_view rp_view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem, nvn
             return raw;
         }
         if (live) { vt_view(e->slot, e->cpu); const int own_ = rp_hot_own(); VM_CNT(g_vm_hit, g_vm_hit_own); if (nr) VM_CNT(g_vr_hit, g_vr_hit_own);
-                    if (e2) { e->ru = 1; e2->ru = 0; if (e != &g_vm[vh]) VM_CNT(g_vm_way2, g_vm_way2_own); }
+                    if (e2) { e->ru = 1; e2->ru = 0; if (e != &M->e[vh]) VM_CNT(g_vm_way2, g_vm_way2_own); }
                     return e->view; }
     }
     if (e2 && !VM_KEY(e)) e = !e->ok ? e : !e2->ok ? e2 : e->ru ? e2 : e;   // 没命中、键也不在：占空格，否则换掉最近没用过的那格
@@ -2985,7 +2993,7 @@ nvn_gpu_view rp_view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem, nvn
             if (x) { e->serial = g_treg[id].t.serial; e->uid = x->uid; e->rall = g_rev_all; e->rid = g_rev_id[(uint32_t)id & (REV_N - 1)]; e->rser = g_rev_ser[e->serial & (REV_N - 1)]; e->ruid = g_rev_uid[e->uid & (REV_N - 1)]; e->nar = 1; }
         }
         pthread_mutex_unlock(&g_rmu);
-        if (e2) { struct vm_ent *pa = &g_vm[(uint32_t)(e - g_vm) ^ 1u]; e->ru = 1; pa->ru = 0; }
+        if (e2) { struct vm_ent *pa = &M->e[(uint32_t)(e - M->e) ^ 1u]; e->ru = 1; pa->ru = 0; }
         e->id = id; e->dtt = dtt; e->dcls = dcls; e->stamp = st0; e->view = out; e->slot = g_vm_slot; e->cpu = (uint8_t)g_res_cpu; e->probed = (uint8_t)(g_decl_probe != 0); e->dnow = dn; e->dmap = dm; e->seg = sg; e->ok = 1;
         // 取之前读的写代号：取的过程中游戏又写了，下次比对不等，自然重取（宁可多取不能少查）
     }

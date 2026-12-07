@@ -37,7 +37,8 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateImageView(VkDevice device, const V
     return __real_vkCreateImageView(device, info, allocator, out);
 }
 
-void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
+int rp_perf_active = 1;   // 宿主替身：打开 rp_perf_add 的内联门
+void rp_perf_add_slow(int index, uint64_t value) { (void)index; (void)value; }
 uint64_t rp_seg_serial(void) { return 1; }
 uint64_t rp_sub_serial(void) { return 1; }
 uint64_t rp_sub_fence(void) { return fence_signal + 1; }

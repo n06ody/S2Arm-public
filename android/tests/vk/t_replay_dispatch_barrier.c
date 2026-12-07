@@ -61,7 +61,8 @@ uint64_t nvn_ga2ca(uint64_t a){return a;}
 int nvn_dpool_base(const void *p,int t){(void)p;(void)t;return 0;}
 const prog_t *nvn_prog_snap_get(uint64_t s,uint8_t k[6][8],uint8_t *o,uint8_t t[6]){(void)s;(void)k;(void)o;(void)t;return NULL;}
 int rp_depth_zero(void){return 0;}int rp_origin_lower_left(void){return 1;}
-void rp_perf_add(int i,uint64_t n){(void)i;(void)n;}uint64_t rp_seg_serial(void){return 1;}
+int rp_perf_active = 1;   // 宿主替身：打开 rp_perf_add 的内联门
+void rp_perf_add_slow(int i,uint64_t n){(void)i;(void)n;}uint64_t rp_seg_serial(void){return 1;}
 uint64_t rp_sub_serial(void){return 1;}uint64_t rp_sub_fence(void){return 1;}
 int rp_fence_done(uint64_t f){(void)f;return 1;}
 static nvn_gpu_cmd active;

@@ -1,6 +1,7 @@
 // 回放主循环与提交（对齐 nvn_mtl.m：nvn_be_exec @14491、nvn_be_sub_begin @1171、nvn_be_sub_commit @2210、nvn_xqueue.inc xq_piece @106）。
 // 一次游戏提交 = 一段后端命令 = 一个栅栏值；绘制攒在段里，不逐笔提交，CPU 不等完成。
 // 「GPU 完成后才可见」的 CPU 副作用（事件值、计数器）挂在本段的完成回调里做。
+#define RP_PERF_NO_INLINE   // 本文件留一个外部 rp_perf_add 符号给不内联的宿主替身；热路径调用走头文件内联
 #include "rp_exec.h"
 #include "rp_res.h"
 #include "rp_state.h"
@@ -158,7 +159,10 @@ static void fr_perf_project(int i, uint64_t v) {
 // 弱链接[replay]：s2a_trace_count
 void nvn_vk_frame_log_fence_wait(uint64_t wait_ns) __attribute__((weak));
 static void fl_fence(uint64_t ns) { if (nvn_vk_frame_log_fence_wait) nvn_vk_frame_log_fence_wait(ns); }
-void rp_perf_add(int i, uint64_t v) { pf_add(i, v); fr_perf_project(i, v); }   // 5 秒窗口 + 帧级分项（后者只在 nvk_hitch_log 打开时记）
+int rp_perf_active;       // 诊断全关时热路径只做一次 relaxed 读 + 分支；宿主用例在构造里置 1，会话重开只开不关
+int rp_perf_replay;       // 帧回放正在读分时账
+void rp_perf_add_slow(int i, uint64_t v) { pf_add(i, v); fr_perf_project(i, v); }   // 5 秒窗口 + 帧级分项（后者只在 nvk_hitch_log 打开时记）
+void rp_perf_add(int i, uint64_t v) { if (__atomic_load_n(&rp_perf_active, __ATOMIC_RELAXED)) rp_perf_add_slow(i, v); }   // 外部调用方（不内联的宿主替身）
 // GPU 忙时估算：每段完成时按完成顺序累计「显卡真正在跑」的区间（判 GPU 到底忙多久、是不是墙）。
 // busy += done_i - max(commit_i, done_{i-1})（第一段：done_0 - commit_0）。commit 在提交前取，done 在完成回调里取；
 // 完成回调线程与提交线程都碰 g_busy_last_done，用一把锁串起来（每段一次，量级可忽略）。
@@ -618,7 +622,11 @@ int rp_cold_submit_scope(nvn_gpu_cmd cmd, nvn_gpu_cmd *pre) {
     return 1;
 }
 
+static void perf_flags_refresh(void) {   // 诊断开关只在会话开头读一次；帧回放另在入口强制打开
+    __atomic_store_n(&rp_perf_active, __atomic_load_n(&rp_perf_active, __ATOMIC_RELAXED) || nvn_plat_flag("nvk_diag", 0) != 0 || nvn_plat_flag("nvk_hitch_log", 0) != 0 || rp_perf_replay, __ATOMIC_RELAXED);
+}
 void rp_exec_reset(void) {   // 会话收尾：遮挡计数与条件渲染的账清掉
+    perf_flags_refresh();
     __atomic_store_n(&g_bad_readback_fence, 0, __ATOMIC_RELEASE);
     g_occ_used = g_occ_counting = g_occ_seg = g_occ_pass = 0; g_occ_cur = -1; g_occ_next = 0; g_occ_acc = 0;
     g_rc_skip = g_rc_active = 0; g_rc_npend = g_rc_nsub = 0; if (g_rc_occ) memset(g_rc_occ, 0, (size_t)g_rc_ocap * 8); g_rc_on = 0;
@@ -628,6 +636,8 @@ extern int rp_split_pass_draws;   // 下面 pass_split 一节
 static int g_split_pass_thr;       // 开关 nvk_split_pass：开提交时读一次（每笔绘制都要看，见 rp_pass_flags_refresh）
 void nvn_be_sub_begin(void) {
     struct rp_rec *const R = rp_rec_cur;
+    static int perf_init;
+    if (!perf_init) { perf_init = 1; perf_flags_refresh(); }   // 第一次提交前把诊断门定下来（诊断包第一局也记）
     g_sub_begin_ns = now_ns();
     rp_tex_hold_begin();   // 同下一行：别的线程销毁贴图 / 池不当场放后端贴图（rp_res.c tex_handle_release）
     rp_buf_hold_begin();   // 回放窗口开：到 nvn_be_sub_commit 收尾之前，别的线程销毁池不当场放镜像缓冲（rp_buf.c）
@@ -1306,16 +1316,15 @@ int rp_hitch_line(char *b, size_t n, uint64_t gap_ns, uint64_t exec_ns, uint64_t
 // 出错：没有失败路径；坏记录与深度超限按未接登记后照常结束本列表（不返回假成功）。
 // #658：仅保存正式解码后的第一条及标量元数据，不读取 GPU 参数/count 内容。
 struct rp_count_group { p_draw dr; p_draw_idx di; const void *rec; uint32_t n; int indexed; uint64_t stride; };
-static void count_flush(struct rp_count_group *g, int tm) {
-    struct rp_rec *const R = rp_rec_cur;
+// 攒批只在当前 exec_list 同步执行，沿用它已取出的录制上下文。
+static void count_flush(struct rp_rec *R, struct rp_count_group *g, int tm) {
     if (!g->n) return;
     uint64_t t = tm ? now_ns() : 0;
     rp_draw_count_batch(g_cmd, g->indexed ? NULL : &g->dr, g->indexed ? &g->di : NULL, g->rec, g->n, g->stride);
     if (tm) pf_add(RP_PERF_EXEC_DRAW_NS, now_ns() - t);
     g->n = 0;
 }
-static void count_feed(struct rp_count_group *g, const p_draw *dr, const p_draw_idx *di, const void *rec, int tm) {
-    struct rp_rec *const R = rp_rec_cur;
+static void count_feed(struct rp_rec *R, struct rp_count_group *g, const p_draw *dr, const p_draw_idx *di, const void *rec, int tm) {
     (void)tm;
     int ix = di != NULL;
     uint64_t cnt = ix ? di->mdi_cnt : dr->mdi_cnt, ind = ix ? di->ind : dr->ind;
@@ -1328,8 +1337,8 @@ static void count_feed(struct rp_count_group *g, const p_draw *dr, const p_draw_
     if (same && g->n == 1) { if (ind <= first) same = 0; else stride = ind - first; }
     if (same && (stride < (ix ? 20u : 16u) || (stride & 3) || stride > UINT32_MAX)) same = 0;
     if (same && ((uint64_t)g->n > (UINT64_MAX - first) / stride || ind != first + g->n * stride)) same = 0;
-    if (same) { g->n++; g->stride = stride; if (g->n == 1024) count_flush(g, 0); return; }
-    count_flush(g, 0);   // 调用处 t_cmd 已覆盖本次绘制，避免重复计时。
+    if (same) { g->n++; g->stride = stride; if (g->n == 1024) count_flush(R, g, 0); return; }
+    count_flush(R, g, 0);   // 调用处 t_cmd 已覆盖本次绘制，避免重复计时。
     if (!cnt || seq != 0) { rp_draw(g_cmd, dr, di, rec); return; }
     g->indexed = ix; g->rec = rec; g->n = 1; g->stride = ix ? 20 : 16;
     if (ix) g->di = *di; else g->dr = *dr;
@@ -1387,13 +1396,13 @@ static uint64_t exec_list(const uint8_t *p) {
         replay_safepoint();   // 一次提交可连续回放数秒：让平台的停世界事务在命令之间越过本线程（nvn_plat.h）
         op_hdr h; memcpy(&h, p, sizeof h);
         if (rec_bad(h)) {
-            count_flush(&count_group, tm);
+            count_flush(R, &count_group, tm);
             if (rp_tex_clear_active) rp_pass_land_tex_clear(g_cmd, RP_TF_FALL_BOUNDARY);
             nvn_unimpl("rec", "bad_record", p);
             break;   // 按这条列表的 END 处理：走下面唯一的出口
         }
         g_exec_at = p;   // 下面刷出攒批绘制时往后看遮挡计数从这里起（rp_occl_live）
-        if ((h.op != OP_DRAW && h.op != OP_DRAW_IDX && h.op != OP_JUMP) || g_rc_skip) count_flush(&count_group, tm);
+        if ((h.op != OP_DRAW && h.op != OP_DRAW_IDX && h.op != OP_JUMP) || g_rc_skip) count_flush(R, &count_group, tm);
         else if (h.op != OP_JUMP && !count_group.n && !g_rc_skip) sub_split_pass();
         if (rp_tex_clear_active && !tex_clear_can_cross(h.op)) {
             enum rp_tex_fold_result reason = RP_TF_FALL_BOUNDARY;
@@ -1443,14 +1452,14 @@ static uint64_t exec_list(const uint8_t *p) {
                 if (!count_group.n) { const uint64_t ps0 = tm ? now_ns() : 0; pass_split(); if (tm) pf_add(RP_PERF_PSPLIT_NS, now_ns() - ps0); }
                 p_draw t; const p_draw *dr = draw_rec(a, h.size, &t);
                 if (rp_tex_clear_active && (dr->ind || dr->tfc)) rp_pass_land_tex_clear(g_cmd, RP_TF_FALL_READ);
-                rp_draw_stream = p; count_feed(&count_group, dr, NULL, p, tm); rp_draw_stream = NULL;
+                rp_draw_stream = p; count_feed(R, &count_group, dr, NULL, p, tm); rp_draw_stream = NULL;
                 break; }
             case OP_DRAW_IDX: {
                 if (g_rc_skip) break;
                 if (!count_group.n) { const uint64_t ps0 = tm ? now_ns() : 0; pass_split(); if (tm) pf_add(RP_PERF_PSPLIT_NS, now_ns() - ps0); }
                 p_draw_idx t; const p_draw_idx *di = draw_idx_rec(a, h.size, &t);
                 if (rp_tex_clear_active && di->ind) rp_pass_land_tex_clear(g_cmd, RP_TF_FALL_READ);
-                rp_draw_stream = p; count_feed(&count_group, NULL, di, p, tm); rp_draw_stream = NULL;
+                rp_draw_stream = p; count_feed(R, &count_group, NULL, di, p, tm); rp_draw_stream = NULL;
                 break; }
             case OP_MULTI_DRAW: { if (g_rc_skip) break; if (!count_group.n) pass_split(); p_multi_draw m; if (h.size - 8 < sizeof m) { nvn_unimpl("rec", "multi_draw_short", p); break; } memcpy(&m, a, sizeof m); rp_multi_draw(g_cmd, &m, p); break; }
             case OP_SET_RT: { p_set_rt t; rp_pass_set_rt(g_cmd, set_rt_rec(a, h.size, &t)); sub_split(); break; }

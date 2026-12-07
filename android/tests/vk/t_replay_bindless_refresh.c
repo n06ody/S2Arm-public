@@ -30,7 +30,8 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (upload_recovery && !strcmp(name, "nvk_tex_byte_equal")) return 1;
     return backend_fixture_flag(name, dflt);
 }
-void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
+int rp_perf_active = 1;   // 宿主替身：打开 rp_perf_add 的内联门
+void rp_perf_add_slow(int index, uint64_t value) { (void)index; (void)value; }
 uint64_t rp_frame(void) { return segment; }
 uint64_t rp_seg_serial(void) { return segment; }
 uint64_t rp_sub_serial(void) { return segment; }

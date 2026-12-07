@@ -65,7 +65,7 @@ mutations = [
     # 前光栅阶段写存储的先后（rp_pass.c rp_pass_sb_hit / rp_draw.c pass_store_order，t_vtx_store_war）
     ('前光栅写同址也不拆', DRAW, [('    if (hit) rp_pass_order_split(c);', '')],
      't_vtx_store_war RAWA：通道 1（期望 2）'),
-    ('进了通道不记账', DRAW, [('    pass_store_note();\n', '')],
+    ('进了通道不记账', DRAW, [('    pass_store_note(R);\n', '')],
      't_vtx_store_war RAWA：通道 1（期望 2）'),
     ('拆了不补顺序屏障', PASS, [('    P.barrier_bits |= NVN_BARRIER_ORDER_PRIMITIVES_BIT;   // 下一个通道开头交后端', '    // 下一个通道开头交后端')],
      't_vtx_store_war RAWA：顺序屏障位'),

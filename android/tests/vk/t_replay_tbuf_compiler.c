@@ -38,7 +38,8 @@ const prog_t *nvn_prog_snap_get(uint64_t serial, uint8_t keys[6][8], uint8_t *ok
 }
 int rp_depth_zero(void) { return 0; }
 int rp_origin_lower_left(void) { return 0; }
-void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
+int rp_perf_active = 1;   // 宿主替身：打开 rp_perf_add 的内联门
+void rp_perf_add_slow(int index, uint64_t value) { (void)index; (void)value; }
 uint64_t rp_frame(void) { return 1; } // 夹具只绘制一帧。
 uint64_t rp_seg_serial(void) { return 1; }
 uint64_t rp_sub_serial(void) { return 1; }

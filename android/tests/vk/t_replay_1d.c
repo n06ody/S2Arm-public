@@ -21,7 +21,8 @@ void __wrap_nvn_gpu_pass_begin(nvn_gpu_cmd cmd, const nvn_gpu_pass_desc *pass) {
     observed_layers = pass->layers;
     __real_nvn_gpu_pass_begin(cmd, pass);
 }
-void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
+int rp_perf_active = 1;   // 宿主替身：打开 rp_perf_add 的内联门
+void rp_perf_add_slow(int index, uint64_t value) { (void)index; (void)value; }
 uint64_t rp_seg_serial(void) { return 1; }
 uint64_t rp_sub_serial(void) { return 1; }
 // Every recorded command is submitted once with the next value in rp_side_commit.

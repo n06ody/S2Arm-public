@@ -19,7 +19,8 @@ void dm_guest_write_prep_register(void (*fn)(void *, size_t)) { prepare_write = 
 
 int rp_tm_on;
 static nvn_gpu_cmd active;
-void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
+int rp_perf_active = 1;   // 宿主替身：打开 rp_perf_add 的内联门
+void rp_perf_add_slow(int index, uint64_t value) { (void)index; (void)value; }
 uint64_t rp_seg_serial(void) { return 1; }
 uint64_t rp_sub_serial(void) { return 1; }
 uint64_t rp_frame(void) { return 0; }   // rp_entry.c 的当前帧号（rp_res.c 贴图 GPU 落回记帧）；本夹具不链 rp_entry.c

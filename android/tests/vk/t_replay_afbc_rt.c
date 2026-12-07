@@ -33,7 +33,8 @@ int rp_post_gpu_write(uint64_t addr, uint64_t size) { (void)addr; (void)size; CH
 void rp_occl_draw(nvn_gpu_cmd c) { (void)c; }
 static nvn_gpu_cmd active;
 static uint64_t fence_signal;
-void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
+int rp_perf_active = 1;   // 宿主替身：打开 rp_perf_add 的内联门
+void rp_perf_add_slow(int index, uint64_t value) { (void)index; (void)value; }
 uint64_t rp_seg_serial(void) { return fence_signal + 1; }
 uint64_t rp_sub_serial(void) { return fence_signal + 1; }
 // Every recorded command is submitted once with the next value in rp_side_commit.

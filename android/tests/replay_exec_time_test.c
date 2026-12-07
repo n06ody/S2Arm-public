@@ -206,6 +206,7 @@ static void check_attr(const char *tag, const uint64_t fr[RP_FR_N]) {
 }
 
 int main(int argc, char **argv) {
+    rp_perf_active = 1;   // 用例直接读分时账：打开 rp_perf_add 的内联门
     g_tm = argc > 1 && !strcmp(argv[1], "tm");   // 第二遍运行：打开逐命令计时（第一次回放时生效）
 
     // ① 三层 OP_CALL 嵌套：每层先干 1 毫秒自己的活，再调下一层。

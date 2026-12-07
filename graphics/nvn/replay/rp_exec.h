@@ -216,7 +216,18 @@ enum { RP_PERF_SUBMIT_NS, RP_PERF_COMMIT_NS, RP_PERF_SUBS, RP_PERF_WAIT_NS, RP_P
        RP_PERF_P_DSNONE, RP_PERF_P_DSNONE_KB,   // 深度按需（nvk_ds_none）：没挂深度模板附件的通道数 / 因此省掉的载入 + 保存千字节（按深度图那一级的像素数 × 每像素字节，rp_pass.c）
        RP_PERF_D_TOTAL, RP_PERF_PSPLIT_NS,   // 一笔绘制 rp_draw 进门到出门的墙钟（九步之外还有多少）；绘制命令前 pass_split 的耗时（帧回放分项拆「绘制类命令」用，开 nvk_tm_full / nvk_exec_tm）
        RP_PERF_N };   // P_CONT：同目标续接命中的 SET_RT 次数；P_CLEARONLY：一笔绘制都没有的通道数；P_PARK：记进挂起表的待折清除条数；BIND_FAST：整组绑定直接沿用没重建；TEX_EPOCH：贴图内容检查按纪元跳过的次数；PC_HIT/MISS：后端开通道缓存命中 / 新建   /* FX_*：做完时要写回游戏内存的提交数，和各类回写的个数（事件 / 计数器报告 / 遮挡事件 / 显卡写缓冲） */   // TEX_UP_*：贴图整张上传的次数与千字节；BUF_SYNC_KB：池镜像同步的千字节   // P_*：通道的构成（见 rp_pass.c rp_pass_end）   // D_*：一笔绘制里各步（见 rp_draw.c）
-void rp_perf_add(int i, uint64_t v);
+// 分时计数总闸（#2678 的跨文件调用外提）：诊断全关时 rp_perf_add 只剩一次 relaxed 读 + 分支，
+// 不再为每笔绘制的十几万次计数做跨翻译单元调用；nvk_diag / nvk_hitch_log / 帧回放任一开着才置 1。
+extern int rp_perf_active;      // 只读；会话重开时由 rp_exec_reset 计算，帧回放入口强制打开
+extern int rp_perf_replay;      // 帧回放正在读分时账：计数器门必须开
+void rp_perf_add_slow(int i, uint64_t v);
+#ifndef RP_PERF_NO_INLINE
+static inline void rp_perf_add(int i, uint64_t v) {
+    if (__builtin_expect(__atomic_load_n(&rp_perf_active, __ATOMIC_RELAXED), 0)) rp_perf_add_slow(i, v);
+}
+#else
+void rp_perf_add(int i, uint64_t v);   // rp_exec.c：给不内联的外部调用方（宿主替身）留的同一个符号
+#endif
 // 分时读数抽样（#1103）：一笔绘制取 10 次时钟 + 9 次原子加、一次贴图解析取 3 次、一个通道取 5 次，世界稳态每帧合计约 2.2 万次取时钟，占回放线程约 3%。
 // 改成每 rp_tm_stride() 帧只完整计 1 帧（缺省 32）：采样帧里逐步计时照旧，其余帧一次时钟都不取；纯计数的项不动、每帧都记。
 // 「分时」里这几项按采样帧数（RP_PERF_TM_FRAMES）求每帧值，读数行的格式和含义不变。

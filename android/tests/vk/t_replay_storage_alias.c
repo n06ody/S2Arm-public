@@ -11,7 +11,8 @@ void nvn_be_tex_cpu_inferred(const tex_t *t);
 int rp_tm_on;
 static nvn_gpu_cmd active;
 static uint64_t fixture_fence_value;
-void rp_perf_add(int i, uint64_t n) { (void)i; (void)n; }
+int rp_perf_active = 1;   // 宿主替身：打开 rp_perf_add 的内联门
+void rp_perf_add_slow(int i, uint64_t n) { (void)i; (void)n; }
 uint64_t rp_sub_serial(void) { return fixture_fence_value + 1; }
 uint64_t rp_seg_serial(void) { return fixture_fence_value + 1; }
 uint64_t rp_frame(void) { return 0; }   // rp_entry.c 的当前帧号（rp_res.c 贴图 GPU 落回记帧）；本夹具不链 rp_entry.c

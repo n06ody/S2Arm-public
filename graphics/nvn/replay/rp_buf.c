@@ -185,7 +185,24 @@ static void shadow_free(struct shadow *s, int defer) { act_del(s); if (s->ngw) _
 static uint64_t g_buf_ep = 1;   // 解析结果的代号（rp_buf_epoch）：同一段地址解析出的 (缓冲, 偏移, 要不要同步) 可能变了就加一；改的人持 g_bmu
 static void ep_bump(void) { __atomic_add_fetch(&g_buf_ep, 1, __ATOMIC_RELEASE); }
 uint64_t rp_buf_epoch(void) { return __atomic_load_n(&g_buf_ep, __ATOMIC_ACQUIRE); }
-static _Thread_local uint64_t g_tl_sync, g_tl_sync_at, g_tl_logev, g_tl_rebuild, g_tl_evin, g_tl_ev_a, g_tl_ev_b, g_tl_cur0, g_tl_cur1, g_tl_prev_ser, g_tl_prev_gap, g_tl_ev_ser; static _Thread_local int g_tl_sync_how;   // g_tl_ev_ser：这一轮读到事件的那几次读，读的时候日志序号最大是多少
+// 本线程的脏页日志读数：收在同一张 TLS 表里，热函数入口取一次 &g_btls，不再每个变量各走一次 TLS 描述符。
+static _Thread_local struct rp_buf_tls {
+    uint64_t sync, sync_at, logev, rebuild, evin, ev_a, ev_b, cur0, cur1, prev_ser, prev_gap, ev_ser;
+    int sync_how;
+} g_btls;
+#define g_tl_sync (g_btls.sync)
+#define g_tl_sync_at (g_btls.sync_at)
+#define g_tl_logev (g_btls.logev)
+#define g_tl_rebuild (g_btls.rebuild)
+#define g_tl_evin (g_btls.evin)
+#define g_tl_ev_a (g_btls.ev_a)
+#define g_tl_ev_b (g_btls.ev_b)
+#define g_tl_cur0 (g_btls.cur0)
+#define g_tl_cur1 (g_btls.cur1)
+#define g_tl_prev_ser (g_btls.prev_ser)
+#define g_tl_prev_gap (g_btls.prev_gap)
+#define g_tl_ev_ser (g_btls.ev_ser)
+#define g_tl_sync_how (g_btls.sync_how)   // g_tl_ev_ser：这一轮读到事件的那几次读，读的时候日志序号最大是多少
 static uint64_t g_rdk;   // 读数：镜像日志被读的总次数（持 g_bmu 加）
 uint64_t nvn_dirty_log_serial(int *settled) __attribute__((weak));   // + 本线程从脏页日志读到的事件数 / 日志读失败重建次数   // 本线程真同步的次数 / 最近一次的游戏地址（比对档只认本线程：别的线程的同步不是这一笔的）
 uint64_t rp_buf_thread_syncs(uint64_t *last_addr) { if (last_addr) *last_addr = g_tl_sync_at; return g_tl_sync; }
@@ -931,13 +948,14 @@ static inline void sync_run(struct gw_cursor *cursor, struct shadow *s, struct m
 static int resolve_part_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size, struct shadow *s, struct mirror *m, int count_resolve);
 // 脏页追加日志这条路的解析（见 log_arm 一节）：不逐页比代号，只灌新事件、在旧页位图里求交。
 static int resolve_log(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size, struct shadow *s, struct mirror *m) {
+    struct rp_buf_tls *T = &g_btls;   // 一张 TLS 表：下面一次取址、按字段写
     rp_perf_add(RP_PERF_RES_N, 1);
     struct log_fill f = {s, m, 0}; const uint64_t cur0 = m->log_cur;
     const uint64_t rser = nvn_dirty_log_serial ? nvn_dirty_log_serial(NULL) : 0, prev_ser = m->rd_ser, prev_k = m->rd_k; m->rd_ser = rser; m->rd_k = ++g_rdk;
     if (!nvn_dirty_log_read(s->span, m->log_id, &m->log_cur, log_event, &f)) {
-        rp_perf_add(RP_PERF_BUF_LOG_EV, f.n); g_tl_logev += f.n; g_tl_rebuild++;
+        rp_perf_add(RP_PERF_BUF_LOG_EV, f.n); T->logev += f.n; T->rebuild++;
         if (!log_rebuild(s, m)) { log_drop(m); return resolve_part_locked(addr, len, mem, size, s, m, 0); }
-    } else { rp_perf_add(RP_PERF_BUF_LOG_EV, f.n); g_tl_logev += f.n; if (f.n) { g_tl_cur0 = cur0; g_tl_cur1 = m->log_cur; g_tl_prev_ser = prev_ser; g_tl_prev_gap = m->rd_k - prev_k; if (rser > g_tl_ev_ser) g_tl_ev_ser = rser; } }
+    } else { rp_perf_add(RP_PERF_BUF_LOG_EV, f.n); T->logev += f.n; if (f.n) { T->cur0 = cur0; T->cur1 = m->log_cur; T->prev_ser = prev_ser; T->prev_gap = m->rd_k - prev_k; if (rser > T->ev_ser) T->ev_ser = rser; } }
     const size_t ps = nvn_dirty_page_size();
     const uint64_t p = ((uintptr_t)addr - s->page0) / ps, q = ((uintptr_t)addr + len - 1 - s->page0) / ps;
     struct gw_cursor cursor = {0};

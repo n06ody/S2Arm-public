@@ -17,7 +17,8 @@ enum { POOL_STRIDE = 65536, SOURCE_SIDE = 8, RECT_SIDE = 2 };
 static uint8_t storage[4 * POOL_STRIDE];
 static pool_t pool = {.mem = storage, .size = sizeof storage, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED};
 
-void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
+int rp_perf_active = 1;   // 宿主替身：打开 rp_perf_add 的内联门
+void rp_perf_add_slow(int index, uint64_t value) { (void)index; (void)value; }
 uint64_t rp_seg_serial(void) { return fence_signal + 1; }
 uint64_t rp_sub_serial(void) { return fence_signal + 1; }
 uint64_t rp_sub_fence(void) { return fence_signal + 1; }

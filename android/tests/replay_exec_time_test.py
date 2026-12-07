@@ -73,8 +73,9 @@ static void check_count1266(void) {
     batch_calls=0;exec_list(cond);CHECK(batch_calls==2);CHECK(batch_n==1);CHECK(g_rc_skip==0);
     // Direct state of production grouping helper, separate from exec_list exit observations.
     struct rp_count_group group={0};p_draw d={0};d.prim=3;d.ind=0x1000;d.mdi_cnt=0x9000;
-    count_feed(&group,&d,NULL,NULL,0);CHECK(group.n==1);
-    count_flush(&group,0);CHECK(group.n==0);
+    struct rp_rec *RR = rp_rec_cur;
+    count_feed(RR,&group,&d,NULL,NULL,0);CHECK(group.n==1);
+    count_flush(RR,&group,0);CHECK(group.n==0);
 }
 
 

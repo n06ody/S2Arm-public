@@ -7,6 +7,8 @@
 #include "nvn_mtl.h"
 #include "../replay/rp_state.h"
 #include "../replay/rp_exec.h"
+// 宿主用例直接读分时账：让 rp_perf_add 的内联门打开（生产里由 nvk_diag / nvk_hitch_log / 帧回放决定）。
+__attribute__((constructor)) static void perf_active_test_init(void) { rp_perf_active = 1; }
 #include "../replay/rp_fps_seg.h"
 #include "../replay/rp_res.h"
 #include "../replay/rp_shader.h"
@@ -4839,6 +4841,16 @@ static void t_hot_cheap(void) {
     rp_perf_take(out); CHECK(out[RP_PERF_N - 1] == 5000 + 3000);   // 主线程 5×1000 + 别的线程 3×1000，一个不丢
     rp_perf_take(out); CHECK(out[RP_PERF_N - 1] == 0);             // 取过就清（主线程那份按差值算）
     rp_perf_add(RP_PERF_N - 1, 9); rp_perf_take(out); CHECK(out[RP_PERF_N - 1] == 9);
+}
+// 分时计数总闸：关着时 rp_perf_add 内联直接返回（不记、不进慢路）；开着恢复计数。
+static void t_perf_gate(void) {
+    uint64_t out[RP_PERF_N]; rp_perf_take(out);
+    const int saved = __atomic_load_n(&rp_perf_active, __ATOMIC_RELAXED);
+    __atomic_store_n(&rp_perf_active, 0, __ATOMIC_RELAXED);
+    rp_perf_add(RP_PERF_N - 1, 123); rp_perf_take(out); CHECK(out[RP_PERF_N - 1] == 0);
+    __atomic_store_n(&rp_perf_active, 1, __ATOMIC_RELAXED);
+    rp_perf_add(RP_PERF_N - 1, 123); rp_perf_take(out); CHECK(out[RP_PERF_N - 1] == 123);
+    __atomic_store_n(&rp_perf_active, saved, __ATOMIC_RELAXED);
 }
 // 同一通道里只改深度模板状态（深度测试 / 比较函数进管线描述）：下一笔必须重取管线，不能沿用上一笔的深度设置；不变不重取。
 static void ds_bind(stream *s, int dt, int dw, int df) {
@@ -12013,6 +12025,7 @@ int main(int argc, char **argv) {
     t_clean_read_scopes();
     t_mirror_disjoint();
     t_hot_cheap();
+    t_perf_gate();
     t_pipeline_dirty_changes();
     t_target_format_variant();
     t_draw();

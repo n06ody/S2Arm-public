@@ -808,6 +808,7 @@ static uint64_t play_hash(const uint8_t *p, size_t n) { uint64_t h = 14695981039
 static uint64_t play_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
 int nvn_frec_play_maybe(void) {
     if (!nvn_plat_flag("nvk_frec_play", 0)) return 0;
+    rp_perf_replay = 1; __atomic_store_n(&rp_perf_active, 1, __ATOMIC_RELAXED);   // 帧回放逐遍读分时账：计数器门打开
     const char *root = nvn_plat_dir(NVN_PLAT_DIR_CACHE);
     if (!root || !*root) return play_red("没有缓存目录");
     char p[1200], name[256] = "";

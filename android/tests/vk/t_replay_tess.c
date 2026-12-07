@@ -143,7 +143,8 @@ int rp_shader_resolve_compute(const struct rp_prog **out) { *out = NULL; return 
 int rp_depth_zero(void) { return 0; }
 int rp_origin_lower_left(void) { return 1; }
 uint64_t rp_frame(void) { return 1; }
-void rp_perf_add(int i, uint64_t n) { (void)i; (void)n; }
+int rp_perf_active = 1;   // 宿主替身：打开 rp_perf_add 的内联门
+void rp_perf_add_slow(int i, uint64_t n) { (void)i; (void)n; }
 uint64_t rp_seg_serial(void) { return serial; }
 uint64_t rp_sub_serial(void) { return serial; }
 uint64_t rp_sub_fence(void) { return next_fence; }
