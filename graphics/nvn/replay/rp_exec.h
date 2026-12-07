@@ -1,6 +1,8 @@
 // 回放核心内部接口（核心各文件之间用；前端只认 nvn_mtl.h / nvn_obj.h 里的 nvn_be_*）。
 #pragma once
 #include <stdint.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include "nvn_obj.h"
 #include "nvn_backend.h"
 #include "nvn2_cmd.h"   // p_multi_draw
@@ -16,6 +18,19 @@ int rp_present_lower_left(void);        // 上屏翻转：被上屏窗口建时�
 uint64_t rp_frame(void);                // 前端给的当前帧号
 // 提交之外的旁路段（rp_exec.c）：调用方持提交锁、不在提交回放里。begin 失败返回 NULL（已记账）；commit 返回这一段的栅栏值，0 = 没交成（已报红）
 int rp_in_submit(void);
+// 本线程正持提交锁在回放里（nvn_be_submit 全程严格串行）：热路径据此用普通全局 / 本线程那份，不再走 TLS 描述符。
+// 身份用 pthread_self()：Darwin 的 __builtin_thread_pointer() 在所有线程上返回同一个值（实测 0x1004），不能拿来认线程。
+// 提交入口写、退出清零；值 = 线程号 | 1，0 永远不匹配（线程号按对齐至少 4 字节）。
+extern _Atomic uintptr_t g_sub_tp;
+#define RP_THREAD_TP() ((uintptr_t)pthread_self())
+static inline int rp_on_submit_thread(void) {
+    return atomic_load_explicit(&g_sub_tp, memory_order_relaxed) == (RP_THREAD_TP() | 1u);
+}
+// 提交入口把本线程的 TLS 对象地址装进各文件的普通全局指针（每样只解析一次 TLS）；退出后 active=0，同一线程读回自己的 TLS。
+void rp_pool_tls_claim(void);
+void rp_res_tls_claim(void);
+void rp_buf_tls_claim(void);
+// 回放专属数据挪出 TLS 的共享约定：只在 rp_on_submit_thread() 为真时读写普通全局；别的线程一律用自己的 TLS。
 nvn_gpu_cmd rp_side_begin(const char *label);
 uint64_t rp_side_commit(nvn_gpu_cmd c);
 void nvn_be_read_texels_gpu_stats(uint64_t out[4]);   // rp_entry.c：ReadTexels 读 GPU 内容的读数（次数 / 等之前的活共纳秒 / 最长纳秒 / 读回共纳秒）

@@ -106,7 +106,18 @@ struct rp_res_tls {
     struct samp_memo_ent sm[SM_N];
 };
 static _Thread_local struct rp_res_tls g_res_tls = { .vm_slot = -1, .decl_at = { -1, -1, {0} } };
-static inline struct rp_res_tls *res_tls(void) { return &g_res_tls; }   // 同一函数里多次访问由编译器归并成一次 TLS 取址
+static _Atomic(struct rp_res_tls *) g_res_rt;   // 提交线程自己的那一份地址：提交入口装一次（rp_res_tls_claim），回放里不再解析 TLS
+void rp_res_tls_claim(void) { atomic_store_explicit(&g_res_rt, &g_res_tls, memory_order_relaxed); }
+static inline struct rp_res_tls *res_tls(void) {
+    if (rp_on_submit_thread()) {
+        struct rp_res_tls *const t = atomic_load_explicit(&g_res_rt, memory_order_relaxed);
+        if (t) return t;   // 指针没装好（同一线程还没 claim 到）就退回本线程那份，绝不返回空
+    }
+    return &g_res_tls;   // 提交外（旁路段 / 别的线程）：仍是本线程那份
+}
+#ifdef S2A_GPU_LAND_TEST
+int rp_res_tls_is_own(void) { return res_tls() == &g_res_tls; }   // 用例：快路读的是不是调用线程自己那份
+#endif
 // 兼容原变量名：先用宏把现有访问接到同一个对象上；热函数再在入口取 `tl` 做局部指针（见 rp_tex_resolve / rp_view_for）。
 #define g_afbc_generation (res_tls()->afbc_generation)
 #define g_res_volatile   (res_tls()->res_volatile)

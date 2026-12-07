@@ -78,9 +78,20 @@ typedef struct {
     uint64_t fast_hits;
 } pool_tls;
 static _Thread_local pool_tls g_pool_tls;
+static _Atomic(pool_tls *) g_pool_rt;   // 提交线程自己的那一份地址：提交入口装一次（rp_pool_tls_claim），回放里不再解析 TLS
 static pool_tls g_pool_own;   // nvk_hot_cheap：回放主线程用的这一份，不经 TLS（见 rp_exec.c rp_hot_own）
 int rp_hot_own(void);
-static pool_tls *pool_tls_cur(void) { return rp_hot_own() ? &g_pool_own : &g_pool_tls; }
+void rp_pool_tls_claim(void) { atomic_store_explicit(&g_pool_rt, &g_pool_tls, memory_order_relaxed); }
+static pool_tls *pool_tls_cur(void) {
+    if (rp_on_submit_thread()) {
+        pool_tls *const t = atomic_load_explicit(&g_pool_rt, memory_order_relaxed);
+        if (t) return t;   // 同 res_tls：指针没装好就退回本线程那份
+    }
+    return rp_hot_own() ? &g_pool_own : &g_pool_tls;
+}
+#ifdef S2A_GPU_LAND_TEST
+int rp_pool_tls_is_own(void) { return pool_tls_cur() == &g_pool_tls; }   // 用例：快路读的是不是调用线程自己那份（别的线程的地址 / 空的都算不是）
+#endif
 static int g_pool_memo_on = -1;   // nvn_plat_flag("nvk_pool_memo", 1)：缺省开；每 4096 次查找重读一次（release 包里直接是缺省）
 void rp_pool_memo_stats(uint64_t *hits, uint64_t *lookups) { const pool_tls *t = pool_tls_cur(); *hits = t->hits; *lookups = t->lookups; }   // 调用线程自己的累计
 static int pool_find_memo(pool_tls *const t, uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
