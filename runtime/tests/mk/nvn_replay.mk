@@ -91,6 +91,15 @@ native-test-nvn_replay:
 	@echo '✓ t_nvn_replay：回放核心状态继承 / 未接命令报名 / 一次提交一段 / 完成后回写 / 接线表与名字表一致 / 分层扫描'
 TEST_TARGETS += native-test-nvn_replay
 
+# native-test-rp_access_type：计算写集合的缓冲 / 图像类型门（读侧的取跨度早退）；负对照见 graphics/nvn/tests/access_type_mutation_test.py。
+.PHONY: native-test-rp_access_type
+native-test-rp_access_type:
+	@mkdir -p $(BUILD)/tests
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	  -o $(BUILD)/tests/t_rp_access_type graphics/nvn/tests/t_rp_access_type.c
+	timeout 30 $(BUILD)/tests/t_rp_access_type
+TEST_TARGETS += native-test-rp_access_type
+
 # native-test-nvn_res：资源池与绑定构造的省重（贴图内容纪元 / 整组绑定沿用 / 驱动段暂存按内容命中 / 换管线按布局立脏）。
 # 与 t_nvn_replay 共用同一份替身（重命名它的 main 后 include）。
 .PHONY: native-test-nvn_res
