@@ -1380,6 +1380,32 @@ static void t_pool_nested(void) {
     CHECK(rp_pool_count() == n0);
 }
 
+// 第二级直接映射备忘（rp_entry.c pool_tls.l2）：16 格 MRU 被 20 个别的池挤出后，刚才用过的池还能从 L2 答出，
+// 不再抢锁二分。填池的散列格刻意避开目标池那一格（同格会被覆盖，测的就不是 L2 命中）。
+static unsigned pool_l2_slot_test(uint64_t a) { return (unsigned)(((a >> 12) * UINT64_C(0x9E3779B97F4A7C15)) >> 56) & 255u; }
+static void t_pool_l2_memo(void) {
+    static uint8_t arena[1 << 20];
+    const int n0 = rp_pool_count();
+    const uint64_t base = (uint64_t)(uintptr_t)arena;
+    const unsigned tgt = pool_l2_slot_test(base + 0x10);
+    uint64_t fill[24]; int nf = 0;
+    for (uint64_t off = 0x4000; off + 0x400 <= sizeof arena && nf < 20; off += 0x4000)
+        if (pool_l2_slot_test(base + off) != tgt) fill[nf++] = base + off;
+    CHECK(nf == 20);
+    nvn_be_pool_add(arena, 0x400);
+    for (int i = 0; i < nf; i++) nvn_be_pool_add((const void *)(uintptr_t)fill[i], 0x400);
+    const uint8_t *m = NULL; uint64_t n = 0;
+    CHECK(rp_pool_find(base + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == base && n == 0x400);   // 暖目标池
+    for (int i = 0; i < nf; i++) CHECK(rp_pool_find(fill[i] + 8, 0x10, NULL, NULL) == 1);                 // 挤掉 16 格 MRU
+    const uint64_t l2_0 = rp_pool_l2_hits();
+    m = NULL; n = 0;
+    CHECK(rp_pool_find(base + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == base && n == 0x400);
+    CHECK(rp_pool_l2_hits() > l2_0);   // 从第二级答出（L2 被撤掉 / 写坏时这里红）
+    for (int i = 0; i < nf; i++) nvn_be_pool_del((const void *)(uintptr_t)fill[i]);
+    nvn_be_pool_del(arena);
+    CHECK(rp_pool_count() == n0);
+}
+
 static pool_t g_tp; static uint8_t g_tmem[4 << 20];   // #936 的 128x64x64 RGBA8 三维贴图要 2 MiB，池子得放得下（原来是 1 MiB，读到池外段错误）
 static tex_t mk_tex(uint64_t serial, int64_t off, int fmt, uint32_t w, uint32_t h, uint32_t levels, int flags) {
     tex_t t; memset(&t, 0, sizeof t); t.magic = MAGIC('T', 'E', 'X', 'T'); t.serial = serial; t.pool = &g_tp; t.off = off; t.mem = g_tmem + off;
@@ -12094,6 +12120,7 @@ int main(int argc, char **argv) {
     t_pool_many();
     t_pool_memo();
     t_pool_nested();
+    t_pool_l2_memo();
     t_tex_init_registers_only();
     t_alias();
     t_gpu_tex_reregister();

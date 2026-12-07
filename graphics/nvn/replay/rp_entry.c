@@ -68,14 +68,19 @@ static struct { _Atomic uint64_t a, n, lo, lim, epoch; } g_pool_lh;
 // 代际：与上面同一个 g_pool_epoch（加池 / 删池都会推进）；记录发生在锁内，读到的代际与表同时成立；代际一变整张作废。
 typedef struct { uint64_t a, n, lo, lim, epoch; } pool_memo;   // 区间 [a, lim) 内的地址，二分候选都是起点 a、长 n 的这个池
 enum { POOL_MEMO_N = 16 };   // 2 的幂
+// 第二级：256 格直接映射（按地址高位散列）。16 格 MRU 命中 93–98%，剩下 2%–7% 每次都要抢锁二分；
+// 这些漏掉的池大多只是「刚才用过、被别的池挤出了 16 格」，再记 256 格能把它们从锁内二分里捞回来。
+enum { POOL_MEMO_L2 = 256 };   // 2 的幂
+static unsigned pool_l2_slot(uint64_t addr) { return (unsigned)(((addr >> 12) * UINT64_C(0x9E3779B97F4A7C15)) >> 56) & (POOL_MEMO_L2 - 1); }
 // 一个线程一份、整块放进同一个 _Thread_local 对象：每个 _Thread_local 变量在动态装载的 .so 里（安卓 dlopen 进来的游戏库）每次取址都要
 // 调一次 TLS 描述符的解析函数（linker64 里，约几十条指令、还要查 DTV 代际）。原先 memo 数组 / put / mru / hits / lookups / tick 是六个独立变量，
 // rp_pool_find 每次调用要解析五六次（真机取样 linker64 占回放线程 1.4%，样本全落在 rp_entry.c 取这几个变量的行上）；合成一个对象后每次调用只解析一次。
 typedef struct {
     pool_memo memo[POOL_MEMO_N];
+    pool_memo l2[POOL_MEMO_L2];   // 16 格 MRU 漏掉的那些池（同一份 pool_memo，含答案区间与代际）
     unsigned put, mru, tick;
     uint64_t hits, lookups;
-    uint64_t fast_hits;
+    uint64_t fast_hits, l2_hits;
 } pool_tls;
 static _Thread_local pool_tls g_pool_tls;
 static pool_tls g_pool_own;   // nvk_hot_cheap：回放主线程用的这一份，不经 TLS（见 rp_exec.c rp_hot_own）
@@ -83,6 +88,7 @@ int rp_hot_own(void);
 static pool_tls *pool_tls_cur(void) { return rp_hot_own() ? &g_pool_own : &g_pool_tls; }
 static int g_pool_memo_on = -1;   // nvn_plat_flag("nvk_pool_memo", 1)：缺省开；每 4096 次查找重读一次（release 包里直接是缺省）
 void rp_pool_memo_stats(uint64_t *hits, uint64_t *lookups) { const pool_tls *t = pool_tls_cur(); *hits = t->hits; *lookups = t->lookups; }   // 调用线程自己的累计
+uint64_t rp_pool_l2_hits(void) { return pool_tls_cur()->l2_hits; }   // 第二级直接映射命中的累计（用例 / 读数）
 static int pool_find_memo(pool_tls *const t, uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
     int on = __atomic_load_n(&g_pool_memo_on, __ATOMIC_RELAXED);
     if (on < 0 || !(++t->tick & 4095)) { on = nvn_plat_flag("nvk_pool_memo", 1) != 0; __atomic_store_n(&g_pool_memo_on, on, __ATOMIC_RELAXED); }
@@ -98,6 +104,17 @@ static int pool_find_memo(pool_tls *const t, uint64_t addr, uint64_t len, const 
         if (mem) *mem = (const uint8_t *)(uintptr_t)m->a;
         if (size) *size = m->n;
         return 1;
+    }
+    {   // 第二级：16 格没装下的池（同一套答案区间 / 装得下判据，错一格只会漏回锁内，不会答错）
+        const pool_memo *m = &t->l2[pool_l2_slot(addr)];
+        if (m->epoch == ep && addr >= m->lo && addr < m->lim &&
+            addr - m->a <= m->n && len <= m->n - (addr - m->a)) {
+            const unsigned i = t->put++ & (POOL_MEMO_N - 1);
+            t->memo[i] = *m; t->mru = i; t->hits++; t->l2_hits++;
+            if (mem) *mem = (const uint8_t *)(uintptr_t)m->a;
+            if (size) *size = m->n;
+            return 1;
+        }
     }
     return 0;
 }
@@ -142,7 +159,9 @@ static int pool_find_locked(uint64_t addr, uint64_t len, const uint8_t **mem, ui
     atomic_fetch_add_explicit(&g_pool_lh_seq, 1, memory_order_release);   // 偶数：发布完整快照
     if (__atomic_load_n(&g_pool_memo_on, __ATOMIC_RELAXED) > 0) {   // 备忘开着才记（关着时行为与改动前完全一致）
         pool_tls *const t = pool_tls_cur();
-        t->memo[t->put++ & (POOL_MEMO_N - 1)] = (pool_memo){b, sz, alo, lim, ep};
+        const pool_memo e = (pool_memo){b, sz, alo, lim, ep};
+        t->memo[t->put++ & (POOL_MEMO_N - 1)] = e;
+        t->l2[pool_l2_slot(addr)] = e;   // 第二级按查询地址的散列格记（不同长度/嵌套由 epoch + 区间 + 装得下三重判据兜住）
     }
     return 1;
 }
