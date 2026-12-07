@@ -1672,7 +1672,8 @@ void rp_pass_set_rt(nvn_gpu_cmd c, const p_set_rt *r) {
     }
     if (P.open) rp_perf_add(RP_PERF_P_CUT_RT, 1);
     rp_perf_add(RP_PERF_SETRT_N, 1);
-    { struct timespec ts0; clock_gettime(CLOCK_MONOTONIC, &ts0); uint64_t s0 = (uint64_t)ts0.tv_sec * 1000000000ull + (uint64_t)ts0.tv_nsec;
+    { const int tm = rp_tm();
+      const uint64_t s0 = tm ? pb_now() : 0;
       // 开关开着（缺省）：只收当前通道，待折清除挂起（等下一个把它当附件的通道吃掉，见 park 段）；关着 = 旧行为：先落地再换目标
       g_rl_why = 'T';
       if (rp_tex_clear_active || park_on()) {
@@ -1681,8 +1682,7 @@ void rp_pass_set_rt(nvn_gpu_cmd c, const p_set_rt *r) {
           // 直接把旧清色折进 B 的通道，也可能按 B 的其它视图格式换算。
           park_land_alias_targets(c, r);
       } else rp_pass_flush(c);
-      struct timespec ts1; clock_gettime(CLOCK_MONOTONIC, &ts1); uint64_t s1 = (uint64_t)ts1.tv_sec * 1000000000ull + (uint64_t)ts1.tv_nsec;
-      rp_perf_add(RP_PERF_SETRT_END_NS, s1 - s0); }
+      if (tm) rp_perf_add(RP_PERF_SETRT_END_NS, pb_now() - s0); }
     P.rt = *r; P.has_rt = 1; sel_drop();
     // 记录里的贴图指针指向记录内的快照，记录所在的命令内存这次提交之后可能被复用：自己留一份（nvn_mtl.m rt_keep_state @4453）
     for (int i = 0; i < 8; i++) if (P.rt.color[i]) { P.kept[i] = *P.rt.color[i]; P.rt.color[i] = &P.kept[i]; }

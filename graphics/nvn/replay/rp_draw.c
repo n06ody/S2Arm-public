@@ -4214,13 +4214,14 @@ static const char *image_tbuf_resolve(nvn_gpu_cmd c, const struct rp_prog *pg, i
 void rp_dispatch(nvn_gpu_cmd c, const p_dispatch *dp, const void *rec) {
     struct rp_rec *const R = rp_rec_cur;
     if (!c) return;
+    const int tm = rp_tm();   // 逐步计时只在采样帧里做：关着时这一支一次时钟都不取（#1103）
     rp_perf_add(RP_PERF_DISP_N, 1);   // 派发次数（其余命令里最贵的一项，看它到底多少次）
-    struct timespec tsa; clock_gettime(CLOCK_MONOTONIC, &tsa); uint64_t t_disp0 = (uint64_t)tsa.tv_sec * 1000000000ull + (uint64_t)tsa.tv_nsec;
+    const uint64_t t_disp0 = tm ? dt_now() : 0;
     if (!dp->ind && (dp->x <= 0 || dp->y <= 0 || dp->z <= 0)) return;   // 0 组：空操作
     const struct rp_prog *pg = NULL;
-    { struct timespec tsh; clock_gettime(CLOCK_MONOTONIC, &tsh); uint64_t sh0 = (uint64_t)tsh.tv_sec * 1000000000ull + (uint64_t)tsh.tv_nsec;
+    { const uint64_t sh0 = tm ? dt_now() : 0;
       int srx = rp_shader_resolve_compute(&pg);
-      clock_gettime(CLOCK_MONOTONIC, &tsh); rp_perf_add(RP_PERF_DISP_SHADER_NS, (uint64_t)tsh.tv_sec * 1000000000ull + (uint64_t)tsh.tv_nsec - sh0);
+      if (tm) rp_perf_add(RP_PERF_DISP_SHADER_NS, dt_now() - sh0);
       if (srx) { skip("compute_program_unresolved", rec); return; } }
     static nvn_gpu_view tv[RP_PROG_ENT_MAX]; static nvn_gpu_samp ts[RP_PROG_ENT_MAX];
     static tex_t img_snap[RP_PROG_ENT_MAX];   // 存储图像的登记快照（调用方持有；登记表会扩容换地址）
@@ -4231,7 +4232,7 @@ cs_rebind:
     g_ntwb = 0;
     const uint64_t afbc_before = afbc_generation();
     memset(tv, 0, sizeof tv); memset(ts, 0, sizeof ts); memset(images, 0, sizeof images);
-    struct timespec tr0; clock_gettime(CLOCK_MONOTONIC, &tr0); uint64_t r0 = (uint64_t)tr0.tv_sec * 1000000000ull + (uint64_t)tr0.tv_nsec;
+    const uint64_t r0 = tm ? dt_now() : 0;
     rp_perf_add(RP_PERF_DISP_ENTS, pg->nent[0]);
     if (rp_rs_on()) rs_pre_compute(c, pg);   // 内部分辨率：取视图之前（关着时一句返回）
     rp_view_pin_begin();
@@ -4253,14 +4254,14 @@ cs_rebind:
         rp_view_pin_end();
         goto cs_rebind;
     }
-    { struct timespec tr1; clock_gettime(CLOCK_MONOTONIC, &tr1); rp_perf_add(RP_PERF_DISP_RESOLVE_NS, (uint64_t)tr1.tv_sec * 1000000000ull + (uint64_t)tr1.tv_nsec - r0); }
-    { struct timespec tsb; clock_gettime(CLOCK_MONOTONIC, &tsb); uint64_t f0 = (uint64_t)tsb.tv_sec * 1000000000ull + (uint64_t)tsb.tv_nsec;
+    if (tm) rp_perf_add(RP_PERF_DISP_RESOLVE_NS, dt_now() - r0);
+    { const uint64_t f0 = tm ? dt_now() : 0;
       rp_pass_flush(c);
-      clock_gettime(CLOCK_MONOTONIC, &tsb); rp_perf_add(RP_PERF_DISP_FLUSH_NS, (uint64_t)tsb.tv_sec * 1000000000ull + (uint64_t)tsb.tv_nsec - f0); }
+      if (tm) rp_perf_add(RP_PERF_DISP_FLUSH_NS, dt_now() - f0); }
     g_disp_ind = NULL; g_disp_ind_off = 0;
-    { struct timespec tin; clock_gettime(CLOCK_MONOTONIC, &tin); uint64_t in0 = (uint64_t)tin.tv_sec * 1000000000ull + (uint64_t)tin.tv_nsec;
+    { const uint64_t in0 = tm ? dt_now() : 0;
       int bad = dp->ind && ((dp->ind & 3) || !rp_buf_resolve(c, dp->ind, 12, &g_disp_ind, &g_disp_ind_off));
-      clock_gettime(CLOCK_MONOTONIC, &tin); rp_perf_add(RP_PERF_DISP_IND_NS, (uint64_t)tin.tv_sec * 1000000000ull + (uint64_t)tin.tv_nsec - in0);
+      if (tm) rp_perf_add(RP_PERF_DISP_IND_NS, dt_now() - in0);
       if (bad) { skip("dispatch_indirect_unresolved", rec); goto done; } }
     // 共享内存溢出缓冲（同 iOS nvn_mtl.m dispatch 的 cs->spill）：每个线程组一片，按这次真正派发的组数分，派发后不留。
     //   间接派发的组数在记录里：只在这几个字没有待落地的 GPU 写时按游戏内存里的实值分；GPU 写出的读不到，报名跳过，不猜上限。
@@ -4321,7 +4322,7 @@ cs_rebind:
         }
         nvn_hm_put(&g_cpipes, &key, cp);
     }
-    struct timespec tsd; clock_gettime(CLOCK_MONOTONIC, &tsd); uint64_t b0 = (uint64_t)tsd.tv_sec * 1000000000ull + (uint64_t)tsd.tv_nsec;
+    const uint64_t b0 = tm ? dt_now() : 0;
     nvn_gpu_set_pipe(c, cp);
     g_pipe = NULL; g_pipe_cmd = NULL; g_pipe_seg = 0; rp_dirty_all();   // 后端的当前管线换成了计算管线：下一笔绘制全部重发
     g_disp_dim[0] = dp->ind ? 0 : (uint32_t)dp->x; g_disp_dim[1] = dp->ind ? 0 : (uint32_t)dp->y; g_disp_dim[2] = dp->ind ? 0 : (uint32_t)dp->z;
@@ -4341,14 +4342,14 @@ cs_rebind:
         static const nvn_gpu_pipe_desc compute_recipe = {0};
         nvk_pipe_warm_note_prog(&compute_recipe, pg, cp);
     }
-    { struct timespec tse; clock_gettime(CLOCK_MONOTONIC, &tse); rp_perf_add(RP_PERF_DISP_BIND_NS, (uint64_t)tse.tv_sec * 1000000000ull + (uint64_t)tse.tv_nsec - b0); }
+    if (tm) rp_perf_add(RP_PERF_DISP_BIND_NS, dt_now() - b0);
     g_dispatches++;
 done:
     g_ntwb = 0;   // 没派发成（跳过）：副本没被写过，不拷回
     for (uint32_t i = 0; i < pg->nent[0]; i++)
         if (texel_tmp(&pg->ent[0][i]) && tv[i]) nvn_gpu_view_release(tv[i]);
     rp_view_pin_end();
-    { struct timespec tsc; clock_gettime(CLOCK_MONOTONIC, &tsc); rp_perf_add(RP_PERF_DISP_TOT_NS, (uint64_t)tsc.tv_sec * 1000000000ull + (uint64_t)tsc.tv_nsec - t_disp0); }
+    if (tm) rp_perf_add(RP_PERF_DISP_TOT_NS, dt_now() - t_disp0);
 }
 
 void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = g_draws; if (skips) *skips = g_skips; }

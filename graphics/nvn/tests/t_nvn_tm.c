@@ -191,8 +191,9 @@ static void t_tm_gating(void) {
     quiet_sum = 0; for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) quiet_sum += pf[steps[i]];
     CHECK(quiet_sum == 0);
     CHECK(g_gdraws >= 3 * 20 + 20 * TM_STRESS_STREAMS + 2 * TM_STRESS_STREAMS * TM_STRESS_PASSES);   // 压力帧的绘制真的画了（不是被当成坏记录丢掉后「安静」）
-    // 多 20 个通道、24 次换管线：非采样帧里只允许多出「收通道前后各取一次时钟」（rp_pass_set_rt 的 SETRT_END_NS，没纳入抽样：世界稳态每帧约 240 次，占取时钟总数 1%）：每次切目标 2 次。
-    CHECK(quiet_s <= quiet_ref + 2 * (TM_STRESS_STREAMS * TM_STRESS_PASSES) + 2);
+    // 多 20 个通道、24 次换管线：换目标前后的那对时钟也纳入抽样（D2b），非采样帧里不再随通道 / 换目标数增长；
+    // 对照组同 exec 次数、同绘制数，取时钟次数应当持平（留 2 次余量）。
+    CHECK(quiet_s <= quiet_ref + 2);
     CHECK(loud_s >= quiet_s + 24 * 4);                 // 采样帧里这些步骤照旧计时（每个通道至少 4 次、每次换管线 2 次，这里只卡下限）
     if (getenv("T_NVN_TM_VERBOSE")) printf("  [数据] 非采样帧取时钟 %llu 次，采样帧 %llu 次；4 次 exec 对照组非采样 %llu 次；压力帧：非采样 %llu 次，采样 %llu 次；g_gdraws=%d\n",
                                            (unsigned long long)quiet, (unsigned long long)loud, (unsigned long long)quiet_ref, (unsigned long long)quiet_s, (unsigned long long)loud_s, (int)g_gdraws);
