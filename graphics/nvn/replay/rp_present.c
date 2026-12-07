@@ -440,7 +440,7 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
                 uint64_t fr = g_n_shown + 1 - n_last; double sec = (double)(now - t_last) / 1e9, f = fr ? (double)fr : 1.0;
                 const double fs = pf[RP_PERF_TM_FRAMES] ? (double)pf[RP_PERF_TM_FRAMES] : 1.0;   // 逐步计时那几项只在采样帧里计：按计时过的帧数求每帧值（#1103）
                 // b 也给下面「分时（通道，每帧）」用：那一行格式串就有 600 多字节、填数后最坏约 770，原来 768 时行尾的结束原因分账被截
-                char b[1024]; snprintf(b, sizeof b, "分时：%.1f 秒上屏 %llu 帧（每秒 %.1f）；每帧：绘制 %.0f 笔、队列提交 %.1f 次共 %.1f 毫秒（其中交后端 %.1f）、等围栏 %.1f 次共 %.1f 毫秒（其中等同步 %.1f 次 %.1f 毫秒、Finish %.1f 次 %.1f 毫秒）；段从提交到完成平均 %.1f 毫秒；回放分三段：开段 %.1f / 回放 %.1f / 收尾 %.1f 毫秒、等已完成 %.1f 次、没真等 %.1f 次；GPU 忙 %.1f 毫秒；通道 %.1f 个、交上屏 %.1f 毫秒",
+                char b[1536]; snprintf(b, sizeof b, "分时：%.1f 秒上屏 %llu 帧（每秒 %.1f）；每帧：绘制 %.0f 笔、队列提交 %.1f 次共 %.1f 毫秒（其中交后端 %.1f）、等围栏 %.1f 次共 %.1f 毫秒（其中等同步 %.1f 次 %.1f 毫秒、Finish %.1f 次 %.1f 毫秒）；段从提交到完成平均 %.1f 毫秒；回放分三段：开段 %.1f / 回放 %.1f / 收尾 %.1f 毫秒、等已完成 %.1f 次、没真等 %.1f 次；GPU 忙 %.1f 毫秒；通道 %.1f 个、交上屏 %.1f 毫秒",
                                       sec, (unsigned long long)fr, (double)fr / sec, (double)(nd - d_last) / f, (double)pf[RP_PERF_SUBS] / f, (double)pf[RP_PERF_SUBMIT_NS] / 1e6 / f, (double)pf[RP_PERF_COMMIT_NS] / 1e6 / f,
                                       (double)(pf[RP_PERF_WAIT_N] + pf[RP_PERF_WAIT_FIN_N]) / f, (double)(pf[RP_PERF_WAIT_NS] + pf[RP_PERF_WAIT_FIN_NS]) / 1e6 / f,
                                       (double)pf[RP_PERF_WAIT_N] / f, (double)pf[RP_PERF_WAIT_NS] / 1e6 / f,
@@ -538,11 +538,13 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
                              (double)q[1] / f, (double)q[2] / f, (double)q[3] / f, (double)q[4] / f, (double)pf[RP_PERF_P_DSNONE] / f, (double)pf[RP_PERF_P_DSNONE_KB] / f);
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b); }
                 {   // 同提交 DONT_CARE 前瞻（rp_store_plan.c / rp_pass.c pass_begin_colors 的静态证明）：一期只证同提交整面 CLEAR 前无读，tail_eof 是跨提交/跨帧余量
-                    uint64_t q[12] = {0}; rp_store_plan_take(q);
-                    snprintf(b, sizeof b, "分时（同提交 DONT_CARE，每帧）：试 %.1f 面、改 DONT_CARE %.1f 面 %.0f KB；拒因 读 %.1f / 续开 %.1f / 部分清 %.1f / 提交尾 %.1f / 窗口 %.1f / 别名 %.1f / 索引 %.1f / 未写 %.1f / 影子 %.1f",
+                    uint64_t q[12] = {0}, ix[9] = {0}; rp_store_plan_take(q); rp_store_plan_idx_take(ix);
+                    snprintf(b, sizeof b, "分时（同提交 DONT_CARE，每帧）：试 %.1f 面、改 DONT_CARE %.1f 面 %.0f KB；拒因 读 %.1f / 续开 %.1f / 部分清 %.1f / 提交尾 %.1f / 窗口 %.1f / 别名 %.1f / 索引 %.1f / 未写 %.1f / 影子 %.1f；索引失败 跳转/调用 %.1f / 指针重复 %.1f / 表满 %.1f / 句柄未登记 %.1f / 延后绑定 %.1f / 绑定表满 %.1f / 资源表满 %.1f / 事件表满 %.1f / 坏记录 %.1f",
                              (double)q[11] / f, (double)q[0] / f, (double)q[1] / f,
                              (double)q[2] / f, (double)q[3] / f, (double)q[4] / f, (double)q[5] / f,
-                             (double)q[6] / f, (double)q[7] / f, (double)q[8] / f, (double)q[9] / f, (double)q[10] / f);
+                             (double)q[6] / f, (double)q[7] / f, (double)q[8] / f, (double)q[9] / f, (double)q[10] / f,
+                             (double)ix[0] / f, (double)ix[1] / f, (double)ix[2] / f, (double)ix[3] / f, (double)ix[4] / f,
+                             (double)ix[5] / f, (double)ix[6] / f, (double)ix[7] / f, (double)ix[8] / f);
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b); }
                 if (nvn_gpu_thin_take) {   // 薄通道（常开计数）：a 空通道整段不开（nvk_thin_empty）；b 挂起清除单独落地的原因、纯清除通道改通道外清（nvk_thin_clear）；c 第一笔整片盖满的颜色不载入（nvk_thin_fs）
                     uint64_t q[12] = {0}; nvn_gpu_thin_take(q);

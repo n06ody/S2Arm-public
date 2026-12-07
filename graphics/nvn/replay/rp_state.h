@@ -53,3 +53,4 @@ int rp_state_op(uint32_t op, const void *a, uint32_t size);   // 状态类命令
 enum { RP_CHG_PIPE = 1, RP_CHG_DSS = 2 };
 int rp_state_apply(struct rp_state *S, struct rp_target *R, uint32_t op, const void *a, uint32_t size, uint8_t *chg);
 void rp_dirty_all(void);                                      // 新的后端命令段开头：已发给后端的状态全部重发（逻辑状态不动）
+const p_bind_handles *rp_bind_handles_fresh(const p_bind_handles *b, int is_samp, p_bind_handles *tmp);   // 只读延后句柄（不写回录制）

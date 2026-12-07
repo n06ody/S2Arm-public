@@ -78,6 +78,10 @@ static const p_bind_handles *bh_fresh(const p_bind_handles *b, int is_samp, int 
     }
     return b;
 }
+// 推演 / 索引专用：只读延后句柄，不写回录制；live=0 保证游戏内存随后变化也不会污染真回放。
+const p_bind_handles *rp_bind_handles_fresh(const p_bind_handles *b, int is_samp, p_bind_handles *tmp) {
+    return bh_fresh(b, is_samp, 0, tmp);
+}
 
 // 状态类命令落进 S / R。live = 1：就是回放的 rp_S / rp_R，同时立脏位、换版本号、记未接（原 rp_state_op 的全部行为）；
 //   live = 0（推演，rp_state_apply）：只改 S / R，不写任何全局（脏位、版本号、代号、推送序号、未接计数）也不写录制；

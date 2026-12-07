@@ -4897,6 +4897,163 @@ static void store_case_pass(tex_t *a, tex_t *z, int read, int partial, int barri
     store_clear_ds(&s, 1, 0xff);
     end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
 }
+// 大提交 / 跨块控制的记录缓冲：和 stream 一样的记录格式，只是容量按需长（stream 固定 4 KB）。
+typedef struct { uint8_t *b; size_t n, cap; } bbuf;
+static void *bput(bbuf *s, uint32_t op, size_t payload) {
+    uint32_t sz = (uint32_t)((8 + payload + 7) & ~(size_t)7);
+    if (s->n + sz > s->cap) {
+        size_t c = s->cap ? s->cap * 2 : 8192;
+        while (c < s->n + sz) c *= 2;
+        uint8_t *nb = realloc(s->b, c);
+        if (!nb) { printf("【红】 bbuf 分配 %zu 字节失败\n", c); exit(2); }
+        s->b = nb; s->cap = c;
+    }
+    op_hdr h = {op, sz}; memcpy(s->b + s->n, &h, 8); void *a = s->b + s->n + 8; memset(a, 0, sz - 8); s->n += sz; return a;
+}
+static void bend(bbuf *s) { bput(s, OP_END, 0); }
+static void bfree(bbuf *s) { free(s->b); memset(s, 0, sizeof *s); }
+static void bdraw(bbuf *s) { p_draw *d = bput(s, OP_DRAW, sizeof *d); d->prim = 4; d->count = 3; d->instances = 1; }
+static void bclear_color(bbuf *s, int index, int mask) {
+    p_clear_color *c = bput(s, OP_CLEAR_COLOR, sizeof *c);
+    c->index = index; c->mask = mask; c->rgba[0] = 0.5f; c->rgba[3] = 1;
+}
+static void bclear_ds(bbuf *s, int depth, int stencil) {
+    p_clear_ds *c = bput(s, OP_CLEAR_DS, sizeof *c);
+    c->depth = 0.5f; c->depth_mask = depth; c->stencil = 3; c->stencil_mask = stencil;
+}
+static void bsubmit2(const stream *head, const bbuf *tail) {
+    uint64_t h[2] = {(uint64_t)(uintptr_t)head->b, (uint64_t)(uintptr_t)tail->b};
+    nvn_be_submit(NULL, h, 2);
+}
+static void t_store_dontcare_control(void) {
+    // 跨 OP_JUMP：真实 NVN 命令缓冲的块链。第一块画、JUMP 到第二块整面清，必须能证明 DONT_CARE。
+    pass_fresh(); g_resolve_rc = 0;
+    tex_t a = mk_tex(15401, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    tex_t z = mk_tex(15402, 0x10000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 36, 1, 0);
+    {
+        stream head = {0}, tail = {0};
+        q_env(&head); put_set_rt(&head, &a, &z); ds_bind(&head, 1, 1, NVN_DEPTH_FUNC_LESS); q_draw(&head);
+        store_clear_color(&tail, 0, 0xf); store_clear_ds(&tail, 1, 0xff); end(&tail);
+        uint8_t *r = put(&head, OP_JUMP, 8); const uint8_t *t = tail.b; memcpy(r, &t, 8);
+        CHECK(put(&head, OP_SET_PATCH_SIZE, sizeof(p_set_patch_size)) != NULL);   // JUMP 之后不执行
+        end(&head);
+        submit1(&head); fake_complete(NVN_GPU_DONE_OK);
+        printf("store-dontcare JUMP：proven=%#x 通道 %d\n", (unsigned)g_pd[0].store_proven, g_npd);
+        CHECK(g_pd[0].store_proven == (uint16_t)(1u | (1u << 8)));
+        CHECK(g_pd[0].color[0].store == NVN_GPU_STORE_DONTCARE && g_pd[0].depth.store == NVN_GPU_STORE_DONTCARE);
+    }
+
+    // 跨 OP_CALL：子列表整面清，返回后父列表继续到 END；不能把子列表的 END 当成提交尾。
+    pass_fresh(); g_resolve_rc = 0;
+    a = mk_tex(15403, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    z = mk_tex(15404, 0x10000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 36, 1, 0);
+    {
+        stream head = {0}, sub = {0};
+        q_env(&head); put_set_rt(&head, &a, &z); ds_bind(&head, 1, 1, NVN_DEPTH_FUNC_LESS); q_draw(&head);
+        store_clear_color(&sub, 0, 0xf); store_clear_ds(&sub, 1, 0xff); end(&sub);
+        uint8_t *r = put(&head, OP_CALL, 8); uint64_t h = (uint64_t)(uintptr_t)sub.b; memcpy(r, &h, 8);
+        p_set_patch_size *ps = put(&head, OP_SET_PATCH_SIZE, sizeof *ps); ps->size = 3;   // CALL 返回后继续
+        end(&head);
+        submit1(&head); fake_complete(NVN_GPU_DONE_OK);
+        printf("store-dontcare CALL：proven=%#x 通道 %d\n", (unsigned)g_pd[0].store_proven, g_npd);
+        CHECK(g_pd[0].store_proven == (uint16_t)(1u | (1u << 8)));
+    }
+
+    // 反证：JUMP 过去的块先采样本附件、再整面清；跟随块链后仍必须看见这次读。
+    pass_fresh(); g_resolve_rc = 0;
+    a = mk_tex(15405, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    z = mk_tex(15406, 0x10000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 36, 1, 0);
+    {
+        stream head = {0}, tail = {0};
+        q_env(&head); put_set_rt(&head, &a, &z); ds_bind(&head, 1, 1, NVN_DEPTH_FUNC_LESS); q_draw(&head);
+        nvn_be_reg_tex(9, &a, NULL);
+        p_bind_handles *b = put(&tail, OP_BIND_TEX, sizeof *b); b->stage = 1; b->first = 5; b->n = 1; b->h[0] = 9;
+        q_draw(&tail);
+        store_clear_color(&tail, 0, 0xf); store_clear_ds(&tail, 1, 0xff); end(&tail);
+        uint8_t *r = put(&head, OP_JUMP, 8); const uint8_t *t = tail.b; memcpy(r, &t, 8);
+        end(&head);
+        submit1(&head); fake_complete(NVN_GPU_DONE_OK);
+        printf("store-dontcare JUMP 读拒：proven=%#x 通道 %d\n", (unsigned)g_pd[0].store_proven, g_npd);
+        CHECK((g_pd[0].store_proven & 1) == 0 && (g_pd[0].store_proven & (1u << 8)));
+        CHECK(g_pd[0].color[0].store == NVN_GPU_STORE_STORE && g_pd[0].depth.store == NVN_GPU_STORE_DONTCARE);
+    }
+
+    // 同一提交、第二条命令列表里才采样本附件：索引必须越过第一条列表的 END 看见这次读。
+    pass_fresh(); g_resolve_rc = 0;
+    a = mk_tex(15407, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    z = mk_tex(15408, 0x10000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 36, 1, 0);
+    { stream h5 = {0}; q_env(&h5); put_set_rt(&h5, &a, &z); ds_bind(&h5, 1, 1, NVN_DEPTH_FUNC_LESS); q_draw(&h5); end(&h5);
+      nvn_be_reg_tex(11, &a, NULL);
+      bbuf t5 = {0}; p_bind_handles *b = bput(&t5, OP_BIND_TEX, sizeof *b); b->stage = 1; b->first = 5; b->n = 1; b->h[0] = 11;
+      bdraw(&t5); bclear_color(&t5, 0, 0xf); bclear_ds(&t5, 1, 0xff); bend(&t5);
+      bsubmit2(&h5, &t5); fake_complete(NVN_GPU_DONE_OK);
+      printf("store-dontcare 跨列表读拒：proven=%#x 通道 %d\n", (unsigned)g_pd[0].store_proven, g_npd);
+      CHECK((g_pd[0].store_proven & 1) == 0 && (g_pd[0].store_proven & (1u << 8)));
+      CHECK(g_pd[0].color[0].store == NVN_GPU_STORE_STORE && g_pd[0].depth.store == NVN_GPU_STORE_DONTCARE);
+      bfree(&t5); }
+    pass_fresh();
+}
+
+static void t_store_dontcare_big(void) {
+    // 4 万条状态命令 + 一笔绘制：旧索引按每条命令进 32768 格哈希，正好在这一档爆表。
+    pass_fresh(); g_resolve_rc = 0;
+    tex_t a = mk_tex(15411, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    tex_t z = mk_tex(15412, 0x10000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 36, 1, 0);
+    stream head = {0}; q_env(&head); put_set_rt(&head, &a, &z); ds_bind(&head, 1, 1, NVN_DEPTH_FUNC_LESS); end(&head);
+    bbuf tail = {0};
+    for (int i = 0; i < 40000; i++) { p_set_patch_size *ps = bput(&tail, OP_SET_PATCH_SIZE, sizeof *ps); ps->size = 3; }
+    bdraw(&tail); bclear_color(&tail, 0, 0xf); bclear_ds(&tail, 1, 0xff); bend(&tail);
+    bsubmit2(&head, &tail); fake_complete(NVN_GPU_DONE_OK);
+    printf("store-dontcare 大提交：proven=%#x 通道 %d\n", (unsigned)g_pd[0].store_proven, g_npd);
+    CHECK(g_pd[0].store_proven == (uint16_t)(1u | (1u << 8)));
+    bfree(&tail);
+
+    // 1100 个不同的未登记句柄：旧句柄快照只有 1024 格，第 1025 个就整提交作废；未登记按空槽处理，索引继续。
+    pass_fresh(); g_resolve_rc = 0;
+    a = mk_tex(15413, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    z = mk_tex(15414, 0x10000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 36, 1, 0);
+    { stream h2 = {0}; q_env(&h2); put_set_rt(&h2, &a, &z); ds_bind(&h2, 1, 1, NVN_DEPTH_FUNC_LESS); end(&h2);
+      bbuf t2 = {0};
+      for (int i = 0; i < 1100; i++) { p_bind_handles *b = bput(&t2, OP_BIND_TEX, sizeof *b); b->stage = 1; b->first = 5; b->n = 1; b->h[0] = (uint64_t)i + 1; }
+      bdraw(&t2); bclear_color(&t2, 0, 0xf); bclear_ds(&t2, 1, 0xff); bend(&t2);
+      bsubmit2(&h2, &t2); fake_complete(NVN_GPU_DONE_OK);
+      printf("store-dontcare 1100 句柄：proven=%#x 通道 %d\n", (unsigned)g_pd[0].store_proven, g_npd);
+      CHECK(g_pd[0].store_proven == (uint16_t)(1u | (1u << 8)));
+      bfree(&t2); }
+
+    // 延后绑定：源内存里是另一张已登记贴图，不是附件；解析成功就不能整提交作废。
+    pass_fresh(); g_resolve_rc = 0;
+    a = mk_tex(15415, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    z = mk_tex(15416, 0x10000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 36, 1, 0);
+    { tex_t other = mk_tex(15417, 0x20000, NVN_FORMAT_RGBA8, 16, 16, 1, 0); nvn_be_reg_tex(7, &other, NULL);
+      stream h3 = {0}; q_env(&h3); put_set_rt(&h3, &a, &z); ds_bind(&h3, 1, 1, NVN_DEPTH_FUNC_LESS); end(&h3);
+      bbuf t3 = {0}; uint64_t src = 7;
+      p_bind_handles *b = bput(&t3, OP_BIND_TEX, sizeof *b); b->stage = 1; b->first = 5; b->n = 1; b->defer = 1; b->src = (uint64_t)(uintptr_t)&src;
+      p_bind_pool_bases bases = {0, 0}; memcpy(b->h + b->n, &bases, sizeof bases);
+      bdraw(&t3); bclear_color(&t3, 0, 0xf); bclear_ds(&t3, 1, 0xff); bend(&t3);
+      bsubmit2(&h3, &t3); fake_complete(NVN_GPU_DONE_OK);
+      printf("store-dontcare 延后绑定：proven=%#x 通道 %d\n", (unsigned)g_pd[0].store_proven, g_npd);
+      CHECK(g_pd[0].store_proven == (uint16_t)(1u | (1u << 8)));
+      bfree(&t3); }
+
+    // 延后绑定反证：源内存里就是本附件；解析后必须看见这次读，不能把延后记录当空槽。
+    pass_fresh(); g_resolve_rc = 0;
+    a = mk_tex(15418, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    z = mk_tex(15419, 0x10000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 36, 1, 0);
+    nvn_be_reg_tex(10, &a, NULL);
+    { stream h4 = {0}; q_env(&h4); put_set_rt(&h4, &a, &z); ds_bind(&h4, 1, 1, NVN_DEPTH_FUNC_LESS); end(&h4);
+      bbuf t4 = {0}; uint64_t src = 10;
+      p_bind_handles *b = bput(&t4, OP_BIND_TEX, sizeof *b); b->stage = 1; b->first = 5; b->n = 1; b->defer = 1; b->src = (uint64_t)(uintptr_t)&src;
+      p_bind_pool_bases bases = {0, 0}; memcpy(b->h + b->n, &bases, sizeof bases);
+      bdraw(&t4); bclear_color(&t4, 0, 0xf); bclear_ds(&t4, 1, 0xff); bend(&t4);
+      bsubmit2(&h4, &t4); fake_complete(NVN_GPU_DONE_OK);
+      printf("store-dontcare 延后绑定读拒：proven=%#x 通道 %d\n", (unsigned)g_pd[0].store_proven, g_npd);
+      CHECK((g_pd[0].store_proven & 1) == 0 && (g_pd[0].store_proven & (1u << 8)));
+      CHECK(g_pd[0].color[0].store == NVN_GPU_STORE_STORE && g_pd[0].depth.store == NVN_GPU_STORE_DONTCARE);
+      bfree(&t4); }
+    pass_fresh();
+}
+
 static void t_store_dontcare(void) {
     pass_fresh(); g_resolve_rc = 0;
     tex_t a = mk_tex(15301, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
@@ -12034,6 +12191,8 @@ int main(int argc, char **argv) {
     t_pass_area_guards();
     t_pass_clear_fold();
     t_store_dontcare();
+    t_store_dontcare_control();
+    t_store_dontcare_big();
     t_draw_tex();
     t_pass_depth_shadow();
     t_pass_no_attachment();

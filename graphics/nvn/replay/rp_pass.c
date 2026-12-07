@@ -86,6 +86,7 @@ __attribute__((weak)) void rp_store_plan_hit(int faces, uint64_t bytes) { (void)
 __attribute__((weak)) void rp_store_plan_try(int faces) { (void)faces; }
 __attribute__((weak)) void rp_store_plan_miss(int why) { (void)why; }
 __attribute__((weak)) uint64_t rp_store_plan_take(uint64_t out[12]) { if (out) memset(out, 0, 12 * sizeof *out); return 0; }
+__attribute__((weak)) void rp_store_plan_idx_take(uint64_t out[9]) { if (out) memset(out, 0, 9 * sizeof *out); }
 __attribute__((weak)) void rp_store_plan_note_present(uint64_t ser) { (void)ser; }
 
 // ---------- 提交内 DONT_CARE 前瞻的输入（rp_store_plan.c）----------

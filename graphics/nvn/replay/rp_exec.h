@@ -35,6 +35,7 @@ void rp_store_plan_hit(int faces, uint64_t bytes);
 void rp_store_plan_try(int faces);
 void rp_store_plan_miss(int why);
 uint64_t rp_store_plan_take(uint64_t out[12]);       // rp_present.c 取走打印；取走即清零
+void rp_store_plan_idx_take(uint64_t out[9]);        // 索引失败细分：跳转/调用、指针重复、表满、句柄未登记、延后绑定、绑定表满、资源表满、事件表满、坏记录
 void rp_store_plan_note_present(uint64_t ser);       // 上屏纹理：永不 DONT_CARE
 void rp_pass_store_plan_note(const void *rec, uint8_t color_writes, int depth_write, int stencil_write);
 void rp_pass_store_seed_rt(p_set_rt *out);           // 提交开头把当前目标种进索引
