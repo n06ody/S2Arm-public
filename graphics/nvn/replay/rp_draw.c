@@ -191,10 +191,12 @@ static int samp2_shape_ok(uint16_t r) {
 
 // 录制上下文（rp_rec.h）的定义放在这里而不是 rp_exec.c：android/tests/vk 下几十个夹具只链 rp_draw.c、不链 rp_exec.c。
 static struct rp_rec g_rec_def = { .prim = ~0u, .quads = -1, .raster = -1 };
-__thread struct rp_rec *rp_rec_cur = &g_rec_def;
+__thread struct rp_rec *rp_rec_cur_tls = &g_rec_def;
+_Atomic(struct rp_rec *) g_rec_sub;   // 提交线程自己的上下文地址：提交入口装一次（rp_rec_tls_claim），回放里读它
+void rp_rec_tls_claim(void) { atomic_store_explicit(&g_rec_sub, rp_rec_cur_tls, memory_order_relaxed); }
 void rp_rec_init(struct rp_rec *r) { if (!r) return; memset(r, 0, sizeof *r); r->prim = ~0u; r->quads = -1; r->raster = -1; }
 struct rp_rec *rp_rec_current(void) { return rp_rec_cur; }
-struct rp_rec *rp_rec_install(struct rp_rec *r) { struct rp_rec *o = rp_rec_cur; rp_rec_cur = r ? r : &g_rec_def; return o; }
+struct rp_rec *rp_rec_install(struct rp_rec *r) { struct rp_rec *o = rp_rec_cur; rp_rec_cur_tls = r ? r : &g_rec_def; return o; }
 int rp_rec_on_default(void) { return rp_rec_cur == &g_rec_def; }
 // 录制上下文里的量（rp_rec.h）：宏基于函数开头取的局部 `struct rp_rec *const R = rp_rec_cur;`——
 // rp_rec_cur 是 __thread（安卓动态库走 TLS 描述符），每个函数进来只解一次，不在每笔绘制里反复解。

@@ -24,18 +24,24 @@ CC = os.environ.get('CC', 'cc')
 ENTRY = 'graphics/nvn/replay/rp_entry.c'
 RES = 'graphics/nvn/replay/rp_res.c'
 BUF = 'graphics/nvn/replay/rp_buf.c'
+DRAW = 'graphics/nvn/replay/rp_draw.c'
 EXEC = 'graphics/nvn/replay/rp_exec.c'
 HDR = 'graphics/nvn/replay/rp_exec.h'
+SUB = 'graphics/nvn/replay/rp_submit_thread.h'
 
 mutations = [
     ('池备忘 claim 记错对象', ENTRY,
      [('void rp_pool_tls_claim(void) { atomic_store_explicit(&g_pool_rt, &g_pool_tls, memory_order_relaxed); }',
        'void rp_pool_tls_claim(void) { atomic_store_explicit(&g_pool_rt, &g_pool_own, memory_order_relaxed); }')],
      'rp_pool_tls_is_own() && rp_res_tls_is_own()'),
-    ('快路不看提交线程', HDR,
-     [('return atomic_load_explicit(&g_sub_tp, memory_order_relaxed) == (RP_THREAD_TP() | 1u);',
+    ('快路不看提交线程', SUB,
+     [('return atomic_load_explicit(&g_sub_tp, memory_order_relaxed) == (RP_THREAD_ID() | 1u);',
        'return 1;')],
      'own_other'),
+    ('录制上下文 claim 记错对象', DRAW,
+     [('void rp_rec_tls_claim(void) { atomic_store_explicit(&g_rec_sub, rp_rec_cur_tls, memory_order_relaxed); }',
+       'void rp_rec_tls_claim(void) { atomic_store_explicit(&g_rec_sub, &g_rec_def, memory_order_relaxed); }')],
+     'rp_rec_current() == &rec_ctx'),
     ('池快路命中返回别的对象', ENTRY,
      [('        if (t) return t;   // 同 res_tls：指针没装好就退回本线程那份',
        '        if (t) return &g_pool_own;   // 变异：返回别的对象')],
@@ -44,7 +50,7 @@ mutations = [
 
 others = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',
           *('graphics/nvn/replay/' + x for x in ('rp_split.c', 'rp_copy_t2b.c', 'rp_clear_tex.c', 'rp_draw_tex.c', 'rp_state.c',
-                                                 'rp_pass.c', 'rp_present.c', 'rp_draw.c', 'nvn_unimpl.c')),
+                                                 'rp_pass.c', 'rp_present.c', 'nvn_unimpl.c')),
           'graphics/nvn/gfx/nvn/nvn_tex.c', 'graphics/nvn/gfx/tex/nvn_deswizzle.c']
 flags = ['-O2', '-g', '-Wall', '-Wextra', '-Wno-unused-parameter', '-std=c11', '-D_DEFAULT_SOURCE', '-Werror',
          '-DS2A_TEST_TS_ALLOC', '-DS2A_GPU_LAND_TEST', '-DS2A_TEST_TREG_SCRUB', '-DS2A_TEST_SEL_MEMO',
@@ -61,12 +67,14 @@ def build_others():
         objs.append(str(o))
 
 
-def run(name, target, code, hdr):
+def run(name, target, code, hdr, sub):
     d = OUT / name
     shutil.rmtree(d, ignore_errors=True); d.mkdir(parents=True)
     (d / 'rp_exec.h').write_text(hdr, encoding='utf-8')
+    (d / 'rp_submit_thread.h').write_text(sub, encoding='utf-8')
+    shutil.copyfile(ROOT / 'graphics/nvn/replay/rp_rec.h', d / 'rp_rec.h')   # 它的 quote include 也要落到 d 里的那份 sub 头
     trio = {}
-    for t in (ENTRY, RES, EXEC, BUF):
+    for t in (ENTRY, RES, EXEC, BUF, DRAW):
         text = code if t == target else (ROOT / t).read_text(encoding='utf-8')
         src = d / Path(t).name
         src.write_text(text, encoding='utf-8')
@@ -82,8 +90,8 @@ def run(name, target, code, hdr):
 
 def main():
     build_others()
-    src = {t: (ROOT / t).read_text(encoding='utf-8') for t in (ENTRY, RES, EXEC, HDR)}
-    pos = run('positive', None, None, src[HDR])
+    src = {t: (ROOT / t).read_text(encoding='utf-8') for t in (ENTRY, RES, EXEC, BUF, DRAW, HDR, SUB)}
+    pos = run('positive', None, None, src[HDR], src[SUB])
     if pos.returncode:
         red_exit('正对照没过', pos)
     print('正对照：绿', flush=True)
@@ -95,7 +103,8 @@ def main():
                 raise SystemExit('【红】%s：变异锚点不唯一或不存在（%d 处）：%r' % (name, code.count(old), old[:70]))
             code = code.replace(old, new)
         hdr = code if target == HDR else src[HDR]
-        r = run('m%d' % i, target if target != HDR else None, code if target != HDR else None, hdr)
+        sub = code if target == SUB else src[SUB]
+        r = run('m%d' % i, target if target not in (HDR, SUB) else None, code if target not in (HDR, SUB) else None, hdr, sub)
         out = (r.stdout or '') + (r.stderr or '')
         if r.returncode == 0:
             red_exit('%s：变异体居然通过了' % name, r)

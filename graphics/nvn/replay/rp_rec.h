@@ -17,9 +17,11 @@
 #ifndef S2A_RP_REC_H
 #define S2A_RP_REC_H
 #include <stdint.h>
+#include <stdatomic.h>
 #include "nvn_backend.h"
 #include "rp_shader.h"        // struct rp_prog / RP_PROG_STAGES / RP_PROG_ENT_MAX
 #include "rp_split.h"
+#include "rp_submit_thread.h"   // rp_on_submit_thread：提交线程读普通全局的上下文指针
 
 struct sub;   // 完成后副作用表（rp_exec.c 内部类型）
 
@@ -74,7 +76,19 @@ struct rp_rec {
 };
 
 // 当前线程的录制上下文（缺省 = 串行路径的缺省实例）。
-extern __thread struct rp_rec *rp_rec_cur;
+// 提交线程（持提交锁回放）的那份地址在提交入口装进普通全局（rp_rec_tls_claim），回放里读它、不再解析 TLS 描述符；
+// 别的线程 / 提交外仍读本线程的 TLS。
+extern __thread struct rp_rec *rp_rec_cur_tls;
+extern _Atomic(struct rp_rec *) g_rec_sub;
+void rp_rec_tls_claim(void);
+static inline struct rp_rec *rp_rec_cur_get(void) {
+    if (rp_on_submit_thread()) {
+        struct rp_rec *const r = atomic_load_explicit(&g_rec_sub, memory_order_relaxed);
+        if (r) return r;   // 指针没装好就退回本线程那份，绝不返回空
+    }
+    return rp_rec_cur_tls;
+}
+#define rp_rec_cur (rp_rec_cur_get())
 // 把上下文置成「刚开始一次录制」的初值（并行执行器在 worker 起跑前调；缺省实例已按此初始化）。
 void rp_rec_init(struct rp_rec *r);
 struct rp_rec *rp_rec_current(void);
