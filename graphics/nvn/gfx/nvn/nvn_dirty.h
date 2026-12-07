@@ -24,6 +24,9 @@ int nvn_dirty_log_open(const void *span, uint64_t *ident, uint64_t *cursor);
 // 把游标之后的事件逐条交给 fn（可能重复，调用方按幂等处理），游标前移。返回 0 = 不可用或丢过事件（环绕）：
 // 调用方必须按逐页代号重建自己的状态，再 nvn_dirty_log_open 重新起游标（先起游标、后读代号）。
 int nvn_dirty_log_read(const void *span, uint64_t ident, uint64_t *cursor, void (*fn)(void *user, uintptr_t a, uintptr_t b), void *user);
+// 日志事件序号（信号安全、无锁）：返回最新「已开始」的事件号；*settled = 1 表示没有事件正在追加（ser == pub 的同一快照）。
+// 缺页路径先追加日志、后推页写代号，回放用它在两笔之间判断这段空窗里有没有事件，避免把「日志已记、代号还没推」误判成没变。
+uint64_t nvn_dirty_log_serial(int *settled);
 // addr 所在页此刻只读（之后的写必然缺页、必然进日志）：1 = 是。加保护被并发的解保护挡住时为 0，调用方不能当已同步。
 int nvn_dirty_page_armed(const void *span, const void *addr);
 void nvn_dirty_set_chunk_pages(uint32_t pages);
