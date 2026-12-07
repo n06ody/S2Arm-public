@@ -76,7 +76,7 @@ _Atomic uintptr_t g_sub_tp;   // 正在 nvn_be_submit 里的线程指针（0 = �
 
 static void tls_claim_all(void) {
     atomic_store_explicit(&g_sub_tp, 0, memory_order_relaxed);   // 先关门：别的线程此刻看到「不在提交」就不会读一半的地址
-    rp_pool_tls_claim(); rp_res_tls_claim(); rp_buf_tls_claim(); rp_rec_tls_claim();
+    rp_pool_tls_claim(); rp_res_tls_claim(); rp_buf_tls_claim(); rp_alias_tls_claim(); rp_rec_tls_claim();
     atomic_store_explicit(&g_sub_tp, RP_THREAD_ID() | 1u, memory_order_relaxed);
 }
 long rp_sub_tid(void) { return atomic_load_explicit(&g_sub_tid, memory_order_relaxed); }

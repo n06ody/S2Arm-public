@@ -64,15 +64,15 @@ def run(name, target, code, extra=None, strict=False):
     return subprocess.run([str(exe), '--resolve-memos'], capture_output=True, text=True, cwd=ROOT, timeout=120)
 
 
-ALIAS_COND = 'if (e->gen == gen && e->addr == addr && e->len == len) { g_alias_memo.hits++; return e->phys; }'
+ALIAS_COND = 'if (e->gen == gen && e->addr == addr && e->len == len) { t->hits++; return e->phys; }'
 SERIAL_COND = 'if (e->gen == gen && e->serial == serial) { g_serial_memo.hits++; return e->x; }'
 
 MUTANTS = [
     ('别名备忘忽略表代际', BUF,
-     ALIAS_COND, 'if (e->addr == addr && e->len == len) { g_alias_memo.hits++; return e->phys; }',
+     ALIAS_COND, 'if (e->addr == addr && e->len == len) { t->hits++; return e->phys; }',
      'rp_alias_test_resolve(virt + 0x100, 0x40) == phys + 0x4100'),
     ('别名备忘忽略长度', BUF,
-     ALIAS_COND, 'if (e->gen == gen && e->addr == addr) { g_alias_memo.hits++; return e->phys; }',
+     ALIAS_COND, 'if (e->gen == gen && e->addr == addr) { t->hits++; return e->phys; }',
      'h1 == hz && l1 == lz + 2'),
     ('序号备忘忽略 g_ser_gen', RES,
      SERIAL_COND, 'if (e->serial == serial) { g_serial_memo.hits++; return e->x; }',

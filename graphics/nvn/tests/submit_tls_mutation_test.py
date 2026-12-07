@@ -28,6 +28,7 @@ DRAW = 'graphics/nvn/replay/rp_draw.c'
 EXEC = 'graphics/nvn/replay/rp_exec.c'
 HDR = 'graphics/nvn/replay/rp_exec.h'
 SUB = 'graphics/nvn/replay/rp_submit_thread.h'
+ALIAS = 'graphics/nvn/replay/rp_buf_alias.inc'
 
 mutations = [
     ('池备忘 claim 记错对象', ENTRY,
@@ -46,6 +47,14 @@ mutations = [
      [('        if (t) return t;   // 同 res_tls：指针没装好就退回本线程那份',
        '        if (t) return &g_pool_own;   // 变异：返回别的对象')],
      'rp_pool_tls_is_own() && rp_res_tls_is_own()'),
+    ('别名 TLS claim 记错对象', ALIAS,
+     [('void rp_alias_tls_claim(void) { atomic_store_explicit(&g_alias_rt, &g_alias_tls, memory_order_relaxed); }',
+       'void rp_alias_tls_claim(void) { static struct alias_tls bad; atomic_store_explicit(&g_alias_rt, &bad, memory_order_relaxed); }')],
+     'rp_alias_tls_is_own'),
+    ('别名 TLS 快路不看提交线程', ALIAS,
+     [('    if (rp_on_submit_thread()) {\n        struct alias_tls *const t = atomic_load_explicit',
+       '    if (1) {\n        struct alias_tls *const t = atomic_load_explicit')],
+     'own_other'),
 ]
 
 others = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',
@@ -73,6 +82,8 @@ def run(name, target, code, hdr, sub):
     (d / 'rp_exec.h').write_text(hdr, encoding='utf-8')
     (d / 'rp_submit_thread.h').write_text(sub, encoding='utf-8')
     shutil.copyfile(ROOT / 'graphics/nvn/replay/rp_rec.h', d / 'rp_rec.h')   # 它的 quote include 也要落到 d 里的那份 sub 头
+    if target == ALIAS:
+        (d / Path(ALIAS).name).write_text(code, encoding='utf-8')   # quote include 先找 rp_buf.c 所在目录；必须在编 rp_buf.c 之前落盘
     trio = {}
     for t in (ENTRY, RES, EXEC, BUF, DRAW):
         text = code if t == target else (ROOT / t).read_text(encoding='utf-8')
@@ -90,7 +101,7 @@ def run(name, target, code, hdr, sub):
 
 def main():
     build_others()
-    src = {t: (ROOT / t).read_text(encoding='utf-8') for t in (ENTRY, RES, EXEC, BUF, DRAW, HDR, SUB)}
+    src = {t: (ROOT / t).read_text(encoding='utf-8') for t in (ENTRY, RES, EXEC, BUF, DRAW, HDR, SUB, ALIAS)}
     pos = run('positive', None, None, src[HDR], src[SUB])
     if pos.returncode:
         red_exit('正对照没过', pos)

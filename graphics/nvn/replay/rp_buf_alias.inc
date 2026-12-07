@@ -24,13 +24,32 @@ static uintptr_t g_alias_pub;   // 0：副本不可用，回落锁内
 static struct alias_snap *g_alias_old, *g_alias_deferred;
 
 // 每个读者只写自己的保护槽。登记表只在首次查找、线程退出、收割旧会话时加锁。
+struct alias_reader;
+// 别名表的线程内状态合成一个对象：读者保护槽与 64 格地址换算备忘原先各是一个 _Thread_local，
+// 动态装载的 .so 里每次取址各走一次 tlsdesc；合成一个后只剩一个 TLS 符号。
+enum { ALIAS_MEMO_N = 64 };
+struct alias_memo_ent { uint64_t addr, len, phys, gen; };
+struct alias_tls { struct alias_reader *reader; uint64_t hits, lookups; struct alias_memo_ent e[ALIAS_MEMO_N]; };
+static _Thread_local struct alias_tls g_alias_tls;
+// 提交线程（持提交锁串行）把本线程这份的地址装进普通全局：回放里每笔 resolve 读它，不再解析 TLS 描述符；
+// 别的线程永远读自己那份（与 rp_entry.c / rp_res.c / rp_buf.c 的 claim 同一套约定）。
+static _Atomic(struct alias_tls *) g_alias_rt;
+void rp_alias_tls_claim(void) { atomic_store_explicit(&g_alias_rt, &g_alias_tls, memory_order_relaxed); }
+static inline struct alias_tls *alias_tls_cur(void) {
+    if (rp_on_submit_thread()) {
+        struct alias_tls *const t = atomic_load_explicit(&g_alias_rt, memory_order_relaxed);
+        if (t) return t;   // 指针没装好就退回本线程那份，绝不返回空
+    }
+    return &g_alias_tls;
+}
+#define t_alias_reader (alias_tls_cur()->reader)
+#define g_alias_memo (*alias_tls_cur())
 struct alias_reader { struct alias_reader *next; uintptr_t protected; };
 static pthread_mutex_t g_alias_reader_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct alias_reader *g_alias_readers;
 static pthread_once_t g_alias_reader_once = PTHREAD_ONCE_INIT;
 static pthread_key_t g_alias_reader_key;
 static int g_alias_reader_ready;
-static _Thread_local struct alias_reader *t_alias_reader;
 
 static void alias_reader_drop(void *ptr) {
     struct alias_reader *r = ptr;
@@ -98,9 +117,6 @@ static void alias_reap(void) {   // 持 g_bmu：下一次开提交后，仍被�
 // 每笔 resolve 的地址换算备忘（C 波方案 2）：8E 分时实测每帧 26,025 段缓冲解析，同一批虚拟地址在相邻笔里反复查。
 //   64 格直接映射，键 = 查询地址 + 长度 + 别名表代际；命中直接答物理地址，不再走 RCU 快照 / 锁内二分。
 //   表一变 alias_pub / alias_pub_reset 推进代际，整张备忘一起失效；别名表为空时仍走上面的一次 load 快路径。
-enum { ALIAS_MEMO_N = 64 };
-struct alias_memo_ent { uint64_t addr, len, phys, gen; };
-static _Thread_local struct { uint64_t hits, lookups; struct alias_memo_ent e[ALIAS_MEMO_N]; } g_alias_memo;
 static unsigned alias_memo_slot(uint64_t addr, uint64_t len) {
     const uint64_t h = ((addr >> 12) * UINT64_C(0x9E3779B97F4A7C15)) ^ (len * UINT64_C(0xC2B2AE3D27D4EB4F));
     return (unsigned)(h >> 58) & (ALIAS_MEMO_N - 1);
@@ -113,11 +129,12 @@ int rp_alias_memo_probe(uint64_t addr, uint64_t len) {
 }
 static uint64_t buf_address(uint64_t addr, uint64_t len) {
     if (!__atomic_load_n(&aliases_live, __ATOMIC_ACQUIRE)) return addr;
+    struct alias_tls *const t = alias_tls_cur();   // 一次取址：后面备忘 / 读者槽都从这份来
     const uint64_t gen = __atomic_load_n(&g_alias_gen, __ATOMIC_ACQUIRE);
-    struct alias_memo_ent *e = &g_alias_memo.e[alias_memo_slot(addr, len)];
-    g_alias_memo.lookups++;
-    if (e->gen == gen && e->addr == addr && e->len == len) { g_alias_memo.hits++; return e->phys; }
-    struct alias_reader *r = t_alias_reader ? t_alias_reader : alias_reader_add();
+    struct alias_memo_ent *e = &t->e[alias_memo_slot(addr, len)];
+    t->lookups++;
+    if (e->gen == gen && e->addr == addr && e->len == len) { t->hits++; return e->phys; }
+    struct alias_reader *r = t->reader ? t->reader : alias_reader_add();
     uint64_t out = addr;
     if (r) {
         // 先保护再复读。在同一个 SC 次序中，回收者先撤发布、再查读者槽。
@@ -153,6 +170,9 @@ memo:
     return out;
 }
 uint64_t rp_alias_test_resolve(uint64_t addr, uint64_t len) { return buf_address(addr, len); }   // 宿主用例：直接核换算结果与备忘命中
+#ifdef S2A_GPU_LAND_TEST
+int rp_alias_tls_is_own(void) { return alias_tls_cur() == &g_alias_tls; }   // 用例：快路读的是不是调用线程自己那份
+#endif
 static void alias_stale(struct shadow *s, struct mirror *m, uint64_t at, uint64_t len) {
     if (!m->synced) return;
     ep_bump();

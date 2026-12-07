@@ -1031,7 +1031,7 @@ static void t_program_snapshot_identity(void) {
 static tex_t mk_tex(uint64_t serial, int64_t off, int fmt, uint32_t w, uint32_t h, uint32_t levels, int flags);   // 定义在本文件后面
 static void res_fresh(void);   // 定义在本文件后面
 static void pass_fresh(void);  // 定义在本文件后面
-int rp_pool_tls_is_own(void); int rp_res_tls_is_own(void); int rp_buf_tls_is_own(void);   // 用例：快路指针是不是本线程那份（见 rp_entry.c / rp_res.c / rp_buf.c）
+int rp_pool_tls_is_own(void); int rp_res_tls_is_own(void); int rp_buf_tls_is_own(void); int rp_alias_tls_is_own(void);   // 用例：快路指针是不是本线程那份（见 rp_entry.c / rp_res.c / rp_buf.c / rp_buf_alias.inc）
 // 视图取用窗口（#699）：一笔通道要同时挂多个附件，窗口内取到的缓存视图必须钉住到窗口结束；
 // 窗口一结束它就该能按轮转淘汰（证明窗口只在窗口内起作用，不是永久驻留）。
 static view_t vk_layer(int i) { view_t v; memset(&v, 0, sizeof v); v.set_layers = 1; v.min_layer = (uint16_t)i; v.nlayers = 1; return v; }   // 同一份存储上的第 i 种视图记录（替身不校验层号）
@@ -1393,12 +1393,13 @@ static void res_fresh(void) { rp_res_reset(); memset(g_tmem, 0, sizeof g_tmem); 
 // 提交线程的 TLS 快路（rp_exec.c tls_claim_all → rp_pool_tls_claim / rp_res_tls_claim）：claim 记的必须是
 // 调用线程自己的那份，提交里累计的池查找 / 上传次数在提交结束后（active=0，按 TLS 读）仍看得到。
 // 负对照：claim 记到别的对象（池备忘用 g_pool_own）→ 提交里的查找不在这份 TLS 上，下面的差值少。
+#ifdef S2A_GPU_LAND_TEST   // nvn_res 不定义它，也不链 rp_*_tls_is_own（用例只在 nvn_replay 跑）
 static void *tls_other_thread(void *arg) {
     static struct rp_rec other_rec;
     rp_rec_init(&other_rec);
     struct rp_rec *const save = rp_rec_install(&other_rec);
     int *own = arg;
-    *own = rp_pool_tls_is_own() && rp_res_tls_is_own() && rp_buf_tls_is_own() && rp_rec_current() == &other_rec;
+    *own = rp_pool_tls_is_own() && rp_res_tls_is_own() && rp_buf_tls_is_own() && rp_alias_tls_is_own() && rp_rec_current() == &other_rec;
     rp_rec_install(save);
     return NULL;
 }
@@ -1411,8 +1412,8 @@ static void t_submit_tls_own(void) {
     rp_rec_init(&rec_ctx);
     struct rp_rec *const rec_save = rp_rec_install(&rec_ctx);   // 装一份与缺省不同的上下文：claim 记错对象时下面能看出来
     atomic_store_explicit(&g_sub_tp, RP_THREAD_ID() | 1u, memory_order_relaxed);
-    rp_pool_tls_claim(); rp_res_tls_claim(); rp_buf_tls_claim(); rp_rec_tls_claim();
-    CHECK(rp_pool_tls_is_own() && rp_res_tls_is_own() && rp_buf_tls_is_own());   // claim 记的就是本线程这三份
+    rp_pool_tls_claim(); rp_res_tls_claim(); rp_buf_tls_claim(); rp_alias_tls_claim(); rp_rec_tls_claim();
+    CHECK(rp_pool_tls_is_own() && rp_res_tls_is_own() && rp_buf_tls_is_own() && rp_alias_tls_is_own());   // claim 记的就是本线程这几份
     CHECK(rp_rec_current() == &rec_ctx);                                          // 录制上下文也是（提交里读普通全局）
     {   // 别的线程（不持提交锁）必须用自己的 TLS，不许读走提交线程的 fast 地址
         pthread_t th; int own_other = 0;
@@ -1424,12 +1425,13 @@ static void t_submit_tls_own(void) {
     atomic_store_explicit(&g_sub_tp, 0, memory_order_relaxed);
     rp_pool_memo_stats(&h1, &l1);
     CHECK(l1 - l0 >= 3);                              // 提交里 3 次查找都还在本线程这份上（claim 记错对象时差值为 0）
-    CHECK(rp_pool_tls_is_own() && rp_res_tls_is_own() && rp_buf_tls_is_own());   // 退出提交后仍走本线程 TLS
+    CHECK(rp_pool_tls_is_own() && rp_res_tls_is_own() && rp_buf_tls_is_own() && rp_alias_tls_is_own());   // 退出提交后仍走本线程 TLS
     CHECK(rp_rec_current() == &rec_ctx);                                          // 提交外读回本线程装的这份
     rp_rec_install(rec_save);
     nvn_be_pool_del(g_pmem);
     pass_fresh();
 }
+#endif
 
 // 线性单级二维 CPU 贴图只重传脏行（upload_linear_dirty）：一行 4096 字节 = 一页。第一次整张传；第 10、11、40 页脏 → 两段（y 10 共 2 行、y 40 共 1 行），
 //   内容取新写的；脏页过半 → 整张；位图不可用（-1）→ 整张。
@@ -12213,7 +12215,9 @@ int main(int argc, char **argv) {
     t_pass_rt_continue();
     t_pass_zero_mask();
     t_hot_flags();
+#ifdef S2A_GPU_LAND_TEST
     t_submit_tls_own();
+#endif
     t_sel_memo();
     t_pass_superset();
     t_pass_state_keep();

@@ -11,6 +11,8 @@ enum { PAGE = 4096, SESSIONS = 96, REMAPS = 24, READERS = 4 };
 static uint8_t pool[2 * PAGE];
 static const uint64_t virt = UINT64_C(0x7000000000);
 static _Atomic unsigned pinned, ready, reading, stop, first_read;
+// rp_buf.c 的 rp_on_submit_thread()（rp_submit_thread.h）只看这个全局；本用例不在提交线程里跑，保持 0。
+_Atomic uintptr_t g_sub_tp;
 static _Thread_local int pause_after_pin;
 
 size_t nvn_dirty_page_size(void) { return PAGE; }

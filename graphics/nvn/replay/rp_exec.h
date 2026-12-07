@@ -21,6 +21,7 @@ int rp_in_submit(void);
 void rp_pool_tls_claim(void);
 void rp_res_tls_claim(void);
 void rp_buf_tls_claim(void);
+void rp_alias_tls_claim(void);   // 别名读者槽 / 64 格地址换算备忘（rp_buf_alias.inc）
 // 回放专属数据挪出 TLS 的共享约定：只在 rp_on_submit_thread() 为真时读写普通全局；别的线程一律用自己的 TLS。
 nvn_gpu_cmd rp_side_begin(const char *label);
 uint64_t rp_side_commit(nvn_gpu_cmd c);
