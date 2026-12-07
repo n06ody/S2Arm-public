@@ -6,7 +6,7 @@
 #   回放真去解析的存储地址逐位对账，再检查「只看程序真用到的槽」的引擎判定（nvk_shader.c gfx_ssbo_align）与同一套编号对得上。
 # 门禁间接：android/tests/vk/run.sh 默认档按 standalone/*.sh 通配逐个跑，单独跑用 run.sh --libpack-sbuf-slots
 # 撤改负控（各自必须红在指定断言）：
-#   --negative-replay 把回放按槽号取存储缓冲的地方整体挪一位（rp_draw.c 全部五处 rp_S.ssbo[阶段][src_reg]）；
+#   --negative-replay 把回放按槽号取存储缓冲的地方整体挪一位（rp_draw.c 全部六处 rp_S.ssbo[阶段][src_reg]）；
 #   --negative-lib    把库侧报的槽集合挪一位（libpack_vk.c s2a_libpack_stage_sbuf_slots）；
 #   --negative-engine 把引擎记「哪个槽非对齐」的位挪一位（nvk_shader.c gfx_ssbo_align）；
 #   --negative-stage  把引擎读库时的阶段号换成另一段（nvk_shader.c gfx_ssbo_align）。
@@ -43,7 +43,7 @@ import pathlib, sys
 repo, out, mode = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 if mode == '--negative-replay':
     path, name = repo / 'graphics/nvn/replay/rp_draw.c', 'rp_draw_mutant.c'
-    before, after, count = '&rp_S.ssbo[st][e->src_reg]', '&rp_S.ssbo[st][(e->src_reg + 1) & 15]', 5
+    before, after, count = '&rp_S.ssbo[st][e->src_reg]', '&rp_S.ssbo[st][(e->src_reg + 1) & 15]', 6
 elif mode == '--negative-lib':
     path, name = repo / 'android/native/direct/libpack_vk.c', 'libpack_mutant.c'
     before, after, count = '            mask |= 1u << reg;', '            mask |= 1u << ((reg + 1) & 15);', 1
