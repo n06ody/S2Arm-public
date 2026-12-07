@@ -396,7 +396,7 @@ typedef struct {
     int32_t area_x, area_y; uint32_t area_w, area_h;
     uint8_t occlusion;    // 本通道会计数遮挡查询
     uint8_t fb_fetch;     // 本通道有片元读本像素颜色（各颜色附件格式须有 NVN_GPU_FMT_FB_FETCH）
-    uint8_t _rsv[2];
+    uint16_t store_proven; // bit0..7 颜色、bit8 深度、bit9 模板：回放已同提交静态证明「之后整面 CLEAR 前无读」；置位时即使 feedback 也允许 DONT_CARE
 } nvn_gpu_pass_desc;
 // 一个附件都不挂（ncolor 个槽全空、无深度模板）只在 caps 有 NVN_GPU_CAP_NO_ATTACH_PASS 时合法，此时 w / h 就是帧缓冲尺寸（核心按视口给）。
 // 开 / 关渲染通道。load / store 全由核心定（TBDR 策略在核心）。通道内只许状态 / 绑定 / 绘制 / 遮挡查询。线程：[提交]。出错：粘滞 ORDER / ARG。

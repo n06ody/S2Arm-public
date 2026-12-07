@@ -89,6 +89,7 @@ void rp_op_draw_tex(nvn_gpu_cmd c, const p_draw_tex *o, const void *rec) {
 
     rp_pass_want_layered(c, 0);   // 我们自己的拷贝程序不写层号：不进分层通道
     rp_pass_prepare_draw(c, cmask);   // 只写颜色 0：通道按这一槽开（同 rp_draw 的有效写掩码口径）
+    rp_pass_store_plan_note(NULL, 0, 0, 0);   // draw_tex 不开 DONT_CARE 前瞻：写路径另算，保守 STORE
     if (!rp_pass_begin(c)) { rp_view_pin_end(); nvn_unimpl("draw_tex", "pass_begin_failed", rec); return; }
     if (!rp_pass_slot_attached(0)) { rp_view_pin_end(); nvn_unimpl("draw_tex", "no_color0_target", rec); return; }
     // 裁剪夹到颜色 0 的范围（同 fill_dyn）：交集为空就什么都画不出，不发

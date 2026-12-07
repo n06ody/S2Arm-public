@@ -3335,6 +3335,14 @@ afbc_draw_rebind:;
                                                           color_write_mask, pass_slot_mask(1), 1, g_layer_cur, 1, rec);
         cold_active = cold_prepare(c, &recipe, &direct);
     }
+    {
+        uint8_t cw = 0;
+        for (int i = 0; i < 8; i++) if (color_write_mask >> (4 * i) & 0xf) cw |= (uint8_t)(1u << i);
+        const int stw = rp_S.ds.st && ((rp_S.st_wmask[0] | rp_S.st_wmask[1]) != 0) &&
+            (rp_S.ds.fail_f != NVN_STENCIL_OP_KEEP || rp_S.ds.zfail_f != NVN_STENCIL_OP_KEEP || rp_S.ds.zpass_f != NVN_STENCIL_OP_KEEP ||
+             rp_S.ds.fail_b != NVN_STENCIL_OP_KEEP || rp_S.ds.zfail_b != NVN_STENCIL_OP_KEEP || rp_S.ds.zpass_b != NVN_STENCIL_OP_KEEP);
+        rp_pass_store_plan_note(rec, cw, rp_S.ds.dt && rp_S.ds.dw, stw);
+    }
     if (!rp_pass_begin(c)) { skip("pass_begin_failed", rec); goto draw_done; }
     pass_store_note();
     if (afbc_before != afbc_generation()) goto afbc_draw_retry;

@@ -20,6 +20,24 @@ nvn_gpu_cmd rp_side_begin(const char *label);
 uint64_t rp_side_commit(nvn_gpu_cmd c);
 void nvn_be_read_texels_gpu_stats(uint64_t out[4]);   // rp_entry.c：ReadTexels 读 GPU 内容的读数（次数 / 等之前的活共纳秒 / 最长纳秒 / 读回共纳秒）
 
+// ---------- 提交内存储前瞻（rp_store_plan.c）----------
+// 只接受“同一提交里、同一子资源在任何读 / 续开之前出现整面 CLEAR”的 DONT_CARE；扫到提交尾没有
+// 整面 CLEAR 的记 tail_eof。索引不匹配 / 未知控制流 / 超上限一律 STORE。
+enum {
+    RP_STORE_CLEAR = 0, RP_STORE_READ, RP_STORE_CONTINUE, RP_STORE_PARTIAL,
+    RP_STORE_TAIL, RP_STORE_INDEX, RP_STORE_UNWRITTEN, RP_STORE_WINDOW,
+    RP_STORE_ALIAS, RP_STORE_SHADOW,
+};
+void rp_store_plan_build(const uint64_t *h, int n);   // nvn_be_sub_index：提交开头建索引
+void rp_store_plan_invalidate(void);                // 直接 nvn_be_exec（不走 nvn_be_submit）时作废索引，保守 STORE
+int rp_store_plan_allow(const void *rec, uint64_t ser, uint32_t lv, uint32_t sl, int plane, int written, int *why);
+void rp_store_plan_hit(int faces, uint64_t bytes);
+void rp_store_plan_try(int faces);
+void rp_store_plan_miss(int why);
+uint64_t rp_store_plan_take(uint64_t out[12]);       // rp_present.c 取走打印；取走即清零
+void rp_store_plan_note_present(uint64_t ser);       // 上屏纹理：永不 DONT_CARE
+void rp_pass_store_plan_note(const void *rec, uint8_t color_writes, int depth_write, int stencil_write);
+void rp_pass_store_seed_rt(p_set_rt *out);           // 提交开头把当前目标种进索引
 // ---------- 内存池镜像（rp_buf.c）----------
 // 合法但未绑定的 NVN 存储槽：内部 64 KiB 缓冲（初始全零），不登记 guest 池；会话收尾释放。
 nvn_gpu_buf rp_buf_for_null_storage(void);

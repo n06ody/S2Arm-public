@@ -3328,6 +3328,50 @@ static void attach_swizzle_subresource_case(const char *dir, int srgb) {
 }
 
 // C33：一个 cmd 两个通道；通道 1 清 T 红，通道 2 采样 T 画进 U，U 读回全红。
+// 同提交 DONT_CARE 的后端许可位：store_proven 置位时即使 feedback 开着也落成
+// VK_ATTACHMENT_STORE_OP_DONT_CARE；下一遍整面 CLEAR 覆盖，读回必须是清除值。
+static int g_obs_dontcare_pass; static VkAttachmentStoreOp g_obs_dontcare_store;
+extern __typeof__(vkCreateRenderPass) __real_vkCreateRenderPass;
+VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateRenderPass(VkDevice d, const VkRenderPassCreateInfo *ci,
+                                                         const VkAllocationCallbacks *a, VkRenderPass *out) {
+    VkResult r = __real_vkCreateRenderPass(d, ci, a, out);
+    if (r == VK_SUCCESS && g_obs_dontcare_pass && ci && ci->attachmentCount) {
+        g_obs_dontcare_store = ci->pAttachments[0].storeOp;
+    }
+    return r;
+}
+static void t_store_dontcare(const char *dir) {
+    nvn_gpu_tex T = make_tex(64, 64, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER);
+    nvn_gpu_view vT = make_view(T);
+    uint8_t zero[64 * 64 * 4]; memset(zero, 0, sizeof zero);
+    nvn_gpu_buf rb = make_buf(sizeof zero, NVN_GPU_MEM_SHARED, zero);
+    nvn_gpu_cmd c = begin_cmd();
+    nvn_gpu_err e = {0};
+    nvn_gpu_pass_desc p; memset(&p, 0, sizeof p);
+    p.ncolor = 1; p.color[0].view = vT; p.color[0].load = NVN_GPU_LOAD_CLEAR;
+    p.color[0].store = NVN_GPU_STORE_DONTCARE; p.store_proven = 1;   // 回放静态证明：下一遍整面 CLEAR 前无读
+    p.color[0].clear.f[1] = 1.0f; p.color[0].clear.f[3] = 1.0f;
+    p.w = 64; p.h = 64; p.layers = 1;
+    g_obs_dontcare_pass = 1; g_obs_dontcare_store = VK_ATTACHMENT_STORE_OP_STORE;
+    nvn_gpu_pass_begin(c, &p);
+    fs_draw_solid(c, dir, "solid_green.frag", (const int[4]){0, 0, 64, 64});
+    nvn_gpu_pass_end(c);
+    CHECK(g_obs_dontcare_store == VK_ATTACHMENT_STORE_OP_DONT_CARE, "DONT_CARE 许可位没落成 DONT_CARE：%d", (int)g_obs_dontcare_store);
+    g_obs_dontcare_pass = 0;
+    memset(&p, 0, sizeof p);
+    p.ncolor = 1; p.color[0].view = vT; p.color[0].load = NVN_GPU_LOAD_CLEAR; p.color[0].store = NVN_GPU_STORE_STORE;
+    p.color[0].clear.f[0] = 1.0f; p.color[0].clear.f[3] = 1.0f;
+    p.w = 64; p.h = 64; p.layers = 1;
+    nvn_gpu_pass_begin(c, &p);
+    nvn_gpu_pass_end(c);
+    nvn_gpu_copy_tex_buf(c, T, 0, 0, NULL, rb, 0, 64 * 4, 64 * 64 * 4);
+    nvn_gpu_rc r = nvn_gpu_cmd_commit(c, 9001, on_done, NULL, &e);
+    CHECK(OK(r), "DONT_CARE commit：%d %s", r.code, e.why);
+    CHECK(OK(nvn_gpu_fence_wait(9001, S2A_TEST_FENCE_NS, &e)), "DONT_CARE wait：%d %s", e.rc.code, e.why);
+    expect_rect(buf_cpu(rb), 0, 0, 64, 64, 255, 0, 0, "DONT_CARE 后整面清");
+    nvn_gpu_view_release(vT); nvn_gpu_tex_release(T); nvn_gpu_buf_release(rb, NULL, NULL);
+}
+
 static void t33_two_passes(const char *dir) {
     nvn_gpu_tex T = make_tex(64, 64, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER | NVN_GPU_TEX_SAMPLED);
     nvn_gpu_tex U = make_tex(64, 64, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER);
@@ -11822,6 +11866,16 @@ int main(int argc, char **argv) {
         return g_fail ? 1 : 0;
     }
 #endif
+    if (argc > 2 && !strcmp(argv[2], "--store-dontcare")) {
+        g_desc.host_device = &g_dev; g_desc.app_label = "store-dontcare-test";
+        if (!open_backend()) return 1;
+        t_store_dontcare(argv[1]);
+        nvn_gpu_err e = {0};
+        CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "store-dontcare close：%d %s", e.rc.code, e.why);
+        s2a_vk_device_destroy(&g_dev, 1);
+        printf("store-dontcare failures=%d\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (argc > 2 && !strcmp(argv[2], "--index-only")) {
         g_desc.host_device = &g_dev;
         g_desc.app_label = "index-test";
@@ -12291,6 +12345,7 @@ int main(int argc, char **argv) {
     t33_two_passes(argv[1]);
     t34_two_pass_load(argv[1]);
     t35_three_passes(argv[1]);
+    t_store_dontcare(argv[1]);
     nvn_gpu_err e10;
     CHECK(OK(nvn_gpu_close(5000000000ull, &e10)), "C33–C35 close：%d %s", e10.rc.code, e10.why);
     if (!open_backend()) return 1;

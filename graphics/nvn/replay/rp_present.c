@@ -318,6 +318,7 @@ static uint64_t present_impl(const tex_t *t, double period_s, const int crop[4],
     static long n; RP_TC("s2a.frame", ++n); RP_TB("s2a:present"); uint64_t r = present_impl_(t, period_s, crop, accepted); RP_TE(); return r;
 }
 static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4], int *accepted) {   // period_s：交给回写暂存自动选择（nvn_gpu_land_auto_present）
+    if (t) rp_store_plan_note_present(t->serial);   // 上屏纹理永不 DONT_CARE
     rp_pool_stats_frame();   // 池统计（开关 pool_stats；关着每帧只读一次开关，回放与池查找路径不动）
     rp_tm_frame_end();   // 一帧结束：刚结束的是采样帧就记一帧，再定下一帧要不要逐步计时（分时抽样，#1103）
     pthread_mutex_lock(&g_pmu);
@@ -535,6 +536,13 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
                              "省掉保存（改 NONE）%.1f 面 %.0f KB；改 DONT_CARE 0 面；只读深度 %.1f 个 %.0f KB；省掉载入（深度不挂）%.1f 个 %.0f KB",
                              (double)q[0] / f, (double)q[6] / f, (double)q[7] / f, (double)q[8] / f, (double)q[9] / f, (double)q[10] / f, (double)q[5] / f, (double)q[11] / f,
                              (double)q[1] / f, (double)q[2] / f, (double)q[3] / f, (double)q[4] / f, (double)pf[RP_PERF_P_DSNONE] / f, (double)pf[RP_PERF_P_DSNONE_KB] / f);
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b); }
+                {   // 同提交 DONT_CARE 前瞻（rp_store_plan.c / rp_pass.c pass_begin_colors 的静态证明）：一期只证同提交整面 CLEAR 前无读，tail_eof 是跨提交/跨帧余量
+                    uint64_t q[12] = {0}; rp_store_plan_take(q);
+                    snprintf(b, sizeof b, "分时（同提交 DONT_CARE，每帧）：试 %.1f 面、改 DONT_CARE %.1f 面 %.0f KB；拒因 读 %.1f / 续开 %.1f / 部分清 %.1f / 提交尾 %.1f / 窗口 %.1f / 别名 %.1f / 索引 %.1f / 未写 %.1f / 影子 %.1f",
+                             (double)q[11] / f, (double)q[0] / f, (double)q[1] / f,
+                             (double)q[2] / f, (double)q[3] / f, (double)q[4] / f, (double)q[5] / f,
+                             (double)q[6] / f, (double)q[7] / f, (double)q[8] / f, (double)q[9] / f, (double)q[10] / f);
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b); }
                 if (nvn_gpu_thin_take) {   // 薄通道（常开计数）：a 空通道整段不开（nvk_thin_empty）；b 挂起清除单独落地的原因、纯清除通道改通道外清（nvk_thin_clear）；c 第一笔整片盖满的颜色不载入（nvk_thin_fs）
                     uint64_t q[12] = {0}; nvn_gpu_thin_take(q);

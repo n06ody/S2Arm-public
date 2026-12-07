@@ -7187,7 +7187,9 @@ static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9
         att[a].initialLayout = VK_IMAGE_LAYOUT_GENERAL;
         // 逻辑通道可能在后续 draw 的反馈采样处拆开；内部边界必须保存附件。
         // DONTCARE 允许丢弃，并不要求丢弃，不能在尚未结束的逻辑通道提前丢内容。
-        att[a].storeOp = feedback || d->color[i].store != NVN_GPU_STORE_DONTCARE ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        const int proven = (d->store_proven >> i) & 1;
+        att[a].storeOp = (proven && d->color[i].store == NVN_GPU_STORE_DONTCARE) ? VK_ATTACHMENT_STORE_OP_DONT_CARE :
+                         feedback || d->color[i].store != NVN_GPU_STORE_DONTCARE ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
         if (read_mask & (1u << i)) {
             att[a].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             att[a].storeOp = VK_ATTACHMENT_STORE_OP_NONE_EXT;
@@ -7215,8 +7217,11 @@ static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9
         att[a].loadOp = d->depth.view ? k_load[d->depth.load < 3 ? d->depth.load : 2] : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         att[a].stencilLoadOp = d->stencil.view ? k_load[d->stencil.load < 3 ? d->stencil.load : 2] : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         att[a].initialLayout = VK_IMAGE_LAYOUT_GENERAL;
-        att[a].storeOp = (feedback && (t->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) || (d->depth.view && d->depth.store != NVN_GPU_STORE_DONTCARE) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        att[a].stencilStoreOp = (feedback && (t->aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) || (d->stencil.view && d->stencil.store != NVN_GPU_STORE_DONTCARE) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        const int proven_d = (d->store_proven >> 8) & 1, proven_s = (d->store_proven >> 9) & 1;
+        att[a].storeOp = (proven_d && d->depth.store == NVN_GPU_STORE_DONTCARE) ? VK_ATTACHMENT_STORE_OP_DONT_CARE :
+                         (feedback && (t->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) || (d->depth.view && d->depth.store != NVN_GPU_STORE_DONTCARE) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att[a].stencilStoreOp = (proven_s && d->stencil.store == NVN_GPU_STORE_DONTCARE) ? VK_ATTACHMENT_STORE_OP_DONT_CARE :
+                                (feedback && (t->aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) || (d->stencil.view && d->stencil.store != NVN_GPU_STORE_DONTCARE) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
         if (read_mask & (1u << 8)) {
             // 同一物理深度模板附件的两面都只读；未声明的面也不能 DONT_CARE 写。
             att[a].loadOp = att[a].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;

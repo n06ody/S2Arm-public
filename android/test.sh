@@ -425,6 +425,8 @@ s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/cs_ubo_sampler_mutation_test.p
 # 回放核心负对照（同步自 S2Harmony：回放核心只在本仓改，守它的变异测试一起在这里跑）
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/pass_area_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/thin_pass_mutation_test.py"
+# 提交内 DONT_CARE 前瞻：读 / 部分清 / 续开 / 整面清四个变异各撤一处，t_store_dontcare 必红
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/store_dontcare_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/gwp_seq_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/bind_dirty_split_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/bind_part_mutation_test.py"

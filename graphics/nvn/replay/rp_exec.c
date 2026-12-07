@@ -1237,7 +1237,7 @@ static void post_report(uint64_t addr, uint32_t type) {
     s->p[s->n++] = p; if (type != NVN_COUNTER_TYPE_TIMESTAMP && type != NVN_COUNTER_TYPE_TIMESTAMP_TOP) s->nfx++; pf_add(RP_PERF_FX_REPORT, 1); __atomic_fetch_or(&g_fx_types, 1ull << (type & 63), __ATOMIC_RELAXED);
 }
 
-void nvn_be_sub_index(const uint64_t *h, int n) { (void)h; (void)n; }     // 存储前瞻索引：通道规划接上时再建
+void nvn_be_sub_index(const uint64_t *h, int n) { rp_store_plan_build(h, n); }     // 存储前瞻索引：同一提交内整面 CLEAR 前无读才允许 DONT_CARE
 // 本次提交还没回放的命令列表（nvn_be_submit 每回放一条之前给出它后面的那些；提交做完给 NULL）。首遇推演（rp_draw.c rp_peek.inc）接着当前列表往后看用
 static const uint64_t *g_rest_h; static int g_rest_n;
 void nvn_be_exec_rest(const uint64_t *h, int n) { g_rest_h = h; g_rest_n = n; }
@@ -1671,7 +1671,11 @@ void rp_prefix_test_bind_sync(void *s) { g_test_sync_ref = (const sync_t *)s; }
 void rp_prefix_test_sync(uint64_t *published) { *published = 0; if (g_test_sync_ref) sync_published(g_test_sync_ref, published); }
 #endif
 
-void nvn_be_exec(const uint8_t *p) { rp_split_prescan(p); (void)exec_list(p); }
+void nvn_be_exec(const uint8_t *p) {
+    struct rp_rec *const R = rp_rec_cur;
+    if (!g_in_submit && g_ret_n == 0) rp_store_plan_invalidate();   // 直接 exec 的宿主路径没有提交索引：保守 STORE
+    rp_split_prescan(p); (void)exec_list(p);
+}
 
 // 异步回放估算（docs/harmony/异步回放设计.md §4.1，只读、不改行为）：回放挪出游戏线程后游戏线程能空出多少。
 //   同一线程上一次提交返回 → 这一次提交开始的墙钟记作游戏自己的时间 gap（含游戏线程上的等待；超过 1 秒的当作空闲不计）。

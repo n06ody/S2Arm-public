@@ -73,6 +73,56 @@ static struct {
     uint32_t pass_w, pass_h;    // 实际公共通道尺寸；不跨视图 pin 窗口保存可重录的后端句柄
 } P = {.want_colors = 0xff, .rs = 1.0f, .ds_next_use = 1};
 
+// 只编回放核一部分的宿主夹具 / 平台件可能不链 rp_store_plan.c：给弱定义，缺实现时一律 STORE。
+// 全量回放（安卓 / 鸿蒙 / t_nvn_replay）链 rp_store_plan.c，强定义覆盖这些桩。
+__attribute__((weak)) void rp_store_plan_build(const uint64_t *h, int n) { (void)h; (void)n; }
+__attribute__((weak)) void rp_store_plan_invalidate(void) {}
+__attribute__((weak)) int rp_store_plan_allow(const void *rec, uint64_t ser, uint32_t lv, uint32_t sl, int plane, int written, int *why) {
+    (void)rec; (void)ser; (void)lv; (void)sl; (void)plane; (void)written;
+    if (why) *why = RP_STORE_INDEX;
+    return 0;
+}
+__attribute__((weak)) void rp_store_plan_hit(int faces, uint64_t bytes) { (void)faces; (void)bytes; }
+__attribute__((weak)) void rp_store_plan_try(int faces) { (void)faces; }
+__attribute__((weak)) void rp_store_plan_miss(int why) { (void)why; }
+__attribute__((weak)) uint64_t rp_store_plan_take(uint64_t out[12]) { if (out) memset(out, 0, 12 * sizeof *out); return 0; }
+__attribute__((weak)) void rp_store_plan_note_present(uint64_t ser) { (void)ser; }
+
+// ---------- 提交内 DONT_CARE 前瞻的输入（rp_store_plan.c）----------
+// 开遍那一笔在 rp_draw.c 里把「这一笔会写哪些颜色 / 深度 / 模板」交进来；只对预测会写的面做。
+// rec 为空（draw_tex / 清除开遍 / 宿主直调）时不省。索引本身在 nvn_be_sub_index 建，见 rp_store_plan.c。
+static const void *g_store_rec;
+static uint8_t g_store_color_writes;
+static int g_store_depth_write, g_store_stencil_write;
+void rp_pass_store_plan_note(const void *rec, uint8_t color_writes, int depth_write, int stencil_write) {
+    g_store_rec = rec; g_store_color_writes = color_writes;
+    g_store_depth_write = depth_write; g_store_stencil_write = stencil_write;
+}
+void rp_pass_store_seed_rt(p_set_rt *out) {
+    if (!out) return;
+    if (!P.has_rt) { memset(out, 0, sizeof *out); return; }
+    *out = P.rt;
+}
+static int store_alias_color(int i) {
+    const tex_t *t = P.rt.color[i];
+    for (int j = 0; j < P.rt.n && j < 8; j++)
+        if (j != i && P.rt.color[j] && rp_tex_storage_aliases(t, P.rt.color[j])) return 1;
+    return P.rt.depth && rp_tex_storage_aliases(t, P.rt.depth);
+}
+static int store_alias_depth(void) {
+    for (int j = 0; j < P.rt.n && j < 8; j++)
+        if (P.rt.color[j] && rp_tex_storage_aliases(P.rt.depth, P.rt.color[j])) return 1;
+    return 0;
+}
+static uint64_t store_face_bytes(const tex_t *t, uint32_t w, uint32_t h, uint32_t layers) {
+    if (!t || !w || !h) return 0;
+    nvn_fmt_info fi;
+    if (!nvn_fmt_info_of((uint32_t)t->d.format, &fi) || fi.bw > 1 || fi.bh > 1 || !fi.bytes) return 0;
+    const uint32_t samples = t->d.samples > 1 ? (uint32_t)t->d.samples : 1;
+    return (uint64_t)(w / fi.bw) * (h / fi.bh) * fi.bytes * samples * (layers ? layers : 1);
+}
+
+
 // 视图看到的尺寸（像素）。块压缩基底配非压缩视图（一块当一个像素，见 bc_view）时按块数算：通道、整屏清除判断、清除矩形都用它
 static int bc_view(const tex_t *t, const view_t *v, int has_v, uint32_t *bw, uint32_t *bh);
 static void level_size(const tex_t *t, const view_t *v, int has_v, uint32_t *w, uint32_t *h) {
@@ -1229,15 +1279,19 @@ static int pass_area_safe(const nvn_gpu_pass_desc *d, const uint32_t cw[8], cons
     int count = 0;
     for (uint32_t i = 0; i < d->ncolor; i++) {
         if (!d->color[i].view) continue;
-        if (d->color[i].load != NVN_GPU_LOAD_LOAD || d->color[i].store != NVN_GPU_STORE_STORE ||
+        const int store_ok = d->color[i].store == NVN_GPU_STORE_STORE ||
+            (d->color[i].store == NVN_GPU_STORE_DONTCARE && ((d->store_proven >> i) & 1));
+        if (d->color[i].load != NVN_GPU_LOAD_LOAD || !store_ok ||
             g_shu[i].base || cw[i] != d->w || ch[i] != d->h ||
             !area_attachment_safe(P.rt.color[i], seen, count)) return 0;
         seen[count++] = P.rt.color[i];
     }
     if (d->depth.view || d->stencil.view) {
-        return dw == d->w && dh == d->h && area_attachment_safe(P.rt.depth, seen, count) &&
-            (!d->depth.view || (d->depth.load == NVN_GPU_LOAD_LOAD && d->depth.store == NVN_GPU_STORE_STORE)) &&
-            (!d->stencil.view || (d->stencil.load == NVN_GPU_LOAD_LOAD && d->stencil.store == NVN_GPU_STORE_STORE));
+        const int ds_ok = (!d->depth.view || (d->depth.load == NVN_GPU_LOAD_LOAD &&
+            (d->depth.store == NVN_GPU_STORE_STORE || (d->depth.store == NVN_GPU_STORE_DONTCARE && ((d->store_proven >> 8) & 1))))) &&
+            (!d->stencil.view || (d->stencil.load == NVN_GPU_LOAD_LOAD &&
+            (d->stencil.store == NVN_GPU_STORE_STORE || (d->stencil.store == NVN_GPU_STORE_DONTCARE && ((d->store_proven >> 9) & 1)))));
+        return dw == d->w && dh == d->h && area_attachment_safe(P.rt.depth, seen, count) && ds_ok;
     }
     return count != 0;
 }
@@ -1338,6 +1392,34 @@ static int thin_clear_outside(nvn_gpu_cmd c, const nvn_gpu_pass_desc *d) {
     return 1;
 }
 
+static void store_plan_color(nvn_gpu_pass_desc *d, int i, const tex_t *t, int shadow, uint32_t w, uint32_t h, uint32_t layers) {
+    if (!g_store_rec || !P.ds_draw_open || !(P.colors >> i & 1)) return;
+    if (!(g_store_color_writes >> i & 1)) { rp_store_plan_miss(RP_STORE_UNWRITTEN); return; }
+    rp_store_plan_try(1);
+    if (shadow) { rp_store_plan_miss(RP_STORE_SHADOW); return; }
+    if (store_alias_color(i)) { rp_store_plan_miss(RP_STORE_ALIAS); return; }
+    uint64_t ser; uint32_t lv, sl;
+    slot_id(t, P.rt.has_cview[i], &P.rt.cview[i], &ser, &lv, &sl);
+    int why = RP_STORE_INDEX;
+    if (!rp_store_plan_allow(g_store_rec, ser, lv, sl, 0, 1, &why)) { rp_store_plan_miss(why); return; }
+    d->color[i].store = NVN_GPU_STORE_DONTCARE;
+    d->store_proven |= (uint16_t)(1u << i);
+    rp_store_plan_hit(1, store_face_bytes(t, w, h, layers));
+}
+static void store_plan_ds(nvn_gpu_pass_desc *d, int plane, int written, uint32_t w, uint32_t h, uint32_t layers) {
+    if (!g_store_rec || !P.ds_draw_open || !P.rt.depth) return;
+    if (!written) { rp_store_plan_miss(RP_STORE_UNWRITTEN); return; }
+    rp_store_plan_try(1);
+    if (store_alias_depth()) { rp_store_plan_miss(RP_STORE_ALIAS); return; }
+    uint64_t ser; uint32_t lv, sl;
+    slot_id(P.rt.depth, P.rt.has_dview, &P.rt.dview, &ser, &lv, &sl);
+    int why = RP_STORE_INDEX;
+    if (!rp_store_plan_allow(g_store_rec, ser, lv, sl, plane, 1, &why)) { rp_store_plan_miss(why); return; }
+    if (plane == 1) { d->depth.store = NVN_GPU_STORE_DONTCARE; d->store_proven |= (uint16_t)(1u << 8); }
+    else { d->stencil.store = NVN_GPU_STORE_DONTCARE; d->store_proven |= (uint16_t)(1u << 9); }
+    rp_store_plan_hit(1, store_face_bytes(P.rt.depth, w, h, layers));
+}
+
 static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int clear_only) {
     const int area_want = P.area_want;
     P.area_want = 0;   // 只给下一次开遍，解析附件失败也不能遗留给独立清除。
@@ -1404,6 +1486,7 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
         if (pk >= 0) { color_value(i, g_pk[pk].rgba, &d.color[i].clear); taken[ntake++] = pk; }
         level_size(t, &P.rt.cview[i], P.rt.has_cview[i], &cw[i], &ch[i]);
         extent_min(&d.w, &d.h, cw[i], ch[i]);   // 只统计掩码 / 去重 / 视图解析后真正挂入的附件
+        if (!clear_only) store_plan_color(&d, i, t, kind, cw[i], ch[i], lay_n);
     }
     d.ncolor = (uint32_t)P.rt.n; d.layers = lay_n;
     P.na_w = P.na_h = 0; P.na_from_rt = 0;
@@ -1431,6 +1514,8 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
         if (d.depth.view || d.stencil.view) {
             level_size(P.rt.depth, &P.rt.dview, P.rt.has_dview, &dw, &dh);
             extent_min(&d.w, &d.h, dw, dh);
+            if (!clear_only && d.depth.view) store_plan_ds(&d, 1, g_store_depth_write, dw, dh, lay_n);
+            if (!clear_only && d.stencil.view) store_plan_ds(&d, 2, g_store_stencil_write, dw, dh, lay_n);
         }
     }
     PB(RP_PERF_PB_VIEW);
@@ -1607,7 +1692,7 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
     if (!(mf ? g_fl_state_keep : nvn_plat_flag("nvk_state_keep", 1))) rp_dirty_all();   // 旧行为：通道边界 = 状态边界，已发给后端的管线 / 动态状态 / 绑定全部重发
     return 1;
 }
-int rp_pass_begin(nvn_gpu_cmd c) { P.ds_draw_open = 1; const int r = pass_begin_colors(c, P.want_colors, P.want_layered, 0); P.ds_draw_open = 0; return r; }
+int rp_pass_begin(nvn_gpu_cmd c) { P.ds_draw_open = 1; const int r = pass_begin_colors(c, P.want_colors, P.want_layered, 0); P.ds_draw_open = 0; g_store_rec = NULL; return r; }
 // 绘制前调（rp_pass_prepare_draw 之前）：这一笔的程序写不写层号。开着的通道分层与否和它不同就收掉重开
 // （同 iOS nvn_mtl.m draw：g_pass.layered != g_rp_layered 时 rp_end）。不写层号的绘制不进分层通道：
 // 分层通道里没写层号的图元一律落第 0 层，结果相同，但只为写层号的程序付多层帧缓冲的代价。

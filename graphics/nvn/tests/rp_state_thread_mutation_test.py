@@ -12,7 +12,7 @@ import cc_cache  # noqa: E402
 REPO = pathlib.Path(__file__).resolve().parents[3]
 CORE = ['graphics/nvn/replay/' + x for x in (
     'rp_exec.c', 'rp_copy_t2b.c', 'rp_clear_tex.c', 'rp_draw_tex.c', 'rp_state.c', 'rp_entry.c', 'rp_res.c', 'rp_buf.c',
-    'rp_pass.c', 'rp_present.c', 'rp_draw.c', 'rp_split.c', 'nvn_unimpl.c')]
+    'rp_pass.c', 'rp_store_plan.c', 'rp_present.c', 'rp_draw.c', 'rp_split.c', 'nvn_unimpl.c')]
 CORE += ['graphics/nvn/gfx/nvn/nvn_tex.c', 'graphics/nvn/gfx/tex/nvn_deswizzle.c']
 TEST = ['graphics/nvn/tests/t_rp_state.c', 'graphics/nvn/tests/nvn_clear_view_unused.c']
 FLAGS = ['-O1', '-g', '-std=c11', '-D_DEFAULT_SOURCE', '-DS2A_TEST_TS_ALLOC', '-DS2A_GPU_LAND_TEST', '-DS2A_TEST_TREG_SCRUB', '-DS2A_RP_STATE_TEST',
