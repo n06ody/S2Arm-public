@@ -3157,8 +3157,14 @@ static int treg_snap_lockfree(int id, tex_t *t, view_t *v, int *has_v, int *ok) 
     if (rok) { if (t) *t = tmp.t; if (v) *v = tmp.v; if (has_v) *has_v = rhv; }
     return 1;
 }
+#ifdef S2A_TEST_TREG_SCRUB
+uint64_t s2a_treg_snap_calls;   // 宿主单测：这个入口被调了多少次（每笔调试历史快照的锁 / 拷贝计数）
+#endif
 int rp_tex_snap_by_id(int id, tex_t *t, view_t *v, int *has_v) {
     int ok = 0;
+#ifdef S2A_TEST_TREG_SCRUB
+    s2a_treg_snap_calls++;
+#endif
     if (g_treg_lf < 0 || !(++g_treg_lfk & 255)) g_treg_lf = nvn_plat_flag("nvk_treg_lockfree", 0) != 0;   // 每 256 次重读：局内可轮臂
     if (g_treg_lf) {
         if (treg_snap_lockfree(id, t, v, has_v, &ok)) { s2a_treg_lf_hits++; return ok; }

@@ -66,6 +66,7 @@ static int g_flag_vf_key = 1;      // 用例设：开关 nvk_vf_key 的值（缺
 static int g_flag_ub_steal = -1;   // 用例设：开关 nvk_ub_fill_steal（-1 = 缺省）；rp_draw 缓存它，换值后要 pass_fresh（会话重开清缓存）
 static int g_flag_plan_full;
 static int g_flag_misc_fast = -1;
+static int g_flag_dump;   // 用例设：调试开关 nvk_dump（dump_chain 的绘制历史）
 static int g_hot_flag_reads;   // 每笔绘制要看的三个开关（nvk_clear_park / nvk_pass_area / nvk_split_pass）被读了多少次
 static int g_flag_ub_opt = -1;     // 用例设：开关 nvk_ub_opt（-1 = 缺省）
 static int g_pass_flag_reads;  // 开通道 / 换目标路径上待缓存的开关被读了多少次
@@ -106,6 +107,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "pool_stats")) return g_flag_pool_stats;
     if (!strcmp(name, "nvk_spill")) return g_flag_spill;
     if (!strcmp(name, "nvk_pass_plan_full")) return g_flag_plan_full;
+    if (!strcmp(name, "nvk_dump")) return g_flag_dump;
     if (!strcmp(name, "nvk_misc_fast")) { if (g_flag_misc_fast >= 0) return g_flag_misc_fast; const char *e = getenv("T_MISC_FAST"); return e ? atoi(e) : dflt; }
     if (!strcmp(name, "nvk_state_keep") || !strcmp(name, "nvk_rt_cont") || !strcmp(name, "nvk_clear_only_attachments") ||
         !strcmp(name, "nvk_diag_load_dontcare") || !strcmp(name, "nvk_diag_store_dontcare") || !strcmp(name, "nvk_diag_fs_dontcare")) g_pass_flag_reads++;
@@ -11386,6 +11388,42 @@ static void t_ubo_dirty_split(int split, int indirect) {
 }
 
 #endif
+// 调试绘制历史只在 dump / 逐笔抓帧真开着时记：缺省渲染路径不再为每笔在 g_rmu 下按句柄表拷整份 tex_t。
+//   关：两笔采样绘制 0 次 rp_tex_snap_by_id、0 条历史；开：两笔各 1 次、历史 2 条且记下的采样序号正确（dump_chain 追得到）。
+#ifdef S2A_TEST_TREG_SCRUB
+extern uint64_t s2a_treg_snap_calls;
+extern uint32_t rp_test_hist_count(void);
+extern uint64_t rp_test_hist_latest_tex(void);
+static void t_hist_gate(void) {
+    const int saved_misc = g_flag_misc_fast;
+    g_flag_misc_fast = 0;
+    samp_par sp; memset(&sp, 0, sizeof sp);
+    tex_t t = mk_tex(17001, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    for (int on = 0; on <= 1; on++) {
+        g_flag_dump = on; pass_fresh(); g_resolve_rc = g_cresolve_rc = 0;
+        nvn_be_reg_tex(7, &t, NULL); nvn_be_reg_samp(3, &sp);
+        stream s = {0}; q_env(&s);
+        g_fprog.nent[1] = 1;
+        g_fprog.ent[1][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_TEX_SAMP, .src_kind = NVN_RB_TEX, .src_reg = 5,
+                                                 .src_reg2 = UINT16_MAX, .count = 1, .access = NVN_GPU_ACC_R};
+        g_fprog.dtt[1][0] = NVN_TEXTURE_TARGET_2D + 1;
+        p_bind_handles *bh = put(&s, OP_BIND_TEX, sizeof *bh); bh->stage = 1; bh->first = 5; bh->n = 1; bh->h[0] = 7 | 3 << 20;
+        const int draws = g_gdraws;
+        q_draw(&s); q_draw(&s); end(&s);
+        const uint64_t snap0 = s2a_treg_snap_calls; const uint32_t hist0 = rp_test_hist_count();
+        submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        const uint64_t snaps = s2a_treg_snap_calls - snap0; const uint32_t hist = rp_test_hist_count() - hist0;
+        printf("hist gate dump=%d: draws %d snaps=%llu hist=%u latest_tex=%llu\n", on, g_gdraws - draws,
+               (unsigned long long)snaps, hist, (unsigned long long)rp_test_hist_latest_tex());
+        CHECK(g_gdraws == draws + 2);
+        if (!on) CHECK(snaps == 0 && hist == 0);
+        else CHECK(snaps == 2 && hist == 2 && rp_test_hist_latest_tex() == t.serial);
+        CHECK(nvn_unimpl_kinds() == 0);
+    }
+    g_flag_dump = 0; g_flag_misc_fast = saved_misc; pass_fresh();
+}
+#endif
+
 // #324：回放线程零碎开销（开关 nvk_misc_fast，缺省 0）：索引解析同环境复用 / 合批、超集前瞻早退与自采样缓存、开通道开关缓存与批量标 GPU 写。
 static void t_misc_fast(void) {
     const int saved_misc = g_flag_misc_fast, saved_pf = g_flag_plan_full;
@@ -11841,6 +11879,9 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--frec-gputex")) { t_frec_gputex_load(); t_frec_gputex_3d(); t_frec_end_cmp(); t_frec_memd(); t_frec_reg_changes(); t_frec_pass_reset(); t_frec_img_diff(); printf("frec gputex: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--pin-tmp-owner")) { t_pin_tmp_owner(); printf("pin tmp owner: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--view-memo-tmp")) { t_view_memo_tmp(); printf("view memo tmp: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+#ifdef S2A_TEST_TREG_SCRUB
+    if (argc > 1 && !strcmp(argv[1], "--hist-gate")) { t_hist_gate(); printf("hist gate: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+#endif
     if (argc > 1 && !strcmp(argv[1], "--cbuf-device-range")) { t_cbuf_device_range(); printf("CBUF range: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--ds-none")) { g_flag_ds_none = 1; t_ds_next_stale_clear(); printf("ds none: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--sync-mid")) { t_sync_mid(); printf("sync mid: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
@@ -12059,6 +12100,9 @@ int main(int argc, char **argv) {
     t_pool_stats();
     t_frame_take_delta();
     t_misc_fast();
+#ifdef S2A_TEST_TREG_SCRUB
+    t_hist_gate();
+#endif
     t_graphics_cbuf_prep_before_pass();   // 图形阶段常量缓冲的 GPU 待写回必须在开通道前解析（本 PR）
     if (argc > 1 && t_table(argv[1])) g_fail++;
     t_tex_bl_dirty_rects();

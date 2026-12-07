@@ -1131,13 +1131,19 @@ void rp_bind_tm_take2(uint64_t *drv, uint64_t *buf, uint64_t *rest) { *drv = g_b
 void rp_bind_tm_take3(uint64_t *alloc, uint64_t *copy) { *alloc = g_bt[6]; *copy = g_bt[7]; g_bt[6] = g_bt[7] = 0; }   // 暂存申请 / 内容拷贝（见 alloc_copy）
 
 
-// 调试读回用的绘制历史（见文件后部 dump_chain）
+// 调试读回用的绘制历史（见文件后部 dump_chain）。只有 dump（nvk_dump）或逐笔抓帧（nvk_capture_frame）真开着才记：
+// 否则每笔都要在 g_rmu 下按句柄表取整份 tex_t 快照（8E 实测 0.4–0.9 ms/f），而没有任何渲染路径读这份历史。
 enum { HIST_N = 4096, HIST_TEX = 12, DUMP_MAX = 48 };
 static struct { uint64_t target, tex[HIST_TEX]; } g_hist[HIST_N]; static uint32_t g_hist_n;
+static int g_hist_on;   // 调试历史开关：会话开始按 nvk_dump 定，之后 dump 一被请求就置 1（上屏线程写、提交线程读）
 static void hist_note(uint64_t target, const uint64_t *tex, int ntex) {
     uint32_t i = g_hist_n++ % HIST_N; g_hist[i].target = target; memset(g_hist[i].tex, 0, sizeof g_hist[i].tex);
     for (int k = 0; k < ntex && k < HIST_TEX; k++) g_hist[i].tex[k] = tex[k];
 }
+#ifdef S2A_TEST_TREG_SCRUB
+uint32_t rp_test_hist_count(void) { return g_hist_n < HIST_N ? g_hist_n : HIST_N; }
+uint64_t rp_test_hist_latest_tex(void) { return g_hist_n ? g_hist[(g_hist_n - 1) % HIST_N].tex[0] : 0; }
+#endif
 // 弱链接[replay]：rp_sample_pin_begin
 // 弱链接[replay]：rp_sample_pin_end
 #pragma weak rp_sample_pin_begin
@@ -3483,7 +3489,9 @@ afbc_draw_rebind:;
             snprintf(b, sizeof b, "  片元自带常量：[%.3g %.3g %.3g %.3g][%.3g %.3g %.3g %.3g]", (double)f[0], (double)f[1], (double)f[2], (double)f[3], (double)f[4], (double)f[5], (double)f[6], (double)f[7]);
             nvn_plat_log(NVN_PLAT_LOG_INFO, "draw", b); } }
     }
-    { uint64_t ts4[HIST_TEX]; int nt = 0;
+    { const int cap_on = __atomic_load_n(&g_cap_on, __ATOMIC_ACQUIRE);
+      const int hist_on = __atomic_load_n(&g_hist_on, __ATOMIC_ACQUIRE);
+      if (cap_on || hist_on) { uint64_t ts4[HIST_TEX]; int nt = 0;
       for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && nt < HIST_TEX; i++) { const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
           if (e->src_kind != NVN_RB_TEX || e->count > 1) continue;
           if (reuse && e->count == 1 && e->cls == NVN_GPU_RES_TEX_SAMP && e->src_reg2 == UINT16_MAX &&
@@ -3493,14 +3501,16 @@ afbc_draw_rebind:;
           }
           uint64_t h = graphics_tex_handle(st, e->src_reg); tex_t snap; view_t sv; int hv;
           if (rp_tex_snap_by_id(h ? (int)(h & 0xFFFFF) : rp_S.tex_base, &snap, &sv, &hv)) ts4[nt++] = snap.serial; }
-      int noted = 0;
-      for (int k = 0; k < rt->n; k++) if (rt->color[k]) { hist_note(rt->color[k]->serial, ts4, nt); noted = 1; }   // 每个颜色目标各记一条：多目标的绘制，第二个以后的目标也要能往上追
-      if (!noted) hist_note(rt->depth ? rt->depth->serial : 0, ts4, nt);
-      if (__atomic_load_n(&g_cap_on, __ATOMIC_ACQUIRE)) {
+      if (hist_on) {
+          int noted = 0;
+          for (int k = 0; k < rt->n; k++) if (rt->color[k]) { hist_note(rt->color[k]->serial, ts4, nt); noted = 1; }   // 每个颜色目标各记一条：多目标的绘制，第二个以后的目标也要能往上追
+          if (!noted) hist_note(rt->depth ? rt->depth->serial : 0, ts4, nt);
+      }
+      if (cap_on) {
           char geo[200]; snprintf(geo, sizeof geo, "%u\t%u\t%u\t%d\t%u\t%.0f,%.0f,%.0fx%.0f\t%d:%d,%d,%dx%d\t%d%d%d%d\t%u", prim, count, a.instances, di ? di->base_vertex : (int)a.first, a.base_instance,
                    dyn.vp[0][0], dyn.vp[0][1], dyn.vp[0][2], dyn.vp[0][3], dyn.has_sc, dyn.sc[0], dyn.sc[1], dyn.sc[2], dyn.sc[3], (int)rp_S.ds.dt, (int)rp_S.ds.dw, (int)rp_S.ds.df, (int)rp_S.ds.st, (unsigned)rp_S.poly.cull);
           if (rp_rec_trace()) { char tb[160]; snprintf(tb, sizeof tb, "DRAW\t%02x%02x/%02x%02x\t#%llu\t混%#x 深测%d写%d", rp_S.skey[0][0], rp_S.skey[0][1], rp_S.skey[1][0], rp_S.skey[1][1], (unsigned long long)(rt->n && rt->color[0] ? rt->color[0]->serial : 0), (unsigned)rp_S.color.blend_en, (int)rp_S.ds.dt, (int)rp_S.ds.dw); rp_rec_note(tb); }
-          rec_draw(rt, ts4, nt, geo, di ? di->base_vertex : (int64_t)a.first, count, di != NULL); cap_draw(c, rt, ts4, nt); } }
+          rec_draw(rt, ts4, nt, geo, di ? di->base_vertex : (int64_t)a.first, count, di != NULL); cap_draw(c, rt, ts4, nt); } } }
     rp_pso_dirty = rp_dss_dirty = 0; memset(rp_args_dirty, 0, sizeof rp_args_dirty); memset(rp_bind_dirty, 0, sizeof rp_bind_dirty);
     if (split_ubo) memset(rp_args_ubo, 0, sizeof rp_args_ubo);
     g_draws++;
@@ -3543,7 +3553,7 @@ static void dump_done(void *user, const nvn_gpu_done *d) {
 }
 // 上屏线程只登记「要读回」；真正的读回在提交线程上、一次提交收尾时做（时间线的值只有提交线程能发）
 static uint64_t g_dump_serial, g_dump_frame;
-void rp_debug_dump_request(uint64_t present_serial, uint64_t frame) { __atomic_store_n(&g_dump_frame, frame, __ATOMIC_RELEASE); __atomic_store_n(&g_dump_serial, present_serial, __ATOMIC_RELEASE); }
+void rp_debug_dump_request(uint64_t present_serial, uint64_t frame) { __atomic_store_n(&g_hist_on, 1, __ATOMIC_RELEASE); __atomic_store_n(&g_dump_frame, frame, __ATOMIC_RELEASE); __atomic_store_n(&g_dump_serial, present_serial, __ATOMIC_RELEASE); }
 static void dump_chain(uint64_t present_serial, uint64_t frame, uint64_t *fence);
 void rp_debug_dump_poll(uint64_t *fence) {
     uint64_t s = __atomic_exchange_n(&g_dump_serial, 0, __ATOMIC_ACQ_REL);
@@ -4353,6 +4363,8 @@ done:
 
 void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = g_draws; if (skips) *skips = g_skips; }
 void rp_draw_reset(void) { struct rp_rec *const R = rp_rec_cur; g_prebind.cmd = NULL; g_land_bound = -1; rp_access_reset(&g_compute_access); g_compute_access_on = -1; g_ndispatch_access = 0; g_caps_ok = 0; g_ubf_w = 0; g_ubf_done = 0; g_ubf_top_t = 0; memset(g_ubf, 0, sizeof g_ubf); memset(g_ubf_hot, 0, sizeof g_ubf_hot); g_ubf_steal = -1; g_arena_reason_n = 0; g_arena_reason_full = 0; rp_peek_reset(); g_misc_fast = -1; g_ib_c.ok = 0; g_sup_c.ok = 0;   // 会话重开：能力表重新取
+    g_hist_on = nvn_plat_flag("nvk_dump", 0) != 0; g_hist_n = 0;   // 调试历史：会话开始按 nvk_dump 定；旧的绘制历史不跨会话
+
     g_spill_on = -1; g_spill_said = 0;
     rp_tm_reset();   // 分时抽样的开关也重新读（#1103）
     memset(g_ind_drv_ok, 0, sizeof g_ind_drv_ok); memset(g_ind_drv, 0, sizeof g_ind_drv); memset(g_lb, 0, sizeof g_lb);   // #941
