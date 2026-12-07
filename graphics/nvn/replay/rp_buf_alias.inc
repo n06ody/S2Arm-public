@@ -14,43 +14,106 @@ static size_t alias_lower_bound(uint64_t addr) {
     }
     return lo;
 }
-// 别名表的无锁读（开关 nvk_alias_rcu，缺省关，每 4096 次重读，局内可切）：游戏用了虚拟映射后表一直非空，
-//   buf_address 每次（rp_buf_gpu_pending / resolve 每个缓冲）都锁 g_bmu 二分查找——鸿蒙剖析里这把锁约占回放线程 1.7%。
-//   写者（持 g_bmu，改映射时才有，很少）改完表就发布一份不可变副本；读者原子取指针、不加锁查。换下的副本留到会话收尾再放（读者可能还在用）。
-struct alias_snap { size_t n; struct buf_alias a[]; };
-static struct alias_snap *g_alias_pub;   // 最新副本（NULL = 没有，读者走锁）
-static struct alias_snap **g_alias_old; static size_t g_alias_nold, g_alias_cold;   // 换下的副本，g_bmu 下
-static int g_alias_rcu = -1; static unsigned g_alias_rcu_k;
-uint64_t rp_alias_rcu_hits;   // 无锁答出的次数（单测读）
-void rp_alias_rcu_test_reset(void) { g_alias_rcu = -1; }
-static void alias_pub(void) {   // 持 g_bmu：每次改完 aliases / alias_count 调
-    struct alias_snap *s = malloc(sizeof *s + alias_count * sizeof *aliases);
-    if (s) { s->n = alias_count; if (alias_count) memcpy(s->a, aliases, alias_count * sizeof *aliases); }
-    struct alias_snap *old = __atomic_exchange_n(&g_alias_pub, s, __ATOMIC_ACQ_REL);   // 分配失败发布 NULL：读者回落锁内
-    if (!old) return;
-    if (g_alias_nold == g_alias_cold) {
-        const size_t c = g_alias_cold ? g_alias_cold * 2 : 16; struct alias_snap **q = realloc(g_alias_old, c * sizeof *q);
-        if (!q) return;   // 记不下就不放（宁可漏一点内存，不放读者可能还在读的）
-        g_alias_old = q; g_alias_cold = c;
-    }
-    g_alias_old[g_alias_nold++] = old;
+// 写者在 g_bmu 下发布不可变副本。退下的副本随会话进入待回收链，
+// 到下一次提交开窗才检查读者；链节点随副本分配，收尾不分配也不会漏记。
+struct alias_snap { struct alias_snap *next; size_t n; struct buf_alias a[]; };
+static uintptr_t g_alias_pub;   // 0：副本不可用，回落锁内
+static struct alias_snap *g_alias_old, *g_alias_deferred;
+
+// 每个读者只写自己的保护槽。登记表只在首次查找、线程退出、收割旧会话时加锁。
+struct alias_reader { struct alias_reader *next; uintptr_t protected; };
+static pthread_mutex_t g_alias_reader_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct alias_reader *g_alias_readers;
+static pthread_once_t g_alias_reader_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_alias_reader_key;
+static int g_alias_reader_ready;
+static _Thread_local struct alias_reader *t_alias_reader;
+
+static void alias_reader_drop(void *ptr) {
+    struct alias_reader *r = ptr;
+    pthread_mutex_lock(&g_alias_reader_mu);
+    struct alias_reader **p = &g_alias_readers;
+    while (*p && *p != r) p = &(*p)->next;
+    if (*p) *p = r->next;
+    pthread_mutex_unlock(&g_alias_reader_mu);
+    free(r);
 }
-static void alias_pub_reset(void) {   // 持 g_bmu、会话收尾：没有读者了
-    free(__atomic_exchange_n(&g_alias_pub, (struct alias_snap *)NULL, __ATOMIC_ACQ_REL));
-    for (size_t i = 0; i < g_alias_nold; i++) free(g_alias_old[i]);
-    free(g_alias_old); g_alias_old = NULL; g_alias_nold = g_alias_cold = 0;
+static void alias_reader_init(void) {
+    g_alias_reader_ready = pthread_key_create(&g_alias_reader_key, alias_reader_drop) == 0;
+}
+static struct alias_reader *alias_reader_add(void) {
+    if (pthread_once(&g_alias_reader_once, alias_reader_init) || !g_alias_reader_ready) return NULL;
+    struct alias_reader *r = calloc(1, sizeof *r);
+    if (!r) return NULL;
+    if (pthread_setspecific(g_alias_reader_key, r)) { free(r); return NULL; }
+    pthread_mutex_lock(&g_alias_reader_mu);
+    r->next = g_alias_readers;
+    g_alias_readers = r;
+    pthread_mutex_unlock(&g_alias_reader_mu);
+    t_alias_reader = r;
+    return r;
+}
+
+static void alias_exchange(struct alias_snap *s) {   // 持 g_bmu
+    struct alias_snap *old = (struct alias_snap *)__atomic_exchange_n(&g_alias_pub, (uintptr_t)s, __ATOMIC_SEQ_CST);
+    if (old) { old->next = g_alias_old; g_alias_old = old; }
+}
+static void alias_pub(void) {   // 持 g_bmu：先发布，再让首个读者看到别名已启用
+    struct alias_snap *s = NULL;
+    if (alias_count && alias_count <= (SIZE_MAX - sizeof *s) / sizeof *aliases) {
+        s = malloc(sizeof *s + alias_count * sizeof *aliases);
+        if (s) { s->n = alias_count; memcpy(s->a, aliases, alias_count * sizeof *aliases); }
+    }
+    alias_exchange(s);   // 分配失败发布 0：锁内表仍是真值
+    __atomic_store_n(&aliases_live, alias_count != 0, __ATOMIC_RELEASE);
+}
+static void alias_pub_reset(void) {   // 持 g_bmu：停止发布，本次不收割
+    alias_exchange(NULL);
+    __atomic_store_n(&aliases_live, 0, __ATOMIC_RELEASE);
+    while (g_alias_old) {
+        struct alias_snap *s = g_alias_old;
+        g_alias_old = s->next;
+        s->next = g_alias_deferred;
+        g_alias_deferred = s;
+    }
+}
+static void alias_reap(void) {   // 持 g_bmu：下一次开提交后，仍被读者保护的副本留待再查
+    if (!g_alias_deferred) return;
+    pthread_mutex_lock(&g_alias_reader_mu);
+    struct alias_snap **p = &g_alias_deferred;
+    while (*p) {
+        struct alias_snap *s = *p;
+        struct alias_reader *r = g_alias_readers;
+        while (r && __atomic_load_n(&r->protected, __ATOMIC_SEQ_CST) != (uintptr_t)s) r = r->next;
+        if (r) p = &s->next;
+        else { *p = s->next; free(s); }
+    }
+    pthread_mutex_unlock(&g_alias_reader_mu);
 }
 static uint64_t buf_address(uint64_t addr, uint64_t len) {
     if (!__atomic_load_n(&aliases_live, __ATOMIC_ACQUIRE)) return addr;
-    const unsigned k = __atomic_load_n(&g_alias_rcu_k, __ATOMIC_RELAXED); __atomic_store_n(&g_alias_rcu_k, k + 1, __ATOMIC_RELAXED);   // 只作抽样重读
-    if (g_alias_rcu < 0 || !(k & 4095)) g_alias_rcu = nvn_plat_flag("nvk_alias_rcu", 0) != 0;
-    const struct alias_snap *sn = g_alias_rcu ? __atomic_load_n(&g_alias_pub, __ATOMIC_ACQUIRE) : NULL;
-    if (sn) {
-        size_t lo = 0, hi = sn->n;
-        while (lo < hi) { const size_t mid = lo + (hi - lo) / 2; if (sn->a[mid].hi <= addr) lo = mid + 1; else hi = mid; }
-        if (lo < sn->n && sn->a[lo].lo <= addr && len <= sn->a[lo].hi - addr) addr = sn->a[lo].phys + (addr - sn->a[lo].lo);
-        __atomic_store_n(&rp_alias_rcu_hits, __atomic_load_n(&rp_alias_rcu_hits, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
-        return addr;
+    struct alias_reader *r = t_alias_reader ? t_alias_reader : alias_reader_add();
+    if (r) {
+        // 先保护再复读。在同一个 SC 次序中，回收者先撤发布、再查读者槽。
+        // 查槽时若没看见本读者，复读就不能再用已经撤下的副本。
+        uintptr_t token;
+        do {
+            token = __atomic_load_n(&g_alias_pub, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&r->protected, token, __ATOMIC_SEQ_CST);
+        } while (token != __atomic_load_n(&g_alias_pub, __ATOMIC_SEQ_CST));
+        if (token) {
+#ifdef S2A_TEST_ALIAS_RCU
+            void rp_test_alias_snapshot_pinned(void);
+            rp_test_alias_snapshot_pinned();
+#endif
+            const struct alias_snap *s = (const struct alias_snap *)token;
+            size_t lo = 0, hi = s->n;
+            while (lo < hi) { const size_t mid = lo + (hi - lo) / 2; if (s->a[mid].hi <= addr) lo = mid + 1; else hi = mid; }
+            if (lo < s->n && s->a[lo].lo <= addr && len <= s->a[lo].hi - addr)
+                addr = s->a[lo].phys + (addr - s->a[lo].lo);
+            __atomic_store_n(&r->protected, 0, __ATOMIC_RELEASE);
+            return addr;
+        }
     }
     pthread_mutex_lock(&g_bmu);
     size_t i = alias_lower_bound(addr);
@@ -117,7 +180,6 @@ int rp_buf_alias_set(uint64_t at, uint64_t len, uint64_t phys) {
         struct buf_alias a = {at, end, phys, (uintptr_t)pool};
         alias_dirty(&a, at, end);
     }
-    __atomic_store_n(&aliases_live, alias_count != 0, __ATOMIC_RELEASE);
     alias_pub();
     pthread_mutex_unlock(&g_bmu);
     return 1;

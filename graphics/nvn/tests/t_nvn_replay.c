@@ -99,7 +99,6 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_linear_wb")) { g_lwb_dflt = dflt; return g_flag_linear_wb < 0 ? dflt : g_flag_linear_wb; }
     if (!strcmp(name, "nvk_linear_upload")) { g_lup_dflt = dflt; return g_flag_linear_upload < 0 ? dflt : g_flag_linear_upload; }
     if (!strcmp(name, "nvk_gwp_seq")) { const char *e = getenv("T_GWP"); return e ? atoi(e) : dflt; }
-    if (!strcmp(name, "nvk_alias_rcu")) { const char *e = getenv("T_ALIAS"); return e ? atoi(e) : dflt; }
     if (!strcmp(name, "nvk_ts_true")) return g_flag_ts_true < 0 ? dflt : g_flag_ts_true;
     if (!strcmp(name, "nvk_buf_dirtylog")) return g_flag_buf_dirtylog < 0 ? dflt : g_flag_buf_dirtylog;
     if (!strcmp(name, "nvk_land_noresync")) return g_flag_land_noresync < 0 ? dflt : g_flag_land_noresync;
@@ -3932,25 +3931,20 @@ static void t_gpu_pending_pools(void) {
 
 // nvk_gwp_seq（rp_buf.c 第一段无锁快照）：开着时上面的用例从快照答出（计数涨），关着时一次都不走；
 //   表满：70 个池同时挂着未落地写（快照只装 64 个）时，最后登记的那个池照样判为有，没登记的池判为无。
-// nvk_alias_rcu（rp_buf_alias.inc 别名表无锁读）：虚拟段映射到物理池后，经虚拟地址问「有没有未落地写」要按映射换算；
-//   改映射（撤掉 / 换到别处）之后立刻按新映射答；开着时无锁那条路真被走到（计数涨），关着时一次都不走。
+// 别名表无锁读：经虚拟地址查未落地写，重映射和撤销要立即按新表回答。并发读者的宽限期见 t_alias_rcu.c。
 static void t_alias_rcu(void) {
     extern uint64_t rp_buf_gpu_write_note(uint64_t, uint64_t, uint64_t *);
     extern void rp_buf_gpu_write_land(uint64_t, uint64_t, int);
     extern int rp_buf_gpu_pending(uint64_t, uint64_t);
     extern int rp_buf_alias_set(uint64_t, uint64_t, uint64_t);
-    extern uint64_t rp_alias_rcu_hits; extern void rp_alias_rcu_test_reset(void);
-    const char *e = getenv("T_ALIAS"); const int on = e && atoi(e);
     static uint8_t phys[8192] __attribute__((aligned(4096))), virt[8192] __attribute__((aligned(4096)));
     const uint64_t P = (uint64_t)(uintptr_t)phys, V = (uint64_t)(uintptr_t)virt;
-    rp_alias_rcu_test_reset();
     nvn_be_shutdown_session(); nvn_unimpl_reset(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; g_buf_cpu_auto = 1;
     nvn_be_pool_add(phys, sizeof phys);
     nvn_be_sub_begin();
     nvn_gpu_buf x = NULL;
     CHECK(rp_buf_resolve(&g_fake_cmd, P, 64, &x, NULL) == 1);
     uint64_t k = 0; const uint64_t id = rp_buf_gpu_write_note(P + 4096 + 128, 16, &k); CHECK(id != 0);
-    const uint64_t h0 = rp_alias_rcu_hits;
     CHECK(rp_buf_alias_set(V, 4096, P + 4096) == 1);                       // 虚拟前 4 KB → 物理后 4 KB
     CHECK(rp_buf_gpu_pending(V + 128, 16) && !rp_buf_gpu_pending(V + 512, 16));
     CHECK(rp_buf_alias_set(V, 4096, P) == 1);                              // 改映射到物理前 4 KB：那里没有未落地写
@@ -3959,7 +3953,6 @@ static void t_alias_rcu(void) {
     CHECK(rp_buf_gpu_pending(V + 128, 16));
     CHECK(rp_buf_alias_set(V, 4096, 0) == 1);                              // 撤映射：虚拟地址不在任何池里
     CHECK(!rp_buf_gpu_pending(V + 128, 16));
-    CHECK(on ? rp_alias_rcu_hits > h0 : rp_alias_rcu_hits == h0);
     rp_buf_gpu_write_land(k, id, 0);
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     nvn_be_pool_del(phys); nvn_be_shutdown_session(); g_buf_cpu_auto = 0;

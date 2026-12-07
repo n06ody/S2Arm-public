@@ -1109,7 +1109,6 @@ void rp_buf_pool_gone(const void *mem) {
         if (aliases[i].pool != k) aliases[kept++] = aliases[i];
     alias_count = kept;
     alias_pub();
-    __atomic_store_n(&aliases_live, kept != 0, __ATOMIC_RELEASE);
     struct shadow *s = nvn_hm_del(&g_shadow, &k);
 #ifdef S2A_GPU_LAND_TEST
     extern void rp_test_pool_gone(void);
@@ -1133,6 +1132,7 @@ void rp_buf_hold_begin(void) {
     const int mode = (int)nvn_plat_flag("nvk_mirror_disjoint", 0);
     const int exact = rp_pass_is_open && rp_pool_mirror_epoch && mode != 0;
     pthread_mutex_lock(&g_bmu);
+    alias_reap();
     g_hold = 1; g_hold_tid = pthread_self();
     g_exact_on = exact; g_exact_mode = mode; g_exact_unknown = 0;
     if (exact) {
@@ -1181,7 +1181,6 @@ void rp_buf_reset(void) {
     g_null_storage = NULL;
     free(aliases); aliases = NULL; alias_count = alias_cap = 0;
     alias_pub_reset();
-    __atomic_store_n(&aliases_live, 0, __ATOMIC_RELEASE);
     free(g_act); g_act = NULL; g_nact = g_cact = g_act_all = 0;
     actr_pub();
     free(g_shadow.keys); free(g_shadow.vals); nvn_hm_init(&g_shadow, 8); g_mirror_cur = 0;
