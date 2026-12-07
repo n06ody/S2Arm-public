@@ -76,7 +76,7 @@ MUT = (lambda I,S,B,R:[
 ('按类开：不看掩码',I,'return g_sm_mode == 1 && (g_sm_mask >> s & 1); }','return g_sm_mode == 1; }'),
 ('段：不看日志序号',I,'p->e.dirty != now.dirty || p->e.lser != now.lser ? SMW_DIRTY','p->e.dirty != now.dirty ? SMW_DIRTY'),
 ('贴图：不看日志序号',R,'t->lser != vt_lser(&st_) || ',''),
-('段：不看日志写到一半',I,'p->ok = g_sm_mode && !big && !p->e.lbusy; }','p->ok = g_sm_mode && !big; }'),
+('段：不看日志写到一半',I,'p->ok = !big && !p->e.lbusy; }','p->ok = !big; }'),
 ('贴图：不看日志写到一半',R,' || (g_vt.cpu && g_vt.lbusy)) return 0;',') return 0;'),
 ('段：不看提交',I,'p->e.sub != now.sub ? SMW_SUB','0 ? SMW_SUB'),
 ('段：不看解析代号',I,'p->e.ep != now.ep ? SMW_EPOCH','0 ? SMW_EPOCH'),
@@ -119,7 +119,7 @@ MUT = (lambda I,S,B,R:[
 ('顶点流：新段不清已发','graphics/nvn/replay/rp_draw.c',"if (g_sm.sent_c != c || g_sm.sent_all != rp_V.all) { g_sm.sent_c = c; g_sm.sent_all = rp_V.all; g_sm.sent = 0; }","if (g_sm.sent_c != c) { g_sm.sent_c = c; g_sm.sent = 0; }"),
 ('跟踪：采样预绑定复用不报','graphics/nvn/replay/rp_draw.c',"            rp_view_track_note(slot->cpu);","            (void)slot;"),
 ('顶点流：已发不比偏移','graphics/nvn/replay/rp_draw.c',"g_sm.sent_vb[i] == vb_buf[i] && g_sm.sent_vo[i] == vb_off[i]","g_sm.sent_vb[i] == vb_buf[i]"),
-('存储：不看地址','graphics/nvn/replay/rp_draw.c',"same_list(SM_SB, c, (uint32_t)nb, nb, ba, bl, g_prog)","same_list(SM_SB, c, (uint32_t)nb, 0, ba, bl, g_prog)"),
+('存储：不看地址','graphics/nvn/replay/rp_draw.c',"same_list(SM_SB, c, (uint32_t)nb, nb, ba, bl, g_prog, &sb_env)","same_list(SM_SB, c, (uint32_t)nb, 0, ba, bl, g_prog, &sb_env)"),
 ])('graphics/nvn/replay/rp_draw_same.inc','graphics/nvn/replay/rp_state.c','graphics/nvn/replay/rp_buf.c','graphics/nvn/replay/rp_res.c')
 print('【负对照开始】', flush=True)
 for name, f, a, b in MUT:
