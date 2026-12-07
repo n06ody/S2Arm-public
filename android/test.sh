@@ -425,6 +425,8 @@ s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/pass_area_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/thin_pass_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/gwp_seq_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/bind_dirty_split_mutation_test.py"
+# 驱动段内容键瘦身：首实例 / 长度 / 地址 / 句柄值 / 分离贴图少比任一有效字段必错误命中，没地址槽长度不归一必少命中（纯宿主 C）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/drv_key_trim_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/bind_part_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/hot_cheap_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/view_reuse_mutation_test.py"

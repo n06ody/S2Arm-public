@@ -343,7 +343,83 @@ static void t_res_bind_fast(void) {
     pass_fresh();
 }
 
-// ---------- ③ B2 换管线按布局立脏（rp_draw.c）----------
+// ---------- ③ B5 驱动段内容键：只把真正进段内容的字段算进去 ----------
+// 顶点阶段布局 [DRV0, DRV2]，同一段里逐笔改状态，核 SLICE_HIT 与绑定的驱动段内容：
+//   ① 首笔：DRV0 / DRV2 各建一片；
+//   ② 只改没地址的 SSBO 槽长度（图形填段跳过它）：内容不变，DRV0 / DRV2 都命中（+2）——修前长度进键，DRV0 会重做；
+//   ③ 改有地址槽的长度：DRV0 必须重做（+1），内容里的长度跟着变；DRV2 不受影响；
+//   ④ 改 base_instance：DRV0 必须重做（+1），驱动段 0x644 跟着变；
+//   ⑤ 改有地址槽的地址（长度不变）：DRV0 必须重做（+1），表里的地址跟着变；
+//   ⑥⑦⑧⑨ 改贴图 / 采样器 / 图像 / 分离贴图句柄：DRV2 必须重做（+1），对应表项跟着变；
+//   ⑩ 再改一次没地址槽的长度：两片都命中（+2），内容仍是上一笔的值。
+static void t_res_drv_key_trim(void) {
+    pass_fresh(); res_fresh();
+    g_resolve_rc = g_cresolve_rc = 0; g_alt_prog = NULL; g_gdraws = 0;
+    memset(g_pmem, 0, sizeof g_pmem); g_arena_used = 0;
+    uint64_t A = (uint64_t)(uintptr_t)g_pmem + PG;
+    res_prog_min();
+    g_fprog.nent[0] = 2;
+    g_fprog.ent[0][0].cls = NVN_GPU_RES_UBO; g_fprog.ent[0][0].src_kind = NVN_RB_DRV0;
+    g_fprog.ent[0][1].cls = NVN_GPU_RES_UBO; g_fprog.ent[0][1].src_kind = NVN_RB_DRV2;
+    tex_t rtt = mk_tex(940, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    stream s = {0}; put_set_rt(&s, &rtt, NULL);
+    p_bind_buf *bb = put(&s, OP_BIND_SSBO, sizeof *bb); bb->stage = 0; bb->index = 0; bb->addr = A; bb->size = 64;
+    p_bind_handles *bh = put(&s, OP_BIND_TEX, sizeof *bh); bh->stage = 0; bh->first = 5; bh->n = 1; bh->h[0] = 0x111;
+    bh = put(&s, OP_BIND_SAMP, sizeof *bh); bh->stage = 0; bh->first = 0; bh->n = 1; bh->h[0] = 0x222;
+    bh = put(&s, OP_BIND_IMG, sizeof *bh); bh->stage = 0; bh->first = 2; bh->n = 1; bh->h[0] = 0x333;
+    p_draw *dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->instances = 1;
+    size_t off[10]; int nd = 0; off[nd++] = s.n;
+    bb = put(&s, OP_BIND_SSBO, sizeof *bb); bb->stage = 0; bb->index = 1; bb->size = 64;             // ② 没地址的槽：长度不进内容
+    dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->instances = 1; off[nd++] = s.n;
+    bb = put(&s, OP_BIND_SSBO, sizeof *bb); bb->stage = 0; bb->index = 0; bb->addr = A; bb->size = 128; // ③ 有地址槽的长度
+    dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->instances = 1; off[nd++] = s.n;
+    dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->instances = 1; dn->base_instance = 9; off[nd++] = s.n;   // ④ 首实例
+    bh = put(&s, OP_BIND_TEX, sizeof *bh); bh->stage = 0; bh->first = 5; bh->n = 1; bh->h[0] = 0x444; // ⑤ 组合贴图
+    dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->instances = 1; off[nd++] = s.n;
+    bh = put(&s, OP_BIND_SAMP, sizeof *bh); bh->stage = 0; bh->first = 0; bh->n = 1; bh->h[0] = 0x555; // ⑥ 采样器
+    dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->instances = 1; off[nd++] = s.n;
+    bh = put(&s, OP_BIND_IMG, sizeof *bh); bh->stage = 0; bh->first = 2; bh->n = 1; bh->h[0] = 0x666; // ⑦ 图像
+    dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->instances = 1; off[nd++] = s.n;
+    bh = put(&s, OP_BIND_TEX, sizeof *bh); bh->stage = 0; bh->first = 128; bh->n = 1; bh->h[0] = 0x777; // ⑧ 分离贴图
+    dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->instances = 1; off[nd++] = s.n;
+    bb = put(&s, OP_BIND_SSBO, sizeof *bb); bb->stage = 0; bb->index = 0; bb->addr = A + PG; bb->size = 128; // ⑨ 有地址槽的地址
+    dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->instances = 1; off[nd++] = s.n;
+    bb = put(&s, OP_BIND_SSBO, sizeof *bb); bb->stage = 0; bb->index = 1; bb->size = 128;             // ⑩ 再改没地址槽的长度
+    dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->instances = 1; off[nd++] = s.n;
+    end(&s);
+    memset(g_bind_calls, 0, sizeof g_bind_calls);
+    nvn_be_sub_begin();
+    const op_hdr eh = {OP_END, 8}; uint8_t sv[8]; uint64_t pf[RP_PERF_N];
+    for (int i = 0; i < nd; i++) {
+        memcpy(sv, s.b + off[i], 8); memcpy(s.b + off[i], &eh, 8);
+        rp_perf_take(pf);
+        nvn_be_exec(i ? s.b + off[i - 1] : s.b);
+        memcpy(s.b + off[i], sv, 8);
+        rp_perf_take(pf);
+        const uint64_t hits = pf[RP_PERF_BIND_SLICE_HIT];
+        CHECK(g_nfb[0] == 2 && g_fb[0][0].u.b.buf == &g_arena_buf && g_fb[0][1].u.b.buf == &g_arena_buf);
+        const uint32_t *d0 = (const uint32_t *)(g_arena + g_fb[0][0].u.b.off);
+        const uint32_t *d2 = (const uint32_t *)(g_arena + g_fb[0][1].u.b.off);
+        switch (i) {
+        case 0: CHECK(g_gdraws == 1 && hits == 0); CHECK(d0[0x110 / 4] == (uint32_t)A && d0[0x118 / 4] == 64 && d0[0x644 / 4] == 0); break;
+        case 1: CHECK(hits == 2); break;                                                       // 没地址槽长度：两片都不重做
+        case 2: CHECK(hits == 1); CHECK(d0[0x118 / 4] == 128); break;                          // 有地址槽长度：DRV0 重做
+        case 3: CHECK(hits == 1); CHECK(d0[0x644 / 4] == 9); break;                            // 首实例
+        case 4: CHECK(hits == 1); CHECK(d2[0x48 / 4] == 0x444); break;                         // 组合贴图 5
+        case 5: CHECK(hits == 1); CHECK(d2[0x568 / 4] == 0x555); break;                        // 采样器 0
+        case 6: CHECK(hits == 1); CHECK(d2[0x130 / 4] == 0x666); break;                        // 图像 2
+        case 7: CHECK(hits == 1); CHECK(d2[0x168 / 4] == 0x777); break;                        // 分离贴图 0
+        case 8: CHECK(hits == 1); CHECK(d0[0x110 / 4] == (uint32_t)(A + PG)); break;           // 地址
+        case 9: CHECK(hits == 2); CHECK(d0[0x118 / 4] == 128); break;
+        }
+    }
+    CHECK(g_gdraws == nd);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_tex_release(&rtt);
+    pass_fresh();
+}
+
+// ---------- ④ B2 换管线按布局立脏（rp_draw.c）----------
 // 用的是「换管线之后这一笔被裁剪掉」的路径：绘制没发出，rp_args_dirty 留在原地，正好核对换管线时立了什么脏。
 //   ① 基线（程序 A）；
 //   ② 换成程序对象 B（布局与 A 相同）：布局等同 → 一个阶段的绑定都不立脏；
@@ -982,6 +1058,7 @@ int main(int argc, char **argv) {
     t_res_tex_unarmed();
     t_linear_unarmed_retry();
     t_res_bind_fast();
+    t_res_drv_key_trim();
     t_res_pipe_layout();
     t_res_tex_before_pool();
     t_res_tex_window_gpu();
