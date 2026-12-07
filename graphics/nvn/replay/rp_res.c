@@ -260,6 +260,29 @@ static void rev_all(void) { __atomic_fetch_add(&g_rev_all, 1, __ATOMIC_SEQ_CST);
 static uint64_t g_ser_gen = 1;                              // 任何「序号 → 存储」映射变了就 +1：各贴图号缓存的视图据此重验
 static inline void ser_gen_bump(void) { __atomic_add_fetch(&g_ser_gen, 1, __ATOMIC_RELEASE); }
 uint64_t rp_tex_ser_gen(void) { return __atomic_load_n(&g_ser_gen, __ATOMIC_ACQUIRE); }
+// 序号 → 存储的 64 格直接映射备忘（C 波方案 2）：8E 分时实测每帧 20,354 次贴图内容检查，同一批序号在相邻笔里反复查 g_by_serial。
+//   键 = 序号 + g_ser_gen；所有「序号 → 存储」映射的改动都已经 ser_gen_bump（put / del / 批量注销 / 会话重置），
+//   删除后同序号重建也会换代号，备忘不会把旧 rp_tex * 交出去。只记命中，查不到（新序号）照旧走哈希表。
+enum { SERIAL_MEMO_N = 64 };
+struct serial_memo_ent { uint64_t serial, gen; struct rp_tex *x; };
+static _Thread_local struct { uint64_t hits, lookups; struct serial_memo_ent e[SERIAL_MEMO_N]; } g_serial_memo;
+static unsigned serial_memo_slot(uint64_t serial) { return (unsigned)((serial * UINT64_C(0x9E3779B97F4A7C15)) >> 58) & (SERIAL_MEMO_N - 1); }
+static struct rp_tex *by_serial_fast(uint64_t serial) {
+    const uint64_t gen = __atomic_load_n(&g_ser_gen, __ATOMIC_ACQUIRE);
+    struct serial_memo_ent *e = &g_serial_memo.e[serial_memo_slot(serial)];
+    g_serial_memo.lookups++;
+    if (e->gen == gen && e->serial == serial) { g_serial_memo.hits++; return e->x; }
+    struct rp_tex *x = nvn_hm_get(&g_by_serial, &serial);
+    if (x) { e->serial = serial; e->gen = gen; e->x = x; }
+    return x;
+}
+void rp_serial_memo_stats(uint64_t *hits, uint64_t *lookups) { if (hits) *hits = g_serial_memo.hits; if (lookups) *lookups = g_serial_memo.lookups; }
+void rp_serial_memo_test_reset(void) { memset(&g_serial_memo, 0, sizeof g_serial_memo); }
+int rp_serial_memo_probe(uint64_t serial) {
+    const struct serial_memo_ent *e = &g_serial_memo.e[serial_memo_slot(serial)];
+    return e->gen == __atomic_load_n(&g_ser_gen, __ATOMIC_ACQUIRE) && e->serial == serial && e->x;
+}
+const void *rp_serial_test_resolve(uint64_t serial) { return by_serial_fast(serial); }   // 宿主用例：直接核「删除后同序号不得交旧存储」
 static uint32_t g_zero_pend_n;                              // 全表当前带 zero_pending 的存储数（持 g_rmu 改，无锁快判）
 static inline void zero_pend_set(struct rp_tex *x, uint8_t v) {
     if (x->zero_pending == v) return;
@@ -2155,7 +2178,7 @@ static struct rp_tex *tex_resolve_locked(const tex_t *t, nvn_gpu_cmd c, int plai
     if (!t || !t->serial) return NULL;
     const int tm_ = rp_tm();
     const uint64_t r1_ = tm_ ? res_now() : 0;
-    struct rp_tex *x = nvn_hm_get(&g_by_serial, &t->serial);
+    struct rp_tex *x = by_serial_fast(t->serial);
     if (!x) {
         rp_perf_add(RP_PERF_RES_NEW, 1); new_size_note(t->d.width, t->d.height);
         int track_linear = 0;

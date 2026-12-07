@@ -5,6 +5,9 @@ struct buf_alias { uint64_t lo, hi, phys, pool; };
 static struct buf_alias *aliases;
 static size_t alias_count, alias_cap;
 static int aliases_live;
+// 别名表代际：表一变就推进。buf_address 的 64 格直接映射备忘据此整体失效，池指针 / 映射区被复用时不会答旧物理地址。
+static uint64_t g_alias_gen = 1;
+static inline void alias_gen_bump(void) { __atomic_add_fetch(&g_alias_gen, 1, __ATOMIC_RELEASE); }
 static size_t alias_lower_bound(uint64_t addr) {
     size_t lo = 0, hi = alias_count;
     while (lo < hi) {
@@ -65,10 +68,12 @@ static void alias_pub(void) {   // 持 g_bmu：先发布，再让首个读者看
         if (s) { s->n = alias_count; memcpy(s->a, aliases, alias_count * sizeof *aliases); }
     }
     alias_exchange(s);   // 分配失败发布 0：锁内表仍是真值
+    alias_gen_bump();    // 先发布新副本、再推进代际：拿到新代际的读者一定看得到新副本，旧代际的备忘条目随即作废
     __atomic_store_n(&aliases_live, alias_count != 0, __ATOMIC_RELEASE);
 }
 static void alias_pub_reset(void) {   // 持 g_bmu：停止发布，本次不收割
     alias_exchange(NULL);
+    alias_gen_bump();   // 同 alias_pub：先撤发布、再推进代际
     __atomic_store_n(&aliases_live, 0, __ATOMIC_RELEASE);
     while (g_alias_old) {
         struct alias_snap *s = g_alias_old;
@@ -90,9 +95,30 @@ static void alias_reap(void) {   // 持 g_bmu：下一次开提交后，仍被�
     }
     pthread_mutex_unlock(&g_alias_reader_mu);
 }
+// 每笔 resolve 的地址换算备忘（C 波方案 2）：8E 分时实测每帧 26,025 段缓冲解析，同一批虚拟地址在相邻笔里反复查。
+//   64 格直接映射，键 = 查询地址 + 长度 + 别名表代际；命中直接答物理地址，不再走 RCU 快照 / 锁内二分。
+//   表一变 alias_pub / alias_pub_reset 推进代际，整张备忘一起失效；别名表为空时仍走上面的一次 load 快路径。
+enum { ALIAS_MEMO_N = 64 };
+struct alias_memo_ent { uint64_t addr, len, phys, gen; };
+static _Thread_local struct { uint64_t hits, lookups; struct alias_memo_ent e[ALIAS_MEMO_N]; } g_alias_memo;
+static unsigned alias_memo_slot(uint64_t addr, uint64_t len) {
+    const uint64_t h = ((addr >> 12) * UINT64_C(0x9E3779B97F4A7C15)) ^ (len * UINT64_C(0xC2B2AE3D27D4EB4F));
+    return (unsigned)(h >> 58) & (ALIAS_MEMO_N - 1);
+}
+void rp_alias_memo_stats(uint64_t *hits, uint64_t *lookups) { if (hits) *hits = g_alias_memo.hits; if (lookups) *lookups = g_alias_memo.lookups; }
+void rp_alias_memo_test_reset(void) { memset(&g_alias_memo, 0, sizeof g_alias_memo); }
+int rp_alias_memo_probe(uint64_t addr, uint64_t len) {
+    const struct alias_memo_ent *e = &g_alias_memo.e[alias_memo_slot(addr, len)];
+    return e->gen == __atomic_load_n(&g_alias_gen, __ATOMIC_ACQUIRE) && e->addr == addr && e->len == len;
+}
 static uint64_t buf_address(uint64_t addr, uint64_t len) {
     if (!__atomic_load_n(&aliases_live, __ATOMIC_ACQUIRE)) return addr;
+    const uint64_t gen = __atomic_load_n(&g_alias_gen, __ATOMIC_ACQUIRE);
+    struct alias_memo_ent *e = &g_alias_memo.e[alias_memo_slot(addr, len)];
+    g_alias_memo.lookups++;
+    if (e->gen == gen && e->addr == addr && e->len == len) { g_alias_memo.hits++; return e->phys; }
     struct alias_reader *r = t_alias_reader ? t_alias_reader : alias_reader_add();
+    uint64_t out = addr;
     if (r) {
         // 先保护再复读。在同一个 SC 次序中，回收者先撤发布、再查读者槽。
         // 查槽时若没看见本读者，复读就不能再用已经撤下的副本。
@@ -110,18 +136,23 @@ static uint64_t buf_address(uint64_t addr, uint64_t len) {
             size_t lo = 0, hi = s->n;
             while (lo < hi) { const size_t mid = lo + (hi - lo) / 2; if (s->a[mid].hi <= addr) lo = mid + 1; else hi = mid; }
             if (lo < s->n && s->a[lo].lo <= addr && len <= s->a[lo].hi - addr)
-                addr = s->a[lo].phys + (addr - s->a[lo].lo);
+                out = s->a[lo].phys + (addr - s->a[lo].lo);
             __atomic_store_n(&r->protected, 0, __ATOMIC_RELEASE);
-            return addr;
+            goto memo;
         }
     }
-    pthread_mutex_lock(&g_bmu);
-    size_t i = alias_lower_bound(addr);
-    if (i < alias_count && aliases[i].lo <= addr && len <= aliases[i].hi - addr)
-        addr = aliases[i].phys + (addr - aliases[i].lo);
-    pthread_mutex_unlock(&g_bmu);
-    return addr;
+    {
+        pthread_mutex_lock(&g_bmu);
+        size_t i = alias_lower_bound(addr);
+        if (i < alias_count && aliases[i].lo <= addr && len <= aliases[i].hi - addr)
+            out = aliases[i].phys + (addr - aliases[i].lo);
+        pthread_mutex_unlock(&g_bmu);
+    }
+memo:
+    e->addr = addr; e->len = len; e->phys = out; e->gen = gen;
+    return out;
 }
+uint64_t rp_alias_test_resolve(uint64_t addr, uint64_t len) { return buf_address(addr, len); }   // 宿主用例：直接核换算结果与备忘命中
 static void alias_stale(struct shadow *s, struct mirror *m, uint64_t at, uint64_t len) {
     if (!m->synced) return;
     ep_bump();
