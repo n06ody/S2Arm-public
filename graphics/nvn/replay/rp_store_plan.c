@@ -32,7 +32,7 @@ enum {
     SP_HANDLE_CACHE_INIT = 1024,
     SP_HANDLE_CACHE_MAX = 1u << 20,
 };
-// 索引失败细分：只打印，用来判断真实命令流到底卡在哪一档；除 handle_miss / defer_bind 外都会让整提交保守 STORE。
+// 索引失败细分：只打印，用来判断真实命令流到底卡在哪一档；除 handle_miss / defer_bind / dup_ptr 外都会让整提交保守 STORE。
 enum { SP_IX_JUMP_CALL, SP_IX_DUP_PTR, SP_IX_OP_CAP, SP_IX_HANDLE_MISS, SP_IX_DEFER_BIND,
        SP_IX_BOUND_CAP, SP_IX_BUCKET_CAP, SP_IX_EVENT_CAP, SP_IX_BAD_REC, SP_IX_N };
 typedef struct {
@@ -174,7 +174,7 @@ static void sp_op_idx(const uint8_t *p, uint32_t seq) {
     uint32_t h = (uint32_t)(((uintptr_t)p >> 4) * 2654435761u) & (g_ophcap - 1);
     for (uint32_t n = 0; n < g_ophcap; n++, h = (h + 1) & (g_ophcap - 1)) {
         if (!g_oph[h].p) { g_oph[h].p = p; g_oph[h].seq = seq; g_noph++; return; }
-        if (g_oph[h].p == p) { sp_fail(SP_IX_DUP_PTR); return; }   // 同一笔绘制记录被执行两次：序号有歧义，不猜
+        if (g_oph[h].p == p) { sp_ix(SP_IX_DUP_PTR); g_oph[h].seq = UINT32_MAX; return; }   // 同一笔绘制记录被执行两次：这一笔的序号有歧义，只拒这一遍，不整提交作废
     }
     sp_fail(SP_IX_OP_CAP);
 }
@@ -182,7 +182,7 @@ static int sp_op_seq(const void *p) {
     if (!p || !g_ophcap) return -1;
     uint32_t h = (uint32_t)(((uintptr_t)p >> 4) * 2654435761u) & (g_ophcap - 1);
     for (uint32_t n = 0; n < g_ophcap; n++, h = (h + 1) & (g_ophcap - 1)) {
-        if (g_oph[h].p == p) return (int)g_oph[h].seq;
+        if (g_oph[h].p == p) return g_oph[h].seq == UINT32_MAX ? -1 : (int)g_oph[h].seq;
         if (!g_oph[h].p) return -1;
     }
     return -1;

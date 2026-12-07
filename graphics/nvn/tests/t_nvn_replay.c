@@ -4991,6 +4991,27 @@ static void t_store_dontcare_control(void) {
       CHECK((g_pd[0].store_proven & 1) == 0 && (g_pd[0].store_proven & (1u << 8)));
       CHECK(g_pd[0].color[0].store == NVN_GPU_STORE_STORE && g_pd[0].depth.store == NVN_GPU_STORE_DONTCARE);
       bfree(&t5); }
+
+    // 同一笔绘制记录被 CALL 执行两次：这一笔的序号有歧义，只拒它开的通道；同一提交里前面能证明的通道照省。
+    pass_fresh(); g_resolve_rc = 0;
+    a = mk_tex(15420, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    z = mk_tex(15421, 0x10000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 36, 1, 0);
+    tex_t b = mk_tex(15422, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    tex_t w = mk_tex(15423, 0x10000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 36, 1, 0);
+    { stream head = {0}, sub = {0};
+      q_env(&head); put_set_rt(&head, &a, &z); ds_bind(&head, 1, 1, NVN_DEPTH_FUNC_LESS); q_draw(&head);
+      store_clear_color(&head, 0, 0xf); store_clear_ds(&head, 1, 0xff);
+      put_set_rt(&head, &b, &w); ds_bind(&head, 1, 1, NVN_DEPTH_FUNC_LESS);
+      q_draw(&sub); end(&sub);
+      uint8_t *r = put(&head, OP_CALL, 8); uint64_t h = (uint64_t)(uintptr_t)sub.b; memcpy(r, &h, 8);
+      r = put(&head, OP_CALL, 8); memcpy(r, &h, 8);
+      store_clear_color(&head, 0, 0xf); store_clear_ds(&head, 1, 0xff); end(&head);
+      submit1(&head); fake_complete(NVN_GPU_DONE_OK);
+      printf("store-dontcare 重复 CALL：通道 %d、第一遍 proven=%#x、重复笔 proven=%#x\n", g_npd,
+             (unsigned)g_pd[0].store_proven, g_npd > 2 ? (unsigned)g_pd[2].store_proven : 0u);
+      CHECK(g_npd >= 3 && g_pd[0].store_proven == (uint16_t)(1u | (1u << 8)));
+      CHECK(g_pd[2].store_proven == 0);   // 序号歧义只拒这一遍
+    }
     pass_fresh();
 }
 
