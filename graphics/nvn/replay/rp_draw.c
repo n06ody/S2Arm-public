@@ -1633,13 +1633,17 @@ static void ubop_past_end_note(const struct rp_prog *pg, int pi, uint32_t i, con
 // 两个省重开关（缺省开；正式包里 nvn_plat_flag 只返回缺省值）：
 //   nvk_bind_fast：同一段里同程序 / 同 base_instance / 参数没变时整组沿用上一笔的绑定，不重建；
 //   nvk_drv_memo：驱动段（DRV0 / DRV2）暂存按内容命中，不重复落 2.5 KB / 0.29 KB。
-// 每 256 次重读一次，照后端 nvk_desc_memo 的读法。
-static int flag_read(const char *name) {
-    static struct { const char *n; int v; } f[4]; static int nf, k;
-    if (!(++k & 255)) { for (int i = 0; i < nf; i++) f[i].v = -1; }
-    for (int i = 0; i < nf; i++) if (!strcmp(f[i].n, name)) { if (f[i].v < 0) f[i].v = nvn_plat_flag(name, 1) != 0; return f[i].v; }
-    if (nf < 4) { f[nf].n = name; f[nf].v = nvn_plat_flag(name, 1) != 0; return f[nf++].v; }
-    return nvn_plat_flag(name, 1) != 0;
+// 每 256 次重读一次，照后端 nvk_desc_memo 的读法。原来走 flag_read 的字符串表：每阶段 / 每个
+// DRV 项都要线性 strcmp（8E 约 27k 次/f），换成两个独立缓存，只判一个计数器。
+static int bind_fast_mode(void) {
+    static int v = -1; static unsigned k;
+    if (v < 0 || !(++k & 255)) v = nvn_plat_flag("nvk_bind_fast", 1) != 0;
+    return v;
+}
+static int drv_memo_mode(void) {
+    static int v = -1; static unsigned k;
+    if (v < 0 || !(++k & 255)) v = nvn_plat_flag("nvk_drv_memo", 1) != 0;
+    return v;
 }
 
 // B1 快路的前置检查：这个阶段的布局里有没有「每笔都必须在本笔重做」的项。
@@ -1805,7 +1809,7 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
     // 描述符组在 Vulkan 里也不随管线对象失效，只有布局不兼容才必须重发。真机上一帧 383 次换管线、程序却没变，
     // 全被这条挡掉了（读数见「分时（绑定）」行）。
     const int patch_ubo = keep && rp_args_ubo[st];
-    if (keep && !patch_ubo && flag_read("nvk_bind_fast")) {
+    if (keep && !patch_ubo && bind_fast_mode()) {
         if (fast_items_ok(pg, pi, st, tv, ts)) { if (g_pipe_set) rp_perf_add(RP_PERF_KEEP_F_PIPESET, 1); rp_perf_add(RP_PERF_BIND_FAST, 1); return 1; }
         rp_perf_add(RP_PERF_KEEP_F_ITEMS, 1);
     }
@@ -1970,7 +1974,7 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
                         for (int r = 0; r < 16; r++) { k.ub[r][0] = rp_S.ubo[5][r].addr; k.ub[r][1] = rp_S.ubo[5][r].size; }
                         memcpy(k.dim, g_disp_dim, sizeof k.dim); }
                 }
-                if (cacheable && flag_read("nvk_drv_memo") && drv0_lookup(&k, &sl)) {   // 同一段里内容相同：复用上次那片
+                if (cacheable && drv_memo_mode() && drv0_lookup(&k, &sl)) {   // 同一段里内容相同：复用上次那片
                     rp_perf_add(RP_PERF_BIND_SLICE_HIT, 1);
                     o->u.b.buf = sl.buf; o->u.b.off = sl.off; o->u.b.len = DRV0_BYTES; break;
                 }
@@ -1985,7 +1989,7 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
                         uint64_t a = sb->addr; uint32_t sz = (uint32_t)sb->size; memcpy(sl.cpu + k_drv0_base[st] + 16 * r, &a, 8); memcpy(sl.cpu + k_drv0_base[st] + 16 * r + 8, &sz, 4); }
                     float max_point = 2047.0f; memcpy(sl.cpu + 0x610, &max_point, 4); memcpy(sl.cpu + 0x644, &base_instance, 4);
                 }
-                if (cacheable && flag_read("nvk_drv_memo")) drv0_store(&k, &sl);
+                if (cacheable && drv_memo_mode()) drv0_store(&k, &sl);
                 o->u.b.buf = sl.buf; o->u.b.off = sl.off; o->u.b.len = DRV0_BYTES; if (btm) g_bt[3] += dt_now() - drv0_t0; break; }
             case NVN_RB_DRV2: {   // 着色器把驱动句柄表 c2 当常量缓冲读：按完整驱动表填（同 iOS nvn_mtl.m DRV2，C2_TEX / C2_IMG / C2_SEPTEX / C2_SAMP）
                 //   每项 8 字节、句柄在低 4 字节：组合槽 r 在 0x20 + 8r（r ≥ 32 与图像表同址，只在绑了该组合槽、且同址的图像槽没绑时写，同 iOS「Hades II」那条）；
@@ -1995,7 +1999,7 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
                 for (int r = 0; r < 41; r++) k.h[r] = rp_S.tex[st][r];
                 for (int r = 0; r < 8; r++) k.img[r] = rp_S.img[st][r];
                 for (int r = 0; r < 128; r++) { k.sep[r] = rp_S.tex[st][128 + r]; k.samp[r] = rp_S.samp[st][r]; }
-                if (flag_read("nvk_drv_memo") && drv2_lookup(&k, &sl)) {
+                if (drv_memo_mode() && drv2_lookup(&k, &sl)) {
                     rp_perf_add(RP_PERF_BIND_SLICE_HIT, 1);
                     o->u.b.buf = sl.buf; o->u.b.off = sl.off; o->u.b.len = DRV2_BYTES; break;
                 }
@@ -2007,7 +2011,7 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
                 }
                 for (int r = 0; r < 128; r++) { uint32_t v = (uint32_t)k.sep[r]; memcpy(sl.cpu + C2_SEPTEX + 8 * r, &v, 4); }
                 for (int r = 0; r < 128; r++) { uint32_t v = (uint32_t)k.samp[r]; memcpy(sl.cpu + C2_SAMP + 8 * r, &v, 4); }
-                if (flag_read("nvk_drv_memo")) drv2_store(&k, &sl);
+                if (drv_memo_mode()) drv2_store(&k, &sl);
                 o->u.b.buf = sl.buf; o->u.b.off = sl.off; o->u.b.len = DRV2_BYTES; break; }
             case NVN_RB_C1: {
                 if (!(pg->c1_ok >> pi & 1)) return skip("c1_segment_not_captured", rec);
@@ -2868,10 +2872,12 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     // （rp_xfer_cmd 结束通道）→ 这一笔后面的绑定与绘制落在通道外，后端置首错「bind 在通道外（非计算管线）」→
     // 整段提交失败、时间线进失败终态（真机 2026-12-05 TotK：arena_alloc_failed rc=-1006 → present_failed → 画面冻结）。
     // 这里在开通道之前解析好，发绑定只消费结果。
-    memset(g_uboa_ok, 0, sizeof g_uboa_ok);
+    // 只清本笔真正会用到的 UBOA / SBUFQ 项：640B 整表 memset 每笔都跑，绝大多数程序没有这类项。
+    // bind_stage_at 只在 src_kind == UBOA / SBUFQ 时读 g_uboa_ok，其它项留旧值不会被读。
     for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
         const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
         if (e->src_kind != NVN_RB_UBOA && e->src_kind != NVN_RB_SBUFQ) continue;
+        g_uboa_ok[st][i] = 0; g_uboa_why[st][i] = NULL;
         uint64_t target, qn = 0;
         const char *why = e->src_kind == NVN_RB_SBUFQ ? sbufq_snapshot(e, st, &target, &qn) : uboa_snapshot(e, st, &target);
         if (why) { g_uboa_why[st][i] = why; continue; }
