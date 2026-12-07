@@ -7442,11 +7442,14 @@ static int pass_ensure_area(struct nvn_gpu_cmd_s *c, VkRect2D rect) {
 // 诊断读数（开关 debug.s2a.nvk_pass_prof）：开通道内部各步的耗时（纳秒累计 / 次数，每 512 个通道打一行）。
 // 真机上一帧 112 个通道，「后端开通道」占 2.5 毫秒（每次 22 微秒），要看清是渲染通道查表、帧缓冲查表还是记账。
 static uint64_t g_pbp_ns[6], g_pbp_n;
-static void pass_prof(int i, uint64_t t0) {
+// 开关每 256 个通道重读一次；关着时 pass_begin_held 连 clock_gettime 都不取（原来每通道 6 次，0 props 下全在热路径上）。
+static int pass_prof_on(void) {
     static int on = -1; static unsigned k;
     if (on < 0 || !(++k & 255)) on = nvn_plat_flag("nvk_pass_prof", 0) != 0;
-    if (!on) return;
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    return on;
+}
+// 开关开着才调：now 由调用方取一次，各步共用，不再每步多取一次时钟。
+static void pass_prof_at(int i, uint64_t t0, uint64_t now) {
     if (i >= 0) g_pbp_ns[i] += now - t0;
     else if (++g_pbp_n >= 512) {
         char pl[300];
@@ -7488,9 +7491,10 @@ static void pass_begin_held(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d,
     if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
     c->fb_pass_serial++;   // 读数：借用是否跨了通道（通道边界不是 NVN 的可见性点，不作废快照）
     if (c->in_pass) { set_sticky(c, NVN_GPU_E_ORDER, "pass_begin 时已在通道里"); return; }
-    struct timespec pbp_ts; clock_gettime(CLOCK_MONOTONIC, &pbp_ts);
-    uint64_t pbp_t = (uint64_t)pbp_ts.tv_sec * 1000000000ull + (uint64_t)pbp_ts.tv_nsec;
-#define PBP_STEP(i) do { struct timespec z_; clock_gettime(CLOCK_MONOTONIC, &z_); uint64_t n_ = (uint64_t)z_.tv_sec * 1000000000ull + (uint64_t)z_.tv_nsec; pass_prof(i, pbp_t); pbp_t = n_; } while (0)
+    const int prof = pass_prof_on();
+    uint64_t pbp_t = 0;
+    if (prof) { struct timespec pbp_ts; clock_gettime(CLOCK_MONOTONIC, &pbp_ts); pbp_t = (uint64_t)pbp_ts.tv_sec * 1000000000ull + (uint64_t)pbp_ts.tv_nsec; }
+#define PBP_STEP(i) do { if (prof) { struct timespec z_; clock_gettime(CLOCK_MONOTONIC, &z_); uint64_t n_ = (uint64_t)z_.tv_sec * 1000000000ull + (uint64_t)z_.tv_nsec; pass_prof_at(i, pbp_t, n_); pbp_t = n_; } } while (0)
     es_reset(c);   // 冗余状态消除：新通道先保守地全部重发（#708）
     if (!d || !d->w || !d->h) { set_sticky(c, NVN_GPU_E_ARG, "pass_begin 参数非法（尺寸为 0）"); return; }   // 一个附件都没有也合法（NVN_GPU_CAP_NO_ATTACH_PASS）：帧缓冲按 w / h
     if (d->depth.view && d->stencil.view && d->depth.view != d->stencil.view) { set_sticky(c, NVN_GPU_E_ARG, "pass_begin 的深度与模板必须是同一个视图"); return; }
@@ -7595,7 +7599,7 @@ static void pass_begin_held(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d,
     pc_fb_note_desc(d, fbsl, fbgen, fb);
     // 记在段上的只有「段做完要销毁」的：没进缓存的帧缓冲、缓存关着时的渲染通道对象
     PBP_STEP(4);
-    pass_prof(-1, 0);
+    if (prof) pass_prof_at(-1, 0, 0);
     if (!pass_rec_add(c, g_pc_use ? VK_NULL_HANDLE : pass, fb_cached ? VK_NULL_HANDLE : fb)) { set_sticky(c, NVN_GPU_E_OOM, "通道列表分配失败"); return; }
 #undef PBP_STEP
 }
