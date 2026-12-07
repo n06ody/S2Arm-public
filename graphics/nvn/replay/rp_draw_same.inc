@@ -23,7 +23,12 @@ static struct {
     int dyn_ok; nvn_gpu_dyn dyn; uint64_t dyn_ver, dyn_all; uint32_t tw, th; int origin, clamp; nvn_gpu_cmd dyn_c;
     nvn_gpu_cmd sent_c; uint64_t sent_all; uint32_t sent; nvn_gpu_buf sent_vb[16]; uint64_t sent_vo[16];
 } g_sm;
+static unsigned g_sm_env_n;   // sm_env_now 被调次数（只给用例：判定输入变了时不该白采环境）
+#ifdef S2A_TEST_SEL_MEMO
+unsigned rp_test_sm_env_calls(void) { return g_sm_env_n; }
+#endif
 static struct sm_env sm_env_now(nvn_gpu_cmd c) {
+    g_sm_env_n++;
     struct sm_env e; e.sub = rp_sub_serial(); e.ep = rp_buf_epoch(); e.dirty = nvn_dirty_now(); int st = 1; e.lser = nvn_dirty_log_serial ? nvn_dirty_log_serial(&st) : 0; e.lbusy = !st; e.map = nvn_dirty_mapping_generation(); e.pool = rp_pool_mirror_epoch ? rp_pool_mirror_epoch(NULL, 0) : 0; e.c = c; return e;
 }
 // 按类开（nvk_draw_same_mask，缺省 31 = 全开）：位 0 顶点流、1 存储、2 常量待写回、3 贴图、4 动态。只管 1 档真短路：没开的类照走完整路径（判定与计数照常）；2 档比对全部类
@@ -65,12 +70,22 @@ static void same_synced(int s) {   // 比对档：说「相同」的这一笔，
     same_red(s, b);
 }   // 比对档：说「相同」的这一笔，完整路径却真同步了字节 = 判定漏了
 static int same_list(int s, nvn_gpu_cmd c, uint32_t key, int n, const uint64_t *a, const uint64_t *l, const struct rp_prog *pg) {   // 1 = 上一笔的结果还是这一笔的
-    struct sm_list *p = &g_sm_l[s]; const struct sm_env now = sm_env_now(c);
-    int w = !g_sm_mode || pg->vac || g_layer_iter ? SMW_ENV : !p->ok ? SMW_FIRST : p->pg != pg ? SMW_PROG : p->key != key || p->n != n || memcmp(p->a, a, sizeof *a * (size_t)n) || memcmp(p->l, l, sizeof *l * (size_t)n) ? SMW_INPUT
-          : p->e.sub != now.sub ? SMW_SUB : p->e.ep != now.ep ? SMW_EPOCH : p->e.dirty != now.dirty || p->e.lser != now.lser ? SMW_DIRTY : p->e.map != now.map || p->e.pool != now.pool ? SMW_MAP
-          : nvn_dirty_tracking_unreliable() || !rp_buf_reuse_ok() || __atomic_load_n(&g_cap_on, __ATOMIC_ACQUIRE) ? SMW_ENV : SMW_SAME;
+    struct sm_list *p = &g_sm_l[s];
+    // 先比便宜的输入键（模式 / 程序 / 地址长度表）：不一样就已经不是 SAME，不必去读环境代号。
+    // 环境（提交序号 / 页代号 / 日志序号 / 映射代号 / 池表代号）是异步可变的，只在输入键全对之后按判定时刻采一次——
+    // 不跨段复用（别的线程的写可以让两次采样之间代号就变了，复用会漏判成 SAME）。
+    int w;
+    if (!g_sm_mode || pg->vac || g_layer_iter) w = SMW_ENV;
+    else if (!p->ok) w = SMW_FIRST;
+    else if (p->pg != pg) w = SMW_PROG;
+    else if (p->key != key || p->n != n || memcmp(p->a, a, sizeof *a * (size_t)n) || memcmp(p->l, l, sizeof *l * (size_t)n)) w = SMW_INPUT;
+    else {
+        const struct sm_env now = sm_env_now(c);
+        w = p->e.sub != now.sub ? SMW_SUB : p->e.ep != now.ep ? SMW_EPOCH : p->e.dirty != now.dirty || p->e.lser != now.lser ? SMW_DIRTY : p->e.map != now.map || p->e.pool != now.pool ? SMW_MAP
+            : nvn_dirty_tracking_unreliable() || !rp_buf_reuse_ok() || __atomic_load_n(&g_cap_on, __ATOMIC_ACQUIRE) ? SMW_ENV : SMW_SAME;
+        if (w == SMW_SAME) { g_sm_ls_prev = p->e.lser; g_sm_ls_now = now.lser; }   // 读数：比对档红行带出判定时比的日志序号
+    }
     sm_note(s, w); if (n > SM_NB) w = SMW_ENV;
-    if (w == SMW_SAME) { g_sm_ls_prev = p->e.lser; g_sm_ls_now = now.lser; }   // 读数：比对档红行带出判定时比的日志序号
     if (w != SMW_SAME) { p->ok = 0; p->key = key; p->n = n > SM_NB ? 0 : n; p->pg = pg; if (n <= SM_NB) { memcpy(p->a, a, sizeof *a * (size_t)n); memcpy(p->l, l, sizeof *l * (size_t)n); } }
     return w == SMW_SAME;
 }
