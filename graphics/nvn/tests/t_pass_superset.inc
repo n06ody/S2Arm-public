@@ -161,6 +161,67 @@ static void t_pass_superset(void) {
         nvn_gpu_pipe_desc kn;   // 写着的槽不派生：B 的键里没有挂着不写的槽
         CHECK(!rp_pipe_desc_drop_unwritten(&kb, &kn));
     }
+    // ⑤ 句柄 → (序号, 后端图) 的缓存必须跟着「序号 → 存储」代号（g_ser_gen）作废：
+    //   采样句柄 7 的存储被别名接管、同一个序号重新解析到附件那张图的后端存储时，登记表代号（reg_gen）不变、ser_gen 变。
+    //   修前内层 cache[SUPC] 只比 reg_gen：第二笔仍用旧后端图判，判成「不冲突」，把没写的槽也挂上；
+    //   修后必须判出自采样，只挂本笔要写的槽（cfmt[1] 为空、最后一个通道不挂槽 1）。
+    {
+        const int saved_misc = g_flag_misc_fast;
+        g_flag_misc_fast = 0;   // 缺省路径：超集自采样判定走内层缓存，不靠 misc_fast 的外层备忘
+        pass_fresh(); g_resolve_rc = g_cresolve_rc = 0;
+        tex_t sampled = mk_tex(16000, 0x10000, NVN_FORMAT_RGBA8, 32, 32, 1, 0);   // 句柄 7 采样它
+        tex_t extra = mk_tex(16001, 0x20000, NVN_FORMAT_RGBA8, 32, 32, 1, 0);     // 第一组目标的槽 1
+        tex_t takeover = mk_tex(16002, 0x10000, NVN_FORMAT_RGBA8, 48, 48, 1, 0);  // 覆盖旧存储的别名键，接管后旧存储释放
+        tex_t extra2 = mk_tex(16003, 0x10000, NVN_FORMAT_RGBA8, 32, 32, 1, 0);    // 与 sampled 同键：接管后共用新存储
+        samp_par sp; memset(&sp, 0, sizeof sp);
+        nvn_be_reg_tex(7, &sampled, NULL); nvn_be_reg_samp(3, &sp);
+        static struct rp_prog p;
+        p = g_fprog; p.nent[1] = 1;
+        p.ent[1][0].cls = NVN_GPU_RES_TEX_SAMP; p.ent[1][0].src_kind = NVN_RB_TEX; p.ent[1][0].src_reg = 5;
+        p.ent[1][0].src_reg2 = UINT16_MAX; p.ent[1][0].access = NVN_GPU_ACC_R;
+        p.dtt[1][0] = NVN_TEXTURE_TARGET_2D + 1;
+        g_resolve_seq[0] = &p; g_resolve_seq[1] = &p; g_resolve_seq_i = 0; g_resolve_seq_n = 2;
+        // 第一笔写两槽开通道，第二笔只写槽 0 并采样句柄 7：这一笔才走超集自采样判定，缓存记下序号 16000 / 旧后端图
+        stream s1 = {0}; q_env(&s1); zm_targets(&s1, &g_qrt, &extra, NULL);
+        { p_bind_handles *bh = put(&s1, OP_BIND_TEX, sizeof *bh); bh->stage = 1; bh->first = 5; bh->n = 1; bh->h[0] = 7 | 3 << 20; }
+        zm_mask(&s1, 0xff); q_draw(&s1);
+        zm_mask(&s1, 0xf); q_draw(&s1);
+        end(&s1); submit1(&s1); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_last_pdesc.cfmt[1] == NVN_FORMAT_RGBA8);   // 正对照：这一笔确实按「挂两槽」画了
+        // 采样对象 Finalize：序号表里的 16000 撤掉（存储暂留共用表，等别名接管）；登记快照里的序号仍是 16000。
+        // 让旧存储闲置满 ALIAS_IDLE 次提交后，48x48 覆盖它并接手；再按同键建 extra2（新后端存储），
+        // 最后把 sampled 重新解析：共用 extra2 的存储。reg_gen 从头到尾没变。
+        subs_pass(16);
+        const nvn_gpu_tex old_be = rp_tex_backend_by_serial(sampled.serial);
+        nvn_be_sub_begin();
+        nvn_be_tex_release(&sampled);
+        CHECK(rp_tex_resolve(&takeover, &g_fake_cmd) != NULL);
+        // 旧后端图在接管时释放：先占一块，免得新存储的分配复用它的地址、让旧缓存里的指针「碰巧又对了」
+        nvn_gpu_tex_desc bd; memset(&bd, 0, sizeof bd);
+        bd.d.target = NVN_TEXTURE_TARGET_2D; bd.d.format = NVN_FORMAT_RGBA8; bd.d.width = 1; bd.d.height = 1; bd.d.depth = 1; bd.d.levels = 1;
+        nvn_gpu_err be = {0}; nvn_gpu_tex ballast = NULL;
+        CHECK(nvn_gpu_ok(nvn_gpu_tex_create(&bd, &ballast, &be)) && ballast);
+        CHECK(rp_tex_resolve(&extra2, &g_fake_cmd) != NULL);
+        CHECK(rp_tex_resolve(&sampled, &g_fake_cmd) == rp_tex_resolve(&extra2, &g_fake_cmd));
+        const nvn_gpu_tex new_be = rp_tex_backend_by_serial(extra2.serial);
+        printf("superset ⑤ 后端图：旧 %p → 新 %p（必须不同）\n", (void *)old_be, (void *)new_be);
+        CHECK(old_be && new_be && old_be != new_be);
+        nvn_gpu_tex_release(ballast);
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        // 第二组目标（槽 1 = extra2）：第一笔写两槽开通道，第二笔只写槽 0——句柄 7 的采样存储现在就是槽 1 的后端图。
+        // 修前这里回旧 be、判成不冲突（cfmt[1] = RGBA8、最后一个通道挂着槽 1）；修后必须判出冲突（cfmt[1] = 0）。
+        stream s2 = {0}; q_env(&s2); zm_targets(&s2, &g_qrt, &extra2, NULL);
+        { p_bind_handles *bh = put(&s2, OP_BIND_TEX, sizeof *bh); bh->stage = 1; bh->first = 5; bh->n = 1; bh->h[0] = 7 | 3 << 20; }
+        zm_mask(&s2, 0xff); q_draw(&s2);
+        zm_mask(&s2, 0xf); q_draw(&s2);
+        end(&s2); submit1(&s2); fake_complete(NVN_GPU_DONE_OK);
+        printf("superset ⑤ ser_gen：cfmt[1]=0x%x 最后一个通道槽 1 挂载=%d\n", (unsigned)g_last_pdesc.cfmt[1], g_npd > 0 && g_pd[g_npd - 1].color[1].view != NULL);
+        CHECK(g_last_pdesc.cfmt[1] == 0);
+        CHECK(g_npd > 0 && !g_pd[g_npd - 1].color[1].view);
+        CHECK(nvn_unimpl_kinds() == 0);
+        g_resolve_seq_n = 0;
+        g_flag_misc_fast = saved_misc;
+    }
     pass_fresh();
     printf("superset pass replay: checks=%d failures=%d\n", g_checks - checks, g_fail - fails);
 }

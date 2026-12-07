@@ -3255,7 +3255,7 @@ afbc_draw_rebind:;
           uint64_t es[8]; nvn_gpu_tex eb[8]; int ne = 0;
           for (int i = 0; i < 8; i++) if (ex >> i & 1) { const tex_t *t = rp_pass_slot_tex(i); if (!t || !t->serial) { ok = 0; break; } es[ne++] = t->serial; }
           const uint64_t gen = rp_tex_reg_gen();
-          const uint64_t sgen = misc_fast ? rp_tex_ser_gen() : 0;
+          const uint64_t sgen = rp_tex_ser_gen();   // 句柄 → (序号, 后端图) 的缓存也要它：别名接管 / 换底只升 ser_gen，不升 reg_gen
           int sup_hit = 0;
           if (misc_fast && ok && g_sup_c.ok && g_sup_c.pg == g_prog && g_sup_c.ex == ex && g_sup_c.ne == ne &&
               g_sup_c.treg_gen == gen && g_sup_c.ser_gen == sgen && g_sup_c.tex_all == rp_V.all &&
@@ -3292,12 +3292,13 @@ afbc_draw_rebind:;
                           }
                       } else continue;
                       for (int k = 0; k < nid && ok; k++) {
-                          // 句柄 → (序号, 后端图) 按登记表代号缓存：同一代里句柄对应的登记不变，不必每笔都在锁里拷整份快照
+                          // 句柄 → (序号, 后端图) 按登记表代号 + 「序号 → 存储」代号缓存：同一代里句柄对应的登记不变，不必每笔都在锁里拷整份快照；
+                          //   存储被别名接管 / 换底时 reg_gen 不变、ser_gen 变，漏了 ser_gen 会拿旧后端图判自采样（读写同一张图判成不冲突）
                           enum { SUPC = 4096 };
-                          static struct { uint64_t gen, serial; nvn_gpu_tex be; int id; uint8_t has; } cache[SUPC];
+                          static struct { uint64_t gen, sgen, serial; nvn_gpu_tex be; int id; uint8_t has; } cache[SUPC];
                           unsigned ci = (unsigned)ids[k] & (SUPC - 1);
-                          if (cache[ci].gen != gen + 1 || cache[ci].id != ids[k]) {
-                              cache[ci].gen = gen + 1; cache[ci].id = ids[k];
+                          if (cache[ci].gen != gen + 1 || cache[ci].sgen != sgen || cache[ci].id != ids[k]) {
+                              cache[ci].gen = gen + 1; cache[ci].sgen = sgen; cache[ci].id = ids[k];
                               cache[ci].has = (uint8_t)rp_tex_snap_by_id(ids[k], &sn, NULL, NULL);
                               cache[ci].serial = cache[ci].has ? sn.serial : 0;
                               cache[ci].be = cache[ci].has ? rp_tex_backend_by_serial(sn.serial) : NULL;
