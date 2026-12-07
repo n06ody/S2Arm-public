@@ -7,6 +7,9 @@
 // 缓存未命中时由提交线程生成请求；启用需求编译后，worker 只执行不可变请求并返回字节。
 // 线程：后台线程不读 rp_S、不编码命令、不提交；nvn_gpu_shader_load 的契约明确允许 [后台]（预取）。
 #include "rp_shader.h"
+// 回放核心的 rp_draw.c 给强定义；只链来源 / 后端、不链回放核的宿主单测用这个弱桩。
+// facts.ready 保持 0，热路径按「没调过的程序」回退逐项扫描，结果不变（见 rp_shader.h）。
+__attribute__((weak)) void rp_prog_facts_update(struct rp_prog *p) { (void)p; }
 #include "rp_state.h"
 #include "rp_res.h"
 #include "rp_exec.h"
