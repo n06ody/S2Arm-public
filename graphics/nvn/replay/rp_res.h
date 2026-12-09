@@ -15,6 +15,10 @@ int rp_tex_ensure_storage(const tex_t *t, nvn_gpu_cmd c);
 int rp_tex_ensure_view_format(const tex_t *t, const view_t *v, nvn_gpu_cmd c, int pass_closed);
 uint64_t rp_tex_afbc_generation(void);
 int rp_tex_afbc_take(uint64_t counts[4]);
+// 诊断（nvk_hitch_log）：贴图创建 → 首次使用的帧差分布；取走即清零。返回样本数，p50/p90 单位 = 帧。
+int rp_tex_gap_take(uint64_t *n, uint64_t *p50, uint64_t *p90);
+void rp_tex_registered(uint64_t serial, uint64_t frame);
+void rp_tex_first_use(uint64_t serial, uint64_t frame);
 // 回放窗口：开着的时候别的线程销毁贴图 / 池，后端贴图延到收尾再放，rp_tex_resolve 返回的句柄到那时为止可用。
 // 一次提交的回放由 rp_exec.c 开关；窗口外要录后端命令的（ReadTexels）自己开关，须持提交锁。
 void rp_tex_hold_begin(void);

@@ -8,6 +8,14 @@
 #include "nvn_backend.h"
 #include "nvn_fmt_info.h"
 
+// 只规范化物理键的副本。原始配方仍要保留给绘制，以及关闭动态顶点输入后的静态预热。
+static inline void nvn_gpu_pipe_vertex_key_norm(nvn_gpu_pipe_desc *key) {
+    for (unsigned i = 0; i < 16; i++) {
+        key->attr[i] = (va_st){0};
+        key->stream[i] = (vs_st){0};
+    }
+}
+
 static inline void rp_pipe_desc_key_norm(nvn_gpu_pipe_desc *d) {
     for (int i = 0; i < 8; i++) {
         // 没挂的槽、一个分量都不写的目标：不写、不混合（写掩码那一组清掉；后端对空槽只占位，对写掩码 0 的目标不读混合）

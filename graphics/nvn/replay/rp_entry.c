@@ -258,6 +258,7 @@ void nvn_be_tex_init(const tex_t *t) {
     if (!g_tex_live_inited) { nvn_hm_init(&g_tex_live, 8); g_tex_live_inited = 1; }
     nvn_hm_put(&g_tex_live, &t->serial, (void *)1);
     pthread_mutex_unlock(&g_mu);
+    rp_tex_registered(t->serial, rp_frame());   // 诊断（nvk_hitch_log）：建贴图 → 首次使用的帧差
 }
 void nvn_be_tex_release(tex_t *t) {
     if (!t || !t->serial) return;

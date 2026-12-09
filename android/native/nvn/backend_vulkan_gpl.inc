@@ -34,6 +34,10 @@ static void gpl_key(unsigned part, const nvn_gpu_pipe_desc *d, const VkGraphicsP
         }
     }
     if (part == GPL_VI) {
+        int vids = 0;
+        for (uint32_t j = 0; j < gp->pDynamicState->dynamicStateCount; j++)
+            vids |= gp->pDynamicState->pDynamicStates[j] == VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
+        GPL_FIELD(vids);
         const VkPipelineVertexInputStateCreateInfo *vi = gp->pVertexInputState;
         GPL_ARRAY(vi->pVertexBindingDescriptions, vi->vertexBindingDescriptionCount);
         GPL_ARRAY(vi->pVertexAttributeDescriptions, vi->vertexAttributeDescriptionCount);
@@ -146,21 +150,22 @@ static VkResult gpl_link(const nvn_gpu_pipe_desc *d, const VkGraphicsPipelineCre
         } else {
             ci.renderPass = gp->renderPass;
             ci.subpass = gp->subpass;
-            for (uint32_t j = 0; j < all_dynamic->dynamicStateCount; ++j) {
-                VkDynamicState state = all_dynamic->pDynamicStates[j];
-                unsigned owner;
-                switch (state) {
-                case VK_DYNAMIC_STATE_VIEWPORT:
-                case VK_DYNAMIC_STATE_SCISSOR:
-                case VK_DYNAMIC_STATE_DEPTH_BIAS: owner = GPL_PRE; break;
-                case VK_DYNAMIC_STATE_BLEND_CONSTANTS: owner = GPL_OUT; break;
-                default: owner = GPL_FS; break; // stencil compare mask, write mask, reference
-                }
-                if (owner == n) states[dynamic.dynamicStateCount++] = state;
-            }
-            dynamic.pDynamicStates = states;
-            if (dynamic.dynamicStateCount) ci.pDynamicState = &dynamic;
         }
+        for (uint32_t j = 0; j < all_dynamic->dynamicStateCount; ++j) {
+            VkDynamicState state = all_dynamic->pDynamicStates[j];
+            unsigned owner;
+            switch (state) {
+            case VK_DYNAMIC_STATE_VERTEX_INPUT_EXT: owner = GPL_VI; break;
+            case VK_DYNAMIC_STATE_VIEWPORT:
+            case VK_DYNAMIC_STATE_SCISSOR:
+            case VK_DYNAMIC_STATE_DEPTH_BIAS: owner = GPL_PRE; break;
+            case VK_DYNAMIC_STATE_BLEND_CONSTANTS: owner = GPL_OUT; break;
+            default: owner = GPL_FS; break; // stencil compare mask, write mask, reference
+            }
+            if (owner == n) states[dynamic.dynamicStateCount++] = state;
+        }
+        dynamic.pDynamicStates = states;
+        if (dynamic.dynamicStateCount) ci.pDynamicState = &dynamic;
         if (n == GPL_PRE || n == GPL_FS) {
             ci.layout = gp->layout;
             for (unsigned i = 0; i < gp->stageCount; ++i)

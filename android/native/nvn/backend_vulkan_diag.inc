@@ -166,6 +166,8 @@ static void diag_guest_fast(uint64_t fence, uint64_t begin_ns, uint64_t ns, int 
 static void diag_open(void) {
     g_nvn_diag = (uint32_t)nvn_plat_flag("nvk_diag", 0) & NVN_DIAG_ALL;
     g_draw_tm = diag_on(NVN_DIAG_GPUTIME);
+    g_hitch_tm = nvn_plat_flag("nvk_hitch_log", 0) != 0;
+    g_life_tm = g_draw_tm || g_hitch_tm;
     nvn_vk_diag_hooks = (struct nvn_gpu_diag_hooks){
         .land_span = diag_on(NVN_DIAG_LAND) ? diag_land_span : NULL,
         .guest_fast = diag_on(NVN_DIAG_SYNC) ? diag_guest_fast : NULL,

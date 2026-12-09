@@ -207,7 +207,7 @@ static void pk_draw(struct pk_walk *k, const uint8_t *rec, op_hdr hd) {
     if (cpu_decode_streams(S, pg, zs, &dec) == UINT32_MAX) return;
     const nvn_gpu_pipe_desc pd = replay_pipe_desc(S, pg, rt, p2, quads, (int)zattr, zs, &dec, !rp_depth_zero(), cwm, colors, ds_att, 0, 1, rec);
     if (g_pipe_bad.n || g_pipe_retry.n) {   // 失败表里的 / 还在退避的：真绘制也不交后端，不推（只读，不记挡下）
-        const rp_pfail_k fk = rp_pfail_key(&pd);
+        const rp_pfail_k fk = rp_pfail_key(&pd, (caps_cached()->caps & NVN_GPU_CAP_VERTEX_INPUT_DYNAMIC) != 0);
         if (nvn_hm_get(&g_pipe_bad, &fk) || nvn_hm_get(&g_pipe_retry, &fk)) return;
     }
     nvn_gpu_pipe cached = NULL; int fresh = 0;

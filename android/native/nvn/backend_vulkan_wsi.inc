@@ -554,6 +554,7 @@ static int wsi_compose_rotate(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s 
     VkRenderPassBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = g_easu.pass,
         .framebuffer = s->present_targets[idx].fb, .renderArea = rect, .clearValueCount = 1, .pClearValues = &clear};
     vkCmdBeginRenderPass(c->cb, &begin, VK_SUBPASS_CONTENTS_INLINE);
+    c->es.vids_ok = 0;
     vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_easu.pipe[PRESENT_ROTATE]);
     vkCmdSetViewport(c->cb, 0, 1, &viewport);
     vkCmdSetScissor(c->cb, 0, 1, &rect);
@@ -716,6 +717,7 @@ static int wsi_compose_single_pass(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surfa
         .framebuffer = s->present_targets[idx].fb, .renderArea = {{0, 0}, s->extent},
         .clearValueCount = 1, .pClearValues = &clear};
     vkCmdBeginRenderPass(c->cb, &begin, VK_SUBPASS_CONTENTS_INLINE);
+    c->es.vids_ok = 0;
     vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_easu.pipe[PRESENT_SINGLE_PASS]);
     vkCmdSetViewport(c->cb, 0, 1, &viewport);
     vkCmdSetScissor(c->cb, 0, 1, &scissor);
@@ -777,6 +779,12 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
     nvn_gpu_rc out = rc(NVN_GPU_OK);
     nvn_gpu_shown shown = {ticket, NVN_GPU_SHOWN_DROPPED, 0.0};
     nvn_gpu_cmd ch = NULL;
+    if (g_dq_diag_vids) {
+        const uint64_t calls = __atomic_exchange_n(&g_dq_vids_frame_calls, 0, __ATOMIC_RELAXED);
+        const uint64_t bytes = __atomic_exchange_n(&g_dq_vids_frame_bytes, 0, __ATOMIC_RELAXED);
+        VKLOG("动态顶点输入录制（上次呈现请求至今）：ticket=%llu calls=%llu dq_bytes=%llu",
+              (unsigned long long)ticket, (unsigned long long)calls, (unsigned long long)bytes);
+    }
     { static uint64_t np;
       if (g_draw_tm && ++np % 300 == 0) {   // 诊断读数：见 g_oc
         uint64_t v[OC_N]; for (int i = 0; i < OC_N; i++) v[i] = __atomic_exchange_n(&g_oc[i], 0, __ATOMIC_RELAXED);

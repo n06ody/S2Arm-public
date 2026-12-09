@@ -30,7 +30,7 @@
     X(vkCmdEndRendering) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdSetViewport) X(vkCmdSetScissor) \
     X(vkCmdSetBlendConstants) X(vkCmdSetStencilReference) X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetDepthBias) X(vkCmdSetLineWidth) X(vkCmdDraw) \
     X(vkCmdPushConstants) X(vkCmdDrawIndexed) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdResetQueryPool) \
-    X(vkCmdWriteTimestamp) X(vkCmdBindTransformFeedbackBuffersEXT) X(vkCmdBeginTransformFeedbackEXT) X(vkCmdEndTransformFeedbackEXT) X(vkCmdDrawIndirectByteCountEXT) X(vkCmdDrawIndirectCount) X(vkCmdDrawIndexedIndirectCount) X(vkCmdBeginQuery) X(vkCmdEndQuery)
+    X(vkCmdWriteTimestamp) X(vkCmdBindTransformFeedbackBuffersEXT) X(vkCmdBeginTransformFeedbackEXT) X(vkCmdEndTransformFeedbackEXT) X(vkCmdDrawIndirectByteCountEXT) X(vkCmdDrawIndirectCount) X(vkCmdDrawIndexedIndirectCount) X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkCmdSetVertexInputEXT)
 #define DQ_SYNC(X) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkAllocateCommandBuffers) X(vkResetCommandPool) X(vkQueueSubmit) X(vkQueuePresentKHR) X(vkQueueWaitIdle) X(vkDeviceWaitIdle) \
     X(vkDestroyCommandPool) X(vkFreeCommandBuffers) X(vkResetCommandBuffer)
 #define DQ_REAL(f) static PFN_##f r_##f;
@@ -41,6 +41,8 @@ enum { OP_WRAP, DQ_CMDS(DQ_OP) OP_FILL, OP_N };   // OP_FILL：暂存填充（nv
 #define DQ_NAME(f) #f,
 static const char *const g_dq_names[OP_N] = { "wrap", DQ_CMDS(DQ_NAME) "fill" };
 static uint64_t g_dq_cnt[OP_N];
+static uint64_t g_dq_vids_epoch, g_dq_vids_frame_calls, g_dq_vids_frame_bytes;
+static int g_dq_diag_vids;
 #define DQ_COUNT(op) __atomic_fetch_add(&g_dq_cnt[op], 1, __ATOMIC_RELAXED)
 
 // ---- the queue: one producer, one consumer; positions count bytes since the start (the ring index is position % dq_RING), records 16-byte aligned ----
@@ -265,6 +267,8 @@ static int dq_fill_take(uint64_t t) {
     return 2;
 }
 
+typedef struct { uint32_t bindings, attributes; } a_vertex_input;
+
 static void dq_run(const dq_rec_hdr *h) {
     const uint8_t *p = (const uint8_t *)(h + 1); VkCommandBuffer cb = h->cb;
     switch (h->op) {
@@ -295,6 +299,14 @@ static void dq_run(const dq_rec_hdr *h) {
     case OP_vkCmdBindPipeline: { const a_bindpipe *a = (const void *)p; r_vkCmdBindPipeline(cb, a->bp, a->p); break; }
     case OP_vkCmdBindDescriptorSets: { const a_sets *a = (const void *)p; const VkDescriptorSet *s = (const void *)(p + sizeof *a);
         r_vkCmdBindDescriptorSets(cb, a->bp, a->l, a->first, a->n, s, a->ndyn, a->ndyn ? (const uint32_t *)(s + a->n) : NULL); break; }
+    case OP_vkCmdSetVertexInputEXT: {
+        const a_vertex_input *counts = (const void *)p;
+        const VkVertexInputBindingDescription2EXT *bindings = (const void *)(counts + 1);
+        const VkVertexInputAttributeDescription2EXT *attributes = (const void *)(bindings + counts->bindings);
+        r_vkCmdSetVertexInputEXT(cb, counts->bindings, counts->bindings ? bindings : NULL,
+                                counts->attributes, counts->attributes ? attributes : NULL);
+        break;
+    }
     case OP_vkCmdBindVertexBuffers: { const a_range *a = (const void *)p; const VkBuffer *b = (const void *)(p + sizeof *a);
         r_vkCmdBindVertexBuffers(cb, a->first, a->n, b, (const VkDeviceSize *)(b + a->n)); break; }
     case OP_vkCmdBindIndexBuffer: { const a_index *a = (const void *)p; r_vkCmdBindIndexBuffer(cb, a->b, a->off, a->t); break; }
@@ -483,7 +495,13 @@ static DQ_U int fb_img_written_since_locked(VkImage i, uint64_t since) {
 }
 
 // ---- the wrappers (the producer) ----
-#define DQ_DIRECT(f, ...) do { vk_dq_drain(); __atomic_fetch_add(&g_dq_direct, 1, __ATOMIC_RELAXED); r_##f(__VA_ARGS__); } while (0)
+#define DQ_DIRECT(f, ...) do { \
+    vk_dq_drain(); \
+    if (r_vkCmdSetVertexInputEXT && DQ_ON() && g_dq_ring) \
+        __atomic_fetch_add(&g_dq_vids_epoch, 1, __ATOMIC_RELAXED); \
+    __atomic_fetch_add(&g_dq_direct, 1, __ATOMIC_RELAXED); \
+    r_##f(__VA_ARGS__); \
+} while (0)
 // 写的命令记进「此前还没对顶点阶段可见的写」（backend_vulkan.c pd_note_cb，通道外部依赖只挡片元后用）：按命令种类分，包装开关开不开都记
 static DQ_U uint32_t dq_pd_kind(int op) {
     switch (op) {
@@ -573,6 +591,27 @@ static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdBindDescriptorSets(VkCommandBuffer
 static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdBindVertexBuffers(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkBuffer *b, const VkDeviceSize *o) {
     { DQ_BEGIN(OP_vkCmdBindVertexBuffers, a_range, DQ_ARR(VkBuffer, b, n) + DQ_ARR(VkDeviceSize, o, n)); *a = (a_range){first, n}; dq_put(&at_, b, DQ_ARR(VkBuffer, b, n)); dq_put(&at_, o, DQ_ARR(VkDeviceSize, o, n)); dq_rec_end(base_); return; }
     direct: DQ_DIRECT(vkCmdBindVertexBuffers, cb, first, n, b, o); }
+static void w_vkCmdSetVertexInputEXT(VkCommandBuffer cb,
+                                     uint32_t nb, const VkVertexInputBindingDescription2EXT *bindings,
+                                     uint32_t na, const VkVertexInputAttributeDescription2EXT *attributes) {
+    if (g_dq_diag_vids) __atomic_fetch_add(&g_dq_vids_frame_calls, 1, __ATOMIC_RELAXED);
+    {
+        const size_t nb_bytes = DQ_ARR(VkVertexInputBindingDescription2EXT, bindings, nb);
+        const size_t na_bytes = DQ_ARR(VkVertexInputAttributeDescription2EXT, attributes, na);
+        DQ_BEGIN(OP_vkCmdSetVertexInputEXT, a_vertex_input, nb_bytes + na_bytes);
+        *a = (a_vertex_input){nb, na};
+        // 两种结构都由后端构造且 pNext 为 NULL。录制线程只读环内的完整值拷贝。
+        dq_put(&at_, bindings, nb_bytes);
+        dq_put(&at_, attributes, na_bytes);
+        if (g_dq_diag_vids)
+            __atomic_fetch_add(&g_dq_vids_frame_bytes, ((const dq_rec_hdr *)base_ - 1)->size, __ATOMIC_RELAXED);
+        dq_rec_end(base_);
+        return;
+    }
+direct:
+    DQ_DIRECT(vkCmdSetVertexInputEXT, cb, nb, nb ? bindings : NULL, na, na ? attributes : NULL);
+}
+
 static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdBindIndexBuffer(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, VkIndexType t) {
     { DQ_BEGIN(OP_vkCmdBindIndexBuffer, a_index, 0); *a = (a_index){b, off, t}; (void)at_; dq_rec_end(base_); return; } direct: DQ_DIRECT(vkCmdBindIndexBuffer, cb, b, off, t); }
 static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdSetBlendConstants(VkCommandBuffer cb, const float c[4]) {
@@ -682,6 +721,9 @@ static void vk_dq_init(VkDevice dev) {
     // The instance requests Vulkan 1.1: use the explicitly enabled KHR aliases.
     r_vkCmdDrawIndirectCount = (PFN_vkCmdDrawIndirectCount)vkGetDeviceProcAddr(dev, "vkCmdDrawIndirectCountKHR");
     r_vkCmdDrawIndexedIndirectCount = (PFN_vkCmdDrawIndexedIndirectCount)vkGetDeviceProcAddr(dev, "vkCmdDrawIndexedIndirectCountKHR");
+    g_dq_diag_vids = nvn_plat_flag("nvk_diag_vids", 0) != 0;
+    __atomic_store_n(&g_dq_vids_frame_calls, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dq_vids_frame_bytes, 0, __ATOMIC_RELAXED);
     dq_tune();   // 每次开会话都读
     atomic_store_explicit(&g_dq_stat, diag_on(NVN_DIAG_GPUTIME), memory_order_relaxed);
     if (g_dq_ring) return;   // 会话重开：队列和线程沿用

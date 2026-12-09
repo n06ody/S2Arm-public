@@ -129,6 +129,8 @@ void rp_fr_perf_take(uint64_t out[RP_FR_N]) {
 static int fr_slot_of(int i) {
     switch (i) {
         case RP_PERF_D_PROG: return RP_FR_PROG;   // 取程序
+        case RP_PERF_D_PROG_N: return RP_FR_PROG_N;   // 取程序步进过的笔数
+        case RP_PERF_TEX_DESW_NS: return RP_FR_TEX_DESW_NS;   // CPU 解排
         case RP_PERF_D_PREP: return RP_FR_PREP;   // 顶点流与索引
         case RP_PERF_D_TEX: return RP_FR_TEX;     // 取贴图视图
         case RP_PERF_D_PASS: return RP_FR_PASS;   // 开通道
@@ -1311,12 +1313,29 @@ int rp_hitch_line(char *b, size_t n, uint64_t gap_ns, uint64_t exec_ns, uint64_t
     if (!b || !n) return 0;
     const uint64_t sum = fr[RP_FR_PROG] + fr[RP_FR_PREP] + fr[RP_FR_TEX] + fr[RP_FR_PASS] + fr[RP_FR_PIPE] + fr[RP_FR_DYN] + fr[RP_FR_BIND] + fr[RP_FR_DRAW] + fr[RP_FR_TAIL] + fr[RP_FR_DISP];
     return snprintf(b, n,
-        "长帧 %.1f 毫秒（上一帧：回放 %.1f 毫秒、绘制 %llu 笔、提交 %llu 次）；本帧 取程序 %.2f、顶点流 %.2f、取贴图 %.2f、开通道 %.2f、取管线 %.2f（后端取设 %.2f、管线缓存写盘 %.2f）、动态状态 %.2f、绑定 %.2f、后端绘制 %.2f、收尾 %.2f、派发 %.2f 毫秒；合计 %.2f 毫秒（回放里其余 %.2f 毫秒）",
+        "长帧 %.1f 毫秒（上一帧：回放 %.1f 毫秒、绘制 %llu 笔、提交 %llu 次）；本帧 取程序 %.2f（%llu 笔）、顶点流 %.2f、取贴图 %.2f、开通道 %.2f、取管线 %.2f（后端取设 %.2f、管线缓存写盘 %.2f）、动态状态 %.2f、绑定 %.2f、后端绘制 %.2f、收尾 %.2f、派发 %.2f 毫秒；合计 %.2f 毫秒（回放里其余 %.2f 毫秒）",
         (double)gap_ns / 1e6, (double)exec_ns / 1e6, (unsigned long long)draws, (unsigned long long)subs,
-        (double)fr[RP_FR_PROG] / 1e6, (double)fr[RP_FR_PREP] / 1e6, (double)fr[RP_FR_TEX] / 1e6, (double)fr[RP_FR_PASS] / 1e6, (double)fr[RP_FR_PIPE] / 1e6,
+        (double)fr[RP_FR_PROG] / 1e6, (unsigned long long)fr[RP_FR_PROG_N],
+        (double)fr[RP_FR_PREP] / 1e6, (double)fr[RP_FR_TEX] / 1e6, (double)fr[RP_FR_PASS] / 1e6, (double)fr[RP_FR_PIPE] / 1e6,
         (double)fr[RP_FR_PGET] / 1e6, (double)fr[RP_FR_PLC] / 1e6,
         (double)fr[RP_FR_DYN] / 1e6, (double)fr[RP_FR_BIND] / 1e6, (double)fr[RP_FR_DRAW] / 1e6, (double)fr[RP_FR_TAIL] / 1e6, (double)fr[RP_FR_DISP] / 1e6,
         (double)sum / 1e6, (double)exec_ns / 1e6 - (double)sum / 1e6);
+}
+
+// 长帧第二行：贴图建 / 暂存拆账 / demand 等管线 / 缺页（nvk_hitch_log；fr 的扩展槽由 rp_present.c 填）。
+int rp_hitch_detail_line(char *b, size_t n, const uint64_t fr[RP_FR_N]) {
+    if (!b || !n) return 0;
+    return snprintf(b, n,
+        "长帧拆账：贴图建 %llu 张 %.2fms（视图 %.2f、CPU解排 %.2f）；暂存 新%llu块 %.1fMB 分配%.2f 映射%.2f 拷贝%.2f 录制%.2f 命中%llu 未中%llu 淘汰%llu；缺页%llu；等管线 %.2fms/%llu 次 队列%llu worker核0x%llx 编译%.2fms/%llu 次 最大%.2f",
+        (unsigned long long)fr[RP_FR_IMG_N], (double)fr[RP_FR_IMG_NS] / 1e6, (double)fr[RP_FR_VIEW_NS] / 1e6, (double)fr[RP_FR_TEX_DESW_NS] / 1e6,
+        (unsigned long long)fr[RP_FR_STG_NEW_N], (double)fr[RP_FR_STG_NEW_B] / 1048576.0,
+        (double)fr[RP_FR_BUF_ALLOC_NS] / 1e6, (double)fr[RP_FR_BUF_MAP_NS] / 1e6,
+        (double)fr[RP_FR_STG_CP_NS] / 1e6, (double)fr[RP_FR_STG_REC_NS] / 1e6,
+        (unsigned long long)fr[RP_FR_STG_HIT], (unsigned long long)fr[RP_FR_STG_MISS], (unsigned long long)fr[RP_FR_STG_EVICT],
+        (unsigned long long)fr[RP_FR_MINFLT],
+        (double)fr[RP_FR_DEM_WAIT_NS] / 1e6, (unsigned long long)fr[RP_FR_DEM_WAIT_N], (unsigned long long)fr[RP_FR_DEM_QMAX],
+        (unsigned long long)fr[RP_FR_DEM_CPU], (double)fr[RP_FR_DEM_CMP_NS] / 1e6, (unsigned long long)fr[RP_FR_DEM_CMP_N],
+        (double)fr[RP_FR_DEM_CMP_MAX] / 1e6);
 }
 // 回放一条命令列表；返回这次调用花的时间（纳秒：只有 nvk_exec_tm 打开时才有值，给父层的 OP_CALL 账扣子列表用）。
 // 语义：帧级回放耗时（长帧日志的「回放 xx 毫秒」）只在最外层（g_ret_n == 0，即 nvn_be_submit 直接调进来的那一次）

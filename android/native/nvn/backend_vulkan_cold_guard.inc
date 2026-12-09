@@ -320,6 +320,7 @@ int nvn_vk_cold_guard_draw(nvn_gpu_cmd c, const nvn_gpu_draw_args *draw) {
     vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, b->pipe);
     c->es.gpipe = b->pipe;
     c->es_count[ES_PIPE]++;
+    emit_vertex_input(c, b);
     vkCmdDrawIndirect(c->cb, act.ind->buffer, act.ind_off + act.stride, 1, act.stride);
     loss_note_program(c, b);
     atomic_fetch_add_explicit(&g.cold_pairs, 1, memory_order_relaxed);

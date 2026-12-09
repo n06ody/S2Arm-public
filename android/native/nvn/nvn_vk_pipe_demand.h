@@ -36,6 +36,7 @@ uint64_t nvn_vk_pipe_demand_test_start_lock_denials(void);
 uint64_t nvn_vk_pipe_demand_test_stop_busy_returns(void);   // stop 因另一个 stop 在等而直接返回的次数
 uint64_t nvn_vk_pipe_demand_test_stop_timeouts(void);       // stop 有界等待到点、worker 未退的次数
 void nvn_vk_pipe_demand_test_set_on(int on);
+void nvn_vk_pipe_demand_test_worker_pause(int on);   // PR-F1 用例：worker 停在出队前，让提交线程有时间偷活
 int  nvn_vk_pipe_demand_test_lifecycle_busy(void);
 int  nvn_vk_pipe_demand_test_lock_lifecycle(void);
 void nvn_vk_pipe_demand_test_unlock_lifecycle(void);

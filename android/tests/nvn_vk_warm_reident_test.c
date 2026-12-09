@@ -46,6 +46,7 @@ static const char *profile_as(const char *closure, const char *layout, char *out
 }
 static const char *cur_profile(void) { return profile_as(g_closure, g_layout, g_profile, sizeof g_profile); }
 const char *nvn_plat_dir(int which) { return which == NVN_PLAT_DIR_CACHE && g_cache[0] ? g_cache : NULL; }
+int nvn_vk_pipe_vids_on(void) { return 0; } // 该夹具使用静态顶点布局。
 const char *nvk_session_cache_dir(void) { return g_cache[0] ? g_cache : NULL; }
 int nvn_plat_flag(const char *name, int dflt) { (void)name; return dflt; }
 void nvn_plat_log(int level, const char *cls, const char *text) {

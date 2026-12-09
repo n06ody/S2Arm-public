@@ -212,6 +212,13 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(VkPhysicalDevice p, Vk
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT:
             if (!cs_has_ext(s, "VK_EXT_custom_border_color")) cs_reject(s, "自定义边框颜色属性缺扩展");
             ((VkPhysicalDeviceCustomBorderColorPropertiesEXT *)b)->maxCustomBorderColorSamplers = s->border_max; break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR: {
+            if (!cs_has_ext(s, VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME)) cs_reject(s, "KHR 实例除数属性缺扩展");
+            VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR *v = (void *)b;
+            v->maxVertexAttribDivisor = s->divisor_max;
+            v->supportsNonZeroFirstInstance = s->divisor_nonzero_first_instance;
+            break;
+        }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT:
             if (!cs_has_ext(s, "VK_EXT_vertex_attribute_divisor")) cs_reject(s, "EXT 实例除数属性缺扩展");
             ((VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT *)b)->maxVertexAttribDivisor = s->divisor_max; break;

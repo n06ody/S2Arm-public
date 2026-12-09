@@ -111,6 +111,9 @@ static void pixels(const uint8_t *p,int drew){for(unsigned y=2;y<62;y++)for(unsi
 static void run_case(struct s2a_vk_device *d,const char *dir,int index,int mdi){
  nvn_gpu_open_desc od={0};od.host_device=d;od.app_label="real-replay-indirect";GPU(nvn_gpu_open(&od,&err));
  const int neg=mdi>=10;const char *reason=NULL;
+ const int u8=index==3, index_type=u8?0:index;
+ // 24 indices next to the end of the registered pool, starting at a byte-only alignment.
+ const size_t index_offset=u8?4071:2052;
  const int drv=mdi==3;memset(&prog,0,sizeof prog);nvn_gpu_layout graphics_layout[2]={{0}};
  if(drv)for(int st=0;st<2;st++){prog.nent[st]=1;nvn_gpu_layout_ent *e=&prog.ent[st][0];e->set=0;e->binding=(uint16_t)st;e->cls=NVN_GPU_RES_UBO;e->src_kind=NVN_RB_DRV0;e->count=1;e->access=NVN_GPU_ACC_R;e->stages=1u<<(st?NVN_GPU_SH_FS:NVN_GPU_SH_VS);graphics_layout[st].ent=e;graphics_layout[st].nent=1;}
  prog.sh[0]=shader(dir,drv?"replay_drv0.vert":"quad.vert",NVN_GPU_SH_VS,drv?&graphics_layout[0]:NULL);prog.sh[1]=shader(dir,drv?"replay_drv0.frag":"quad.frag",NVN_GPU_SH_FS,drv?&graphics_layout[1]:NULL);prog.attr_mask=drv?1:3;prog.color_out_mask=15;
@@ -120,7 +123,11 @@ static void run_case(struct s2a_vk_device *d,const char *dir,int index,int mdi){
  for(unsigned i=0;i<5;i++){unsigned b=8+i*8;args[b]=6;args[b+1]=1;args[b+2]=18;args[b+3]=args[b+4]=0;}
  float (*v)[8]=(float(*)[8])(void*)(guest+256);const unsigned corners[6]={0,1,2,2,1,3};
  for(unsigned r=0;r<4;r++)for(unsigned j=0;j<6;j++){unsigned k=corners[j];float *w=v[r*6+j];memset(w,0,32);w[0]=-1+r*.5f+((k&2)?.5f:0);w[1]=(k&1)?1:-1;w[3]=w[7]=1;w[4+(r<3?r:2)]=1;}
- for(unsigned i=0;i<24;i++){if(index==1)((uint16_t*)(void*)(guest+2052))[i]=(uint16_t)i;else ((uint32_t*)(void*)(guest+2052))[i]=i;}
+ for(unsigned i=0;i<24;i++){
+  if(u8)guest[index_offset+i]=(uint8_t)i;
+  else if(index==1)((uint16_t*)(void*)(guest+index_offset))[i]=(uint16_t)i;
+  else ((uint32_t*)(void*)(guest+index_offset))[i]=i;
+ }
  nvn_gpu_tex_desc td={0};td.d.target=NVN_TEXTURE_TARGET_2D;td.d.format=NVN_FORMAT_RGBA8;td.d.width=td.d.height=64;td.d.depth=td.d.levels=1;td.usage=NVN_GPU_TEX_RENDER;nvn_gpu_tex tex=NULL;GPU(nvn_gpu_tex_create(&td,&tex,&err));GPU(nvn_gpu_view_create(tex,NULL,&target_view,&err));nvn_gpu_buf rb=buffer(16384,NULL);
  memset(&target_tex,0,sizeof target_tex);target_tex.d=td.d;target_tex.serial=1;memset(&target,0,sizeof target);target.n=1;target.color[0]=&target_tex;
  rp_state_reset();rp_draw_reset();nvn_unimpl_reset();rp_S.nattr=2;rp_S.nstream=1;rp_S.attr[0].fmt=rp_S.attr[1].fmt=NVN_FORMAT_RGBA32F;rp_S.attr[1].offset=16;rp_S.stream[0].stride=32;rp_S.vbuf[0].address=(uint64_t)(uintptr_t)(guest+256);rp_S.vbuf[0].size=768;rp_S.color.logic_op=3;rp_S.chmask.mask=15;rp_S.poly.mode=NVN_POLYGON_MODE_FILL;
@@ -138,7 +145,7 @@ static void run_case(struct s2a_vk_device *d,const char *dir,int index,int mdi){
    expect_no_draw=0;REQUIRE(emitted==saved);REQUIRE(nvn_unimpl_count("draw","indirect_buffer_unresolved")==1);
   }
 
-  uint64_t badind=0,badidx=0;int badtype=index,badprim=4;
+  uint64_t badind=0,badidx=0;int badtype=index_type,badprim=4;
   if(neg){
    reason="indirect_buffer_unresolved";
    if(mdi==10)badind=(uint64_t)(uintptr_t)(guest+4096);
@@ -151,7 +158,7 @@ static void run_case(struct s2a_vk_device *d,const char *dir,int index,int mdi){
    expect_no_draw=1;
   }
 
-  if(index){p_draw_idx a={0};a.prim=4;a.itype=index;a.ibuf=(uint64_t)(uintptr_t)(guest+2052);a.ind=direct?0:(uint64_t)(uintptr_t)(guest+32);a.count=direct?6:0;a.instances=direct?1:0;a.base_vertex=direct?0:INT32_MAX;a.base_instance=direct?0:INT32_MAX;if(mdi==2||mdi==4){a.mdi_cnt=(uint64_t)(uintptr_t)(guest+16);a.mdi_i=mdi==4?2:0;}if(neg){a.prim=badprim;a.itype=badtype;if(badind)a.ind=badind;if(badidx)a.ibuf=badidx;}rp_draw(active,NULL,&a,&a);}
+  if(index){p_draw_idx a={0};a.prim=4;a.itype=index_type;a.ibuf=(uint64_t)(uintptr_t)(guest+index_offset);a.ind=direct?0:(uint64_t)(uintptr_t)(guest+32);a.count=direct?6:0;a.instances=direct?1:0;a.base_vertex=direct?0:INT32_MAX;a.base_instance=direct?0:INT32_MAX;if(mdi==2||mdi==4){a.mdi_cnt=(uint64_t)(uintptr_t)(guest+16);a.mdi_i=mdi==4?2:0;}if(neg){a.prim=badprim;a.itype=badtype;if(badind)a.ind=badind;if(badidx)a.ibuf=badidx;}rp_draw(active,NULL,&a,&a);}
   else{p_draw a={0};a.prim=4;a.ind=direct?0:(uint64_t)(uintptr_t)(guest+32);a.count=direct?6:0;a.first=direct?0:INT32_MAX;a.instances=direct?1:0;a.base_instance=direct?0:INT32_MAX;if(mdi==2||mdi==4){a.mdi_cnt=(uint64_t)(uintptr_t)(guest+16);a.mdi_i=mdi==4?2:0;}if(neg){a.prim=badprim;if(badind)a.ind=badind;}rp_draw(active,&a,NULL,&a);}
   if(neg){expect_no_draw=0;REQUIRE(emitted==before);REQUIRE(nvn_unimpl_count("draw",reason)==1);REQUIRE(nvn_unimpl_count("buf","address_outside_pools")== (unsigned)(mdi==10||mdi==11));REQUIRE(nvn_unimpl_kinds()==((mdi==10||mdi==11)?2:1));}
  }
@@ -159,6 +166,7 @@ static void run_case(struct s2a_vk_device *d,const char *dir,int index,int mdi){
  if(drv){const uint8_t *out=nvn_gpu_buf_cpu(rb);const uint8_t expected[3][4]={{255,0,255,255},{0,255,0,255},{255,255,255,255}};for(unsigned y=2;y<62;y++)for(unsigned x=2;x<62;x++){if(x==20||x==21||x==41||x==42)continue;unsigned k=x<21?0:x<42?1:2;if(memcmp(out+(y*64+x)*4,expected[k],4))failures++;}}
  else if(neg){const uint8_t *q=nvn_gpu_buf_cpu(rb);for(unsigned i=0;i<4096;i++)if(q[i*4]||q[i*4+1]||q[i*4+2]||q[i*4+3]!=255)failures++;}
  else pixels(nvn_gpu_buf_cpu(rb),!mdi);
+ if(u8)fprintf(stderr,"u8 replay: expected one native indexed indirect draw at odd offset, emitted=%u\n",emitted-before);
  REQUIRE(emitted-before==(unsigned)(drv?3:!mdi));
  if(neg)printf("boundary index=%d mode=%d reason=%s no-draw clear-unchanged\n",index,mdi,reason);
  // 带计数的记录由命令循环按已解码记录成组（#658，rp_exec.c count_feed → rp_draw_count_batch），rp_draw 不往后读命令流：
@@ -374,7 +382,15 @@ int main(int argc,char **argv) {
   for(int enabled=0;enabled<2;enabled++)run_land_noresync(&d,argv[1],enabled);
   for(int m=0;m<5;m++)run_hoist(&d,argv[1],m);   // 通道级批量拷（rp_draw.c nvk_binst_hoist）
   for(int index=0;index<3;index++){run_case(&d,argv[1],index,0);run_case(&d,argv[1],index,2);run_case(&d,argv[1],index,4);run_case(&d,argv[1],index,3);}
-  for(int index=0;index<3;index++)for(int mode=10;mode<=22;mode++){if(!index&&((mode>=13&&mode<=15)||mode>=20))continue;run_case(&d,argv[1],index,mode);}
+  for(int index=0;index<3;index++)for(int mode=10;mode<=22;mode++){
+   if((!index&&((mode>=13&&mode<=15)||mode>=20))||mode==15)continue;
+   run_case(&d,argv[1],index,mode);
+  }
+  struct s2a_vk_device no_u8=d;
+  no_u8.index_type_uint8_enabled=0;
+  run_case(&no_u8,argv[1],1,15);
+  run_case(&no_u8,argv[1],2,15);
+  if(d.index_type_uint8_enabled)run_case(&d,argv[1],3,0);
   run_null_storage(&d,argv[1]);run_null_storage(&d,argv[1]);
   run_depth_state_restore(&d,argv[1]);
   run_front_origin(&d,argv[1]);

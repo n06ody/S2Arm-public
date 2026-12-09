@@ -195,7 +195,7 @@ neg '几何着色器只看判定不看能力' gs_path.c 'const char *why = "hw-m
     if (1) {' minimal-1.1 'geometryShader'
 neg '数组层夹取缺省对谁都开' array_query_default.inc \
   'return g.dev->properties.vendorID == 0x19E5u && !strncmp(g.dev->driver_name, "Maleoon", 7);' 'return 1;' 'adreno-8xx-qcom mali-g710-r32p1 minimal-1.1' 'array_query_default'
-neg '查询链不看扩展就挂 index_type_uint8' vk_device.c 'if (has_u8) { *tail = &index_u8;' 'if (has_u8 || 1) { *tail = &index_u8;' minimal-1.1 'index_type_uint8 特性结构'
+neg '查询链不看扩展就挂 index_type_uint8' vk_device.c 'if (u8_ext) { *tail = &index_u8;' 'if (u8_ext || 1) { *tail = &index_u8;' minimal-1.1 'index_type_uint8 特性结构'
 neg '摘要改回读 scaling_max_freq' dev_facts.c 'cpufreq/cpuinfo_max_freq", sysfs_root(), i);' 'cpufreq/scaling_max_freq", sysfs_root(), i);' adreno-8xx-qcom 'scaling_max_freq 一变摘要就变'
 neg '只留 1 代' dev_facts.c '        closedir(d);
         for (int i = 0; i < n_doomed; i++) {' '        closedir(d);

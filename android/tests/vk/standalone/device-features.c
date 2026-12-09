@@ -8,6 +8,12 @@
 static const char *name;
 static int scenario, failures, validation_errors, captured, query_seen, instance_caps, instance_maintenance;
 static VkDebugUtilsMessengerEXT messenger;
+enum { ALIAS_KHR = 8, ALIAS_EXT, ALIAS_BOTH, ALIAS_FEATURE_OFF, ALIAS_LIMIT_ONE, ALIAS_NO_FIRST_INSTANCE };
+static const char *const khr_u8 = "VK_KHR_index_type_uint8";
+static const char *const ext_u8 = "VK_EXT_index_type_uint8";
+static const char *const khr_divisor = "VK_KHR_vertex_attribute_divisor";
+static const char *const ext_divisor = "VK_EXT_vertex_attribute_divisor";
+static int u8_queries, divisor_queries, divisor_property_queries;
 static VkBool32 debug_cb(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                         VkDebugUtilsMessageTypeFlagsEXT type,
                         const VkDebugUtilsMessengerCallbackDataEXT *data, void *user) {
@@ -77,6 +83,18 @@ VkResult __wrap_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physical, 
             else i++;
         }
     }
+    if (scenario >= ALIAS_KHR) {
+        for (uint32_t i = 0; i < n;) {
+            const char *e = p[i].extensionName;
+            if (!strcmp(e, khr_u8) || !strcmp(e, ext_u8) || !strcmp(e, khr_divisor) || !strcmp(e, ext_divisor))
+                p[i] = p[--n];
+            else i++;
+        }
+        if (scenario != ALIAS_EXT) { add_extension(&n, p, khr_u8); add_extension(&n, p, khr_divisor); }
+        if (scenario == ALIAS_EXT || scenario == ALIAS_BOTH) {
+            add_extension(&n, p, ext_u8); add_extension(&n, p, ext_divisor);
+        }
+    }
     return copy_extensions(n, p, count, out);
 }
 VkResult __real_vkCreateInstance(const VkInstanceCreateInfo *, const VkAllocationCallbacks *, VkInstance *);
@@ -121,6 +139,36 @@ void __wrap_vkDestroyInstance(VkInstance instance, const VkAllocationCallbacks *
 }
 void __real_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice, VkPhysicalDeviceFeatures2 *);
 void __wrap_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice physical, VkPhysicalDeviceFeatures2 *features) {
+    if (scenario >= ALIAS_KHR) {
+        vkGetPhysicalDeviceFeatures(physical, &features->features);
+        query_seen++;
+        for (VkBaseOutStructure *p = features->pNext; p; p = p->pNext) {
+            switch (p->sType) {
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT:
+                u8_queries++;
+                ((VkPhysicalDeviceIndexTypeUint8FeaturesEXT *)p)->indexTypeUint8 = scenario != ALIAS_FEATURE_OFF;
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT: {
+                VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT *f = (VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT *)p;
+                divisor_queries++;
+                f->vertexAttributeInstanceRateDivisor = scenario != ALIAS_FEATURE_OFF;
+                f->vertexAttributeInstanceRateZeroDivisor = VK_TRUE;   // NVN rate 0 is per vertex, never Vulkan zero divisor.
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT:
+                ((VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT *)p)->swapchainMaintenance1 = VK_TRUE;
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES:
+                ((VkPhysicalDeviceTimelineSemaphoreFeatures *)p)->timelineSemaphore = VK_TRUE;
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES:
+                ((VkPhysicalDeviceShaderDrawParametersFeatures *)p)->shaderDrawParameters = VK_TRUE;
+                break;
+            default: break;
+            }
+        }
+        return;
+    }
     VkBaseOutStructure **link = (VkBaseOutStructure **)&features->pNext;
     VkBaseOutStructure **removed_at = NULL, *removed = NULL;
     int timeline = 0;
@@ -142,6 +190,60 @@ void __wrap_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice physical, VkPhysicalDe
             if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES)
                 ((VkPhysicalDeviceTimelineSemaphoreFeatures *)p)->timelineSemaphore = VK_FALSE;
     }
+}
+
+void __real_vkGetPhysicalDeviceProperties2(VkPhysicalDevice, VkPhysicalDeviceProperties2 *);
+void __wrap_vkGetPhysicalDeviceProperties2(VkPhysicalDevice physical, VkPhysicalDeviceProperties2 *properties) {
+    if (scenario >= ALIAS_KHR) {
+        VkBaseOutStructure *p = properties->pNext;
+        if (p && p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR) {
+            divisor_property_queries++;
+            check(scenario != ALIAS_EXT, "queried KHR divisor properties without KHR");
+            VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR *v = (VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR *)p;
+            v->maxVertexAttribDivisor = scenario == ALIAS_LIMIT_ONE ? 1 : 17;
+            v->supportsNonZeroFirstInstance = scenario != ALIAS_NO_FIRST_INSTANCE;
+            vkGetPhysicalDeviceProperties(physical, &properties->properties);
+            return;
+        }
+        if (p && p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT) {
+            divisor_property_queries++;
+            check(scenario == ALIAS_EXT, "queried EXT divisor properties for KHR path");
+            ((VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT *)p)->maxVertexAttribDivisor = 23;
+            vkGetPhysicalDeviceProperties(physical, &properties->properties);
+            return;
+        }
+    }
+    __real_vkGetPhysicalDeviceProperties2(physical, properties);
+}
+
+static void check_vertex_aliases(const VkDeviceCreateInfo *info) {
+    int index_structs = 0, divisor_structs = 0;
+    for (const VkBaseInStructure *p = info->pNext; p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT) {
+            index_structs++;
+            check(((const VkPhysicalDeviceIndexTypeUint8FeaturesEXT *)p)->indexTypeUint8, "UINT8 feature bit absent");
+        }
+        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT) {
+            const VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT *f = (const VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT *)p;
+            divisor_structs++;
+            check(f->vertexAttributeInstanceRateDivisor && !f->vertexAttributeInstanceRateZeroDivisor,
+                  "divisor feature bit or zero-divisor policy");
+        }
+    }
+    int expect_u8 = scenario != ALIAS_FEATURE_OFF;
+    int expect_divisor = expect_u8 && scenario != ALIAS_LIMIT_ONE;
+    int ext = scenario == ALIAS_EXT;
+    check(u8_queries == 1, "UINT8 query chain must contain exactly one shared feature");
+    check(divisor_queries == 1, "divisor query chain must contain exactly one shared feature");
+    check(divisor_property_queries <= 1 && (!expect_divisor || divisor_property_queries == 1),
+          "enabled divisor requires exactly one matching property query");
+    check(index_structs == expect_u8 && divisor_structs == expect_divisor, "alias feature structures must be enabled exactly once");
+    uint32_t n = info->enabledExtensionCount;
+    const char *const *extensions = info->ppEnabledExtensionNames;
+    check(contains(n, extensions, khr_u8) == (expect_u8 && !ext) &&
+          contains(n, extensions, ext_u8) == (expect_u8 && ext), "UINT8 requires exactly the chosen extension name");
+    check(contains(n, extensions, khr_divisor) == (expect_divisor && !ext) &&
+          contains(n, extensions, ext_divisor) == (expect_divisor && ext), "divisor requires exactly the chosen extension name");
 }
 
 // 独立硬编码的允许集合；robustBufferAccess 有意保留（#1581 P 的 OOB 审计）。
@@ -199,6 +301,7 @@ VkResult __wrap_vkCreateDevice(VkPhysicalDevice physical, const VkDeviceCreateIn
     else if (scenario) check(timeline && timeline_ext, "advertised timeline must be enabled/chained");
     check(!maintenance_ext || (instance_caps && instance_maintenance), "maintenance instance dependencies missing");
     check(maintenance == maintenance_ext, "maintenance chain/extension mismatch");
+    if (scenario >= ALIAS_KHR) check_vertex_aliases(info);
     if (scenario) {
         int expected = scenario != 2 && scenario != 3 && scenario != 5 && scenario != 7;
         check(maintenance_ext == expected, "maintenance dependency/feature gate");
@@ -210,18 +313,29 @@ VkResult __wrap_vkCreateDevice(VkPhysicalDevice physical, const VkDeviceCreateIn
 }
 int main(void) {
     const char *names[] = {"default", "timeline-hidden", "surface-hidden", "capabilities-hidden",
-                           "dependencies-present", "maintenance-feature-off", "timeline-feature-off", "device-extensions-empty"};
-    for (scenario = 0; scenario < 8; scenario++) {
+                           "dependencies-present", "maintenance-feature-off", "timeline-feature-off", "device-extensions-empty",
+                           "vertex-khr-only", "vertex-ext-only", "vertex-both", "vertex-feature-off",
+                           "divisor-limit-one", "divisor-no-nonzero-first-instance"};
+    const int n = (int)(sizeof names / sizeof names[0]);
+    for (scenario = 0; scenario < n; scenario++) {
         name = names[scenario]; captured = query_seen = 0;
+        u8_queries = divisor_queries = divisor_property_queries = 0;
         struct s2a_vk_device device; char why[256] = "";
         int before = failures, rc = s2a_vk_device_create(&device, why, sizeof why);
         check(captured == 1 && query_seen > 0, "production reached query and vkCreateDevice");
         check(scenario ? rc != 0 : rc == 0, "real create or capture-stop result");
         if (scenario == 1 || scenario == 6 || scenario == 7)
             check(!device.timeline_semaphore_enabled, "timeline unavailable must stay off");
+        if (scenario >= ALIAS_KHR) {
+            uint32_t expected_limit = scenario == ALIAS_EXT ? 23 : 17;
+            if (scenario == ALIAS_FEATURE_OFF || scenario == ALIAS_LIMIT_ONE) expected_limit = 0;
+            check(device.max_vertex_attrib_divisor == expected_limit, "device must publish selected divisor max");
+            check(device.vertex_divisor_requires_zero_first_instance == (scenario == ALIAS_NO_FIRST_INSTANCE),
+                  "device must publish KHR firstInstance restriction");
+        }
         check(!s2a_vk_device_destroy(&device, 0), "device/instance cleanup");
         printf("device-features case=%s failures=%d\n", name, failures - before);
     }
-    printf("device-features cases=8 failures=%d validation-errors=%d\n", failures, validation_errors);
+    printf("device-features cases=%d failures=%d validation-errors=%d\n", n, failures, validation_errors);
     return failures || validation_errors ? 1 : 0;
 }

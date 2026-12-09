@@ -167,6 +167,58 @@ static int afbc_rt_supported(void) {
     return nvn_gpu_tex_copy_storage && nvn_gpu_tex_view_format_upgrade && rp_pass_flush;
 }
 
+// 诊断（nvk_hitch_log）：贴图创建（nvn_be_tex_init）到首次使用（tex_resolve 新建状态）的帧差。
+// 固定表 + 线性探测；只在开关打开时登记，关态一次缓存判断。满了丢新项，不影响生产路径。
+enum { TEX_REG_N = 8192, TEX_REG_PROBE = 16 };
+static struct { uint64_t serial, frame; uint8_t used; } g_tex_reg[TEX_REG_N];
+static pthread_mutex_t g_tex_reg_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_tex_gap_hist[256], g_tex_gap_n;
+static unsigned tex_reg_slot(uint64_t serial) { uint64_t h = serial * 11400714819323198485ull; return (unsigned)(h >> 51) & (TEX_REG_N - 1); }
+void rp_tex_registered(uint64_t serial, uint64_t frame) {
+    if (!serial || !rp_fr_perf_on()) return;
+    pthread_mutex_lock(&g_tex_reg_mu);
+    unsigned s = tex_reg_slot(serial);
+    for (unsigned k = 0; k < TEX_REG_PROBE; k++) {
+        unsigned i = (s + k) & (TEX_REG_N - 1);
+        if (!g_tex_reg[i].used || g_tex_reg[i].serial == serial) { g_tex_reg[i].used = 1; g_tex_reg[i].serial = serial; g_tex_reg[i].frame = frame; break; }
+    }
+    pthread_mutex_unlock(&g_tex_reg_mu);
+}
+void rp_tex_first_use(uint64_t serial, uint64_t frame) {
+    if (!serial || !rp_fr_perf_on()) return;
+    pthread_mutex_lock(&g_tex_reg_mu);
+    unsigned s = tex_reg_slot(serial);
+    for (unsigned k = 0; k < TEX_REG_PROBE; k++) {
+        unsigned i = (s + k) & (TEX_REG_N - 1);
+        if (!g_tex_reg[i].used) break;
+        if (g_tex_reg[i].serial != serial) continue;
+        uint64_t gap = frame >= g_tex_reg[i].frame ? frame - g_tex_reg[i].frame : 0;
+        if (gap > 255) gap = 255;
+        g_tex_gap_hist[gap]++; g_tex_gap_n++;
+        g_tex_reg[i].used = 0;
+        break;
+    }
+    pthread_mutex_unlock(&g_tex_reg_mu);
+}
+int rp_tex_gap_take(uint64_t *n, uint64_t *p50, uint64_t *p90) {
+    if (n) *n = 0; if (p50) *p50 = 0; if (p90) *p90 = 0;
+    pthread_mutex_lock(&g_tex_reg_mu);
+    uint64_t h[256], tot = g_tex_gap_n;
+    memcpy(h, g_tex_gap_hist, sizeof h);
+    memset(g_tex_gap_hist, 0, sizeof g_tex_gap_hist); g_tex_gap_n = 0;
+    pthread_mutex_unlock(&g_tex_reg_mu);
+    if (!tot) return 0;
+    uint64_t a = 0, n50 = (tot + 1) / 2, n90 = (tot * 9 + 9) / 10, v50 = 0, v90 = 0;
+    for (unsigned i = 0; i < 256; i++) {
+        if (!h[i]) continue;
+        a += h[i];
+        if (!v50 && a >= n50) v50 = i;
+        if (!v90 && a >= n90) v90 = i;
+    }
+    if (n) *n = tot; if (p50) *p50 = v50; if (p90) *p90 = v90;
+    return 1;
+}
+
 uint64_t rp_tex_afbc_generation(void) { return g_afbc_generation; }
 int rp_tex_afbc_take(uint64_t counts[4]) {
     if (!afbc_rt_supported()) return 0;
@@ -1578,7 +1630,9 @@ static int upload_all(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c, int track
         size_t pitch = (size_t)((w + (uint32_t)bw - 1) / (uint32_t)bw) * (size_t)bpb, rows = (h + (uint32_t)bh - 1) / (uint32_t)bh, img = pitch * rows * dp;
         if (img > cap) { uint8_t *n = realloc(tmp, img); if (!n) { rc = -1; break; } tmp = n; cap = img; }
         for (uint32_t y = 0; y < layers; y++) {
+            const uint64_t dz0 = rp_fr_perf_on() ? res_now() : 0;
             if (nvn_deswizzle(&t->d, l, y, src, tmp, pitch)) { nvn_unimpl("tex", "deswizzle_failed", t); rc = -1; break; }
+            if (dz0) rp_perf_add(RP_PERF_TEX_DESW_NS, res_now() - dz0);
             NVNcopyRegion r = {0, 0, 0, (int)w, (int)h, (int)dp};
             nvn_gpu_tex_upload(c, x->g, l, y, &r, tmp, pitch, img); up_bytes_add(img);
         }
@@ -2170,6 +2224,7 @@ static struct rp_tex *tex_resolve_locked(const tex_t *t, nvn_gpu_cmd c, int plai
                 else atomic_fetch_add_explicit(&g_afbc_created, 1, memory_order_relaxed);
             }
             x->cpu = (uint8_t)cpu; x->sparse = (uint8_t)sp; x->mem = t->mem; x->size = t->L.size; x->need_init = 1; x->uid = ++g_tex_uid; g_built++;
+            rp_tex_first_use(t->serial, rp_frame());   // 诊断（nvk_hitch_log）：建贴图 → 首次使用的帧差
             if (rp_rs_on()) x->gd = d;   // 内部分辨率：换存储时照这份描述建
             if (g_in_pool_build) g_pool_tex_made++;
             if (live) memcpy(&x->live, &lk, sizeof lk);
@@ -3725,6 +3780,7 @@ static void pool_cache_reset(void) {
 void rp_res_reset(void) {
     pool_cache_reset();   // 池快照先放（引用着零贴图 / 视图 / 采样器）
     pthread_mutex_lock(&g_rmu);
+    pthread_mutex_lock(&g_tex_reg_mu); memset(g_tex_reg, 0, sizeof g_tex_reg); memset(g_tex_gap_hist, 0, sizeof g_tex_gap_hist); g_tex_gap_n = 0; pthread_mutex_unlock(&g_tex_reg_mu);
     g_afbc_key_count = 0;
     atomic_store(&g_afbc_created, 0);
     atomic_store(&g_afbc_storage, 0);

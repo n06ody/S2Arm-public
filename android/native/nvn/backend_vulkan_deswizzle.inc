@@ -112,8 +112,11 @@ nvn_gpu_rc nvn_gpu_tex_upload_blocklinear(nvn_gpu_cmd ch, nvn_gpu_tex th, uint32
         c->deswizzle_scratch_bytes = padded;
     }
     const nvn_gpu_slice output = c->deswizzle_scratch;
+    uint64_t hc = hitch_t0();
     memcpy(input.cpu, (const uint8_t *)src + base, (size_t)raw);
     if (src_padded > raw) memset(input.cpu + raw, 0, (size_t)(src_padded - raw));
+    hitch_add(&g_hitch_stg_copy_ns, hc);
+    uint64_t hr = hitch_t0();
     VkDescriptorSet set;
     if (!alloc_sets(c, &g_deswizzle.dsl, 1, &set, NULL, 0, 0)) return dwz_fail(NVN_GPU_E_OOM, "GPU 解排描述符集分配失败");
     VkDescriptorBufferInfo bi[2] = { { input.buf->buffer, input.off, src_padded }, { output.buf->buffer, output.off, padded } };
@@ -148,6 +151,7 @@ nvn_gpu_rc nvn_gpu_tex_upload_blocklinear(nvn_gpu_cmd ch, nvn_gpu_tex th, uint32
     es_reset(c); c->desc_layout = VK_NULL_HANDLE; c->desc_dirty = 0xfu;
     NVNcopyRegion region = {0, 0, 0, (int)(t->w >> level ? t->w >> level : 1), (int)(t->h >> level ? t->h >> level : 1), (int)slices};
     copy_buf_tex_impl(c, output.buf, output.off, row, linear, t, level, layer, &region, COPY_FACE_DEFAULT, COPY_SRC_DESWIZZLE);
+    hitch_add(&g_hitch_stg_rec_ns, hr);
     if (rc_is(c->sticky, NVN_GPU_OK)) { __atomic_add_fetch(&g_deswizzle_count, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_deswizzle_bytes, raw, __ATOMIC_RELAXED); }
     return c->sticky;
 }

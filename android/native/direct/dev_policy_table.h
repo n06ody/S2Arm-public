@@ -13,7 +13,7 @@
     X(TEX_BC, "tex.bc", SEMANTIC, HEX, "format:BCn SAMPLED_IMAGE", "vk_device.c,backend_vulkan.c", NULL, NULL, NULL) \
     X(DEPTH_SUBST, "fmt.depth_subst", FACT, HEX, "format:DEPTH_STENCIL_ATTACHMENT", "nvn_vk_format.c", NULL, NULL, NULL) \
     X(PACKED16, "fmt.p16", FACT, HEX, "format:SAMPLED_IMAGE,feat:formatA4B4G4R4", "nvn_vk_format.c", NULL, NULL, NULL) \
-    X(INDEX_UINT8, "idx.u8", SEMANTIC, CHOICE, "ext:VK_EXT_index_type_uint8,feat:indexTypeUint8", "vk_device.c,backend_vulkan.c", "expand", "native", NULL) \
+    X(INDEX_UINT8, "idx.u8", SEMANTIC, CHOICE, "ext:VK_KHR_index_type_uint8 or VK_EXT_index_type_uint8,feat:indexTypeUint8", "vk_device.c,backend_vulkan.c", "expand", "native", NULL) \
     X(GS_PATH, "gs.path", SEMANTIC, CHOICE, "feat:geometryShader,probe:gs_occlusion", "gs_path.c,backend_vulkan.c", "compute", "hardware", NULL) \
     X(NO_ATTACH, "pass.no_attach", SEMANTIC, CHOICE, "", "backend_vulkan.c", "off", NULL, NULL) \
     X(CALIBRATED_TS, "ts.calibrated", SEMANTIC, CHOICE, "ext:calibrated_timestamps,domain:DEVICE+CLOCK_MONOTONIC", "backend_vulkan.c", "none", "khr", "ext") \

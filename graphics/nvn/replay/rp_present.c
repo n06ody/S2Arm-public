@@ -4,10 +4,18 @@
 #include <dlfcn.h>
 #include <time.h>
 #include <stdatomic.h>
+#include <sys/resource.h>
 #include "rp_exec.h"
 #include "rp_shader.h"
 #include "rp_fps_seg.h"
 #include "rp_res.h"
+#include "nvn_hitch.h"
+// 弱链接[replay]：nvn_gpu_hitch_take
+// 弱链接[replay]：nvn_vk_pipe_demand_hitch_take
+// 弱链接[replay]：nvn_gpu_memory_budget
+#pragma weak nvn_gpu_hitch_take
+#pragma weak nvn_vk_pipe_demand_hitch_take
+#pragma weak nvn_gpu_memory_budget
 // 弱链接[replay]：rp_tex_afbc_take
 #pragma weak rp_tex_afbc_take
 #include "nvn_unimpl.h"
@@ -97,11 +105,45 @@ static void frame_gap_note(void) {
     if (hl) {
         uint64_t fr[RP_FR_N]; rp_fr_perf_take(fr);   // 本帧分项：与回放账同一个帧边界，每帧只取一次
         fr[RP_FR_PLC] = plc_save_ns_frame();          // 管线缓存写盘：后端统计项的帧差分
+        {   // 缺页：ru_minflt 帧差分（与 S3 微基准同口径）
+            static long lf;
+            struct rusage ru;
+            if (getrusage(RUSAGE_SELF, &ru) == 0) { fr[RP_FR_MINFLT] = ru.ru_minflt >= lf ? (uint64_t)(ru.ru_minflt - lf) : (uint64_t)ru.ru_minflt; lf = ru.ru_minflt; }
+        }
+        nvn_hitch_frame hb = {0}, hd = {0};
+        if (nvn_gpu_hitch_take) nvn_gpu_hitch_take(&hb);
+        if (nvn_vk_pipe_demand_hitch_take) nvn_vk_pipe_demand_hitch_take(&hd);
+        fr[RP_FR_IMG_N] = hb.img_n; fr[RP_FR_IMG_NS] = hb.img_ns;
+        fr[RP_FR_BUF_ALLOC_NS] = hb.buf_alloc_ns; fr[RP_FR_BUF_MAP_NS] = hb.buf_map_ns; fr[RP_FR_VIEW_NS] = hb.view_ns;
+        fr[RP_FR_STG_CP_NS] = hb.stg_memcpy_ns; fr[RP_FR_STG_REC_NS] = hb.stg_record_ns;
+        fr[RP_FR_STG_NEW_N] = hb.stg_new_n; fr[RP_FR_STG_NEW_B] = hb.stg_new_bytes;
+        fr[RP_FR_STG_HIT] = hb.stg_hit; fr[RP_FR_STG_MISS] = hb.stg_miss; fr[RP_FR_STG_EVICT] = hb.stg_evict;
+        fr[RP_FR_DEM_WAIT_NS] = hd.demand_wait_ns; fr[RP_FR_DEM_WAIT_N] = hd.demand_wait_n; fr[RP_FR_DEM_QMAX] = hd.demand_qmax;
+        fr[RP_FR_DEM_CMP_NS] = hd.demand_compile_ns; fr[RP_FR_DEM_CMP_N] = hd.demand_compile_n; fr[RP_FR_DEM_CMP_MAX] = hd.demand_compile_max_ns;
+        fr[RP_FR_DEM_CPU] = hd.demand_cpu_bits;
         static int hms = -1; if (hms < 0) { hms = nvn_plat_flag("nvk_hitch_ms", 80); if (hms < 1) hms = 80; }   // 长帧日志的门槛（毫秒，缺省 80）：查 25–30 毫秒级的顿卡时调低
         if (d > (uint64_t)hms * 1000000ull) {
-            char lb[768];
+            char lb[2048], db[1024];
             rp_hitch_line(lb, sizeof lb, d, ex, dr, sb, fr);
             nvn_plat_log(NVN_PLAT_LOG_INFO, "present", lb);
+            rp_hitch_detail_line(db, sizeof db, fr);
+            nvn_plat_log(NVN_PLAT_LOG_INFO, "present", db);
+        }
+        static uint64_t hf;
+        if (++hf % 300 == 0) {   // 每 300 帧一行：贴图建→首用帧差 + 只读显存预算
+            uint64_t n = 0, p50 = 0, p90 = 0;
+            if (rp_tex_gap_take(&n, &p50, &p90) > 0) {
+                char tb[220];
+                snprintf(tb, sizeof tb, "texfirst(近300帧)：n=%llu p50=%lluf p90=%lluf（≥2 帧 %s）", (unsigned long long)n,
+                         (unsigned long long)p50, (unsigned long long)p90, p50 >= 2 ? "满足 tp_tick 门槛" : "不足 2 帧");
+                nvn_plat_log(NVN_PLAT_LOG_INFO, "present", tb);
+            }
+            uint64_t use = 0, bud = 0;
+            if (nvn_gpu_memory_budget && nvn_gpu_memory_budget(&use, &bud)) {
+                char mb[160];
+                snprintf(mb, sizeof mb, "membudget: usage=%lluMiB budget=%lluMiB", (unsigned long long)(use >> 20), (unsigned long long)(bud >> 20));
+                nvn_plat_log(NVN_PLAT_LOG_INFO, "present", mb);
+            }
         }
     }
 }

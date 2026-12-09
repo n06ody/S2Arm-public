@@ -8425,14 +8425,11 @@ static void c87_resolve(const char *dir) {
 // C977b（#977）：实例除数。4 个实例各占 16 像素一列，颜色来自除数 2 的第 1 条流（每实例颜色 红 绿 蓝 红）：
 // 期望列色 {红, 红, 绿, 绿}；除数被丢成每实例一次时是 {红, 绿, 蓝, 红}。
 // 设备没有 VK_EXT_vertex_attribute_divisor（sim_tiers no_vertex_divisor 档）时，除数 2 的管线必须具名 UNSUPPORTED，不能静默退回。
-static int c977_dev_has_ext(const char *name) {
-    uint32_t n = 0; vkEnumerateDeviceExtensionProperties(g_dev.physical, NULL, &n, NULL);
-    VkExtensionProperties *x = calloc(n ? n : 1, sizeof *x); if (!x) return 0;
-    vkEnumerateDeviceExtensionProperties(g_dev.physical, NULL, &n, x);
-    int found = 0; for (uint32_t i = 0; i < n; i++) if (!strcmp(x[i].extensionName, name)) found = 1;
-    free(x); return found;
-}
-static void c977_divisor(const char *dir) {
+enum divisor_case {
+    DIVISOR_PIXELS, DIVISOR_DIRECT_BASE, DIVISOR_INDIRECT, DIVISOR_INDEXED_INDIRECT,
+    DIVISOR_INDIRECT_COUNT, DIVISOR_XFB, DIVISOR_UNUSED_STREAM,
+};
+static void c977_divisor(const char *dir, enum divisor_case test) {
     void *vsm = NULL, *fsm = NULL; nvn_gpu_shader vs = NULL, fs = NULL; nvn_gpu_err e;
     CHECK(load_shader_pair(dir, "div.vert", "quad.frag", NULL, NULL, &vs, &fs, &vsm, &fsm), "C977b shader");
     if (!vs || !fs) { free(vsm); free(fsm); return; }
@@ -8442,12 +8439,16 @@ static void c977_divisor(const char *dir) {
     pd.attr[0].fmt = NVN_FORMAT_RGBA32F; pd.attr[0].stream = 0;
     pd.attr[1].fmt = NVN_FORMAT_RGBA32F; pd.attr[1].stream = 1;
     pd.stream[0].stride = 16; pd.stream[1].stride = 16; pd.stream[1].divisor = 2;
+    if (test == DIVISOR_UNUSED_STREAM) {
+        pd.stream[1].divisor = 1;
+        pd.stream[2].divisor = 2;   // No active attribute references stream 2.
+    }
     nvn_gpu_pipe pipe = NULL;
     nvn_gpu_rc pr = nvn_gpu_pipe_get(&pd, NVN_GPU_PIPE_SYNC, &pipe, &e);
-    if (!c977_dev_has_ext("VK_EXT_vertex_attribute_divisor")) {
+    if (!g_dev.vertex_divisor_enabled) {
         CHECK(pr.code == NVN_GPU_E_UNSUPPORTED && strstr(e.why, "实例除数 2"), "C977b 无除数扩展：期望具名 UNSUPPORTED，真结果 %d %s", pr.code, OK(pr) ? "" : e.why);
         if (pr.code == NVN_GPU_E_UNSUPPORTED && strstr(e.why, "实例除数 2"))
-            printf("C977b 实例除数：本设备没有 VK_EXT_vertex_attribute_divisor，除数 2 具名 UNSUPPORTED（%s）\n", e.why);
+            printf("C977b 实例除数：本设备没有可用的 KHR/EXT vertex_attribute_divisor，除数 2 具名 UNSUPPORTED（%s）\n", e.why);
         goto out;
     }
     CHECK(OK(pr), "C977b 除数 2 管线：%d %s", pr.code, e.why);
@@ -8466,13 +8467,44 @@ static void c977_divisor(const char *dir) {
         nvn_gpu_dyn dyn = {0}; dyn.origin_ll = pd.origin_ll; dyn.nvp = 1; dyn.vp[0][2] = 64; dyn.vp[0][3] = 64; dyn.vp[0][5] = 1;
         dyn.has_sc = 1; dyn.sc[2] = 64; dyn.sc[3] = 64; nvn_gpu_set_dyn(c, &dyn);
         nvn_gpu_set_vbuf(c, 0, pb, 0); nvn_gpu_set_vbuf(c, 1, cb, 0);
-        nvn_gpu_draw_args da = {0}; da.prim = 5; da.count = 4; da.instances = 4; nvn_gpu_draw(c, &da);
+        nvn_gpu_draw_args da = {0}; da.prim = 5; da.count = 4; da.instances = 4;
+        const int reject = test != DIVISOR_PIXELS && test != DIVISOR_UNUSED_STREAM;
+        nvn_gpu_buf ind = NULL, ib = NULL, cnt = NULL;
+        if (test == DIVISOR_DIRECT_BASE || test == DIVISOR_UNUSED_STREAM) {
+            da.base_instance = 1;
+            da.instances = 1;
+        }
+        if (test == DIVISOR_INDIRECT || test == DIVISOR_INDEXED_INDIRECT || test == DIVISOR_INDIRECT_COUNT) {
+            const VkDrawIndexedIndirectCommand draw = {.indexCount = 4, .instanceCount = 1};
+            ind = make_buf(sizeof draw, NVN_GPU_MEM_SHARED, &draw);
+            da.ind = ind;
+            da.max_draws = 1;
+            if (test != DIVISOR_INDIRECT) {
+                const uint16_t idx[] = {0, 1, 2, 3};
+                ib = make_buf(sizeof idx, NVN_GPU_MEM_SHARED, idx);
+                da.ibuf = ib;
+                da.itype = 1;
+            }
+        }
+        if (test == DIVISOR_INDIRECT_COUNT || test == DIVISOR_XFB) {
+            const uint32_t count = test == DIVISOR_XFB ? 64 : 1;
+            cnt = make_buf(sizeof count, NVN_GPU_MEM_SHARED, &count);
+            if (test == DIVISOR_XFB) { da.xfb_cnt = cnt; da.xfb_stride = 16; }
+            else da.cnt = cnt;
+        }
+        nvn_gpu_draw(c, &da);
         nvn_gpu_pass_end(c);
-        nvn_gpu_copy_tex_buf(c, out, 0, 0, NULL, rb, 0, 64 * 4, 64 * 64 * 4);
+        if (test == DIVISOR_PIXELS) nvn_gpu_copy_tex_buf(c, out, 0, 0, NULL, rb, 0, 64 * 4, 64 * 64 * 4);
         nvn_gpu_rc rc = nvn_gpu_cmd_commit(c, 1, on_done, NULL, &e);
-        CHECK(OK(rc), "C977b commit：%d %s", rc.code, e.why);
-        if (OK(rc)) {
-            CHECK(OK(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &e)), "C977b wait：%s", e.why);
+        if (reject) {
+            CHECK(rc.code == NVN_GPU_E_UNSUPPORTED && strstr(e.why, "vertex_divisor_first_instance"),
+                  "C977c guard case %d expected named refusal, got %d %s", test, rc.code, OK(rc) ? "" : e.why);
+            if (!OK(rc)) printf("C977c guard case %d: %s\n", test, e.why);
+        } else {
+            CHECK(OK(rc), "C977b commit：%d %s", rc.code, OK(rc) ? "" : e.why);
+        }
+        if (OK(rc)) CHECK(OK(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &e)), "C977b wait：%s", e.why);
+        if (OK(rc) && test == DIVISOR_PIXELS) {
             const uint8_t *px = buf_cpu(rb);
             static const char *nm[4] = {"红", "红", "绿", "绿"};
             static const uint8_t want[4][3] = {{255, 0, 0}, {255, 0, 0}, {0, 255, 0}, {0, 255, 0}};
@@ -8485,6 +8517,9 @@ static void c977_divisor(const char *dir) {
             CHECK(!bad, "C977b 除数 2、实例 4：期望列色 {%s,%s,%s,%s}=ff0000 ff0000 00ff00 00ff00，真结果 %s", nm[0], nm[1], nm[2], nm[3], got);
             if (!bad) printf("C977b 实例除数 2、实例 4：列色 %s = 期望 {c0,c0,c1,c1}\n", got);
         }
+        if (ind) nvn_gpu_buf_release(ind, NULL, NULL);
+        if (ib) nvn_gpu_buf_release(ib, NULL, NULL);
+        if (cnt) nvn_gpu_buf_release(cnt, NULL, NULL);
         nvn_gpu_view_release(ov); nvn_gpu_tex_release(out);
         nvn_gpu_buf_release(rb, NULL, NULL); nvn_gpu_buf_release(pb, NULL, NULL); nvn_gpu_buf_release(cb, NULL, NULL);
     }
@@ -8494,6 +8529,22 @@ out:
 
 // C977a（#977）：透明度转覆盖率。4 倍采样目标清成黑，整屏画 (1,0,0,0.5)，解析后读红分量：
 // 关 a2c 时 4 个样本全覆盖，红 = 255；开 a2c 时 alpha 0.5 只覆盖部分样本，16 个像素的红分量均值必须在 (0,255) 之间。
+static void c977_divisor_guard_cases(const char *dir) {
+    if (!g_dev.vertex_divisor_enabled) return;
+    const int saved = g_dev.vertex_divisor_requires_zero_first_instance;
+    g_dev.vertex_divisor_requires_zero_first_instance = 1;
+    unsigned tested = 0;
+    for (int test = DIVISOR_PIXELS; test <= DIVISOR_UNUSED_STREAM; test++) {
+        if (!open_backend()) break;
+        c977_divisor(dir, (enum divisor_case)test);
+        nvn_gpu_err e = {0};
+        CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "C977c close: %s", e.why);
+        tested++;
+    }
+    g_dev.vertex_divisor_requires_zero_first_instance = saved;
+    printf("C977c restricted divisor cases=%u (five refusals and two allowed draws)\n", tested);
+}
+
 static void c977_a2c(const char *dir) {
     void *vsm = NULL, *fsm = NULL; nvn_gpu_shader vs = NULL, fs = NULL; nvn_gpu_err e;
     CHECK(load_shader_pair(dir, "quad.vert", "quad.frag", NULL, NULL, &vs, &fs, &vsm, &fsm), "C977a shader");
@@ -11987,6 +12038,7 @@ int main(int argc, char **argv) {
         c36_40(argv[1]);
         nvn_gpu_err e;
         CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "C36–C40 close：%d %s", e.rc.code, e.why);
+        c977_divisor_guard_cases(argv[1]);
         s2a_vk_device_destroy(&g_dev, 1);
         printf("C36–C40 index failures=%d\n", g_fail);
         return g_fail ? 1 : 0;
@@ -12537,8 +12589,9 @@ int main(int argc, char **argv) {
     cp06_cube_of_array(argv[1]);
     CHECK(OK(nvn_gpu_close(5000000000ull, &e18)), "P0-6 close：%s", e18.why);
     if (!open_backend()) return 1;
-    c977_divisor(argv[1]);
+    c977_divisor(argv[1], DIVISOR_PIXELS);
     CHECK(OK(nvn_gpu_close(5000000000ull, &e18)), "C977b close：%s", e18.why);
+    c977_divisor_guard_cases(argv[1]);
     if (!open_backend()) return 1;
     c977_a2c(argv[1]);
     CHECK(OK(nvn_gpu_close(5000000000ull, &e18)), "C977a close：%s", e18.why);

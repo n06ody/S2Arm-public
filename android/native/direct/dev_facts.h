@@ -45,6 +45,7 @@ struct s2a_dev_facts {
     int have_border; VkPhysicalDeviceCustomBorderColorFeaturesEXT border; uint32_t border_max;
     int have_di; VkPhysicalDeviceDescriptorIndexingFeaturesEXT di;
     int have_vdiv; VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT vdiv; uint32_t vdiv_max;
+    int have_vdiv_khr; VkBool32 vdiv_nonzero_first_instance;
     int have_swapchain_m1; VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT swapchain_m1;
     int have_hqr; VkPhysicalDeviceHostQueryResetFeaturesEXT hqr;
     int have_pipe_cache_ctl; VkPhysicalDevicePipelineCreationCacheControlFeaturesEXT pipe_cache_ctl;

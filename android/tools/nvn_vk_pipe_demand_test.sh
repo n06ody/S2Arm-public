@@ -14,6 +14,10 @@ srcs=("$repo/android/tests/nvn_vk_pipe_demand_test.c" "$repo/android/native/nvn/
 weak=(); [ "$(uname -s)" = Darwin ] && read -r -a weak <<< "$(python3 "$repo/tools/weak_link_decl.py" flags pipedemand)"   # 清单从源码登记生成（nvn_vk_pipe_demand.c「弱链接[pipedemand]」）
 "$cc" -std=gnu11 -DS2A_NVN_PIPE_DEMAND_TEST=1 -O1 -g -pthread -Wall -Wextra -Werror "${incs[@]}" -o "$tmp/t" "${srcs[@]}" "${weak[@]}"
 "$tmp/t"
+# 负对照：关掉抢活，worker 又被停在出队前 → wait 只能超时，steal 用例必须红。
+"$cc" -std=gnu11 -DS2A_NVN_PIPE_DEMAND_TEST=1 -DS2A_DEMAND_NO_STEAL=1 -O1 -g -pthread -Wall -Wextra -Werror "${incs[@]}" -o "$tmp/tneg" "${srcs[@]}" "${weak[@]}"
+if "$tmp/tneg" >/dev/null 2>&1; then echo "【红】 负对照（S2A_DEMAND_NO_STEAL）没红"; exit 1; fi
+echo "负对照：关掉抢活后 steal 用例红"
 "$cc" -std=gnu11 -DS2A_NVN_PIPE_DEMAND_TEST=1 -O1 -g -pthread -fsanitize=address -fno-omit-frame-pointer "${incs[@]}" -o "$tmp/ta" "${srcs[@]}" "${weak[@]}"
 leak=1; [ "$(uname -s)" = Darwin ] && leak=0   # 苹果的 ASan 不支持泄漏检测（设 1 直接中止）
 ASAN_OPTIONS=detect_leaks=$leak "$tmp/ta"

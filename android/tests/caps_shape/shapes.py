@@ -50,6 +50,7 @@ EXT_FEATURES = (('shaderDrawParameters', 'shaderDrawParameters'), ('timelineSema
                 ('descriptorBindingSampledImageUpdateAfterBind', 'diSampledUpdateAfterBind'))
 EXT_PROPERTIES = (('subgroupQuadOperationsInAllStages', 'subgroup_quad_all'),
                   ('maxCustomBorderColorSamplers', 'border_max'), ('maxVertexAttribDivisor', 'divisor_max'),
+                  ('supportsNonZeroFirstInstance', 'divisor_nonzero_first_instance'),
                   ('filterMinmaxSingleComponentFormats', 'minmax_single'), ('filterMinmaxImageComponentMapping', 'minmax_mapping'),
                   ('minImportedHostPointerAlignment', 'host_align'))
 
@@ -213,8 +214,16 @@ def compare(name, got_path):
         if k not in g: bad.append('%s：档案 %r / 生成的没有这项' % (k, v)); continue   # null 也算：值不知道，但这项该现查到
         if v is None: skipped += 1; continue
         if g[k] != v: bad.append('%s：档案 %r / 生成 %r' % (k, v, g[k]))
-    EXTRA_FEATURES = {'.vulkan.features.hostQueryReset', '.vulkan.features.pipelineCreationCacheControl'}
-    extra = sorted(k for k in g if k not in w and k not in EXTRA_FEATURES)
+    extra_queried = {'.vulkan.features.hostQueryReset', '.vulkan.features.pipelineCreationCacheControl'}
+    if z(want['vulkan']['extensions'].get('VK_KHR_vertex_attribute_divisor')) > 0:
+        # Older archives did not query the KHR divisor feature and properties.
+        extra_queried.update({
+            '.vulkan.features.vertexAttributeInstanceRateDivisor',
+            '.vulkan.features.vertexAttributeInstanceRateZeroDivisor',
+            '.vulkan.properties.maxVertexAttribDivisor',
+            '.vulkan.properties.supportsNonZeroFirstInstance',
+        })
+    extra = sorted(k for k in g if k not in w and k not in extra_queried)
     bad += ['%s：生成的多出这项（%r），档案里没有' % (k, g[k]) for k in extra]
     if bad:
         print('FAIL: [%s] 生成的设备档案和 devprofiles/%s.json 不一致（%d 处）：\n  %s' % (name, name, len(bad), '\n  '.join(bad[:40])))
@@ -228,8 +237,10 @@ def compare(name, got_path):
 #   由 adreno 档派生，去掉这三个已转正扩展再改设备版本；期望只由变体自己的版本号决定
 PROMOTED = ('VK_KHR_timeline_semaphore', 'VK_EXT_descriptor_indexing', 'VK_EXT_4444_formats')
 VARIANTS = {'v-api10': '1.0.0', 'v-api11-noext': '1.1.0', 'v-api12-noext': '1.2.0', 'v-api13-noext': '1.3.0', 'v-khr-alias': '1.3.0', 'v-hqr': '1.3.0', 'v-cache-ctl': '1.3.0', 'v-hqr-cache-ctl': '1.3.0'}
-# KHR 别名正控：只列 KHR 版的 index_type_uint8 / swapchain_maintenance1（同一个特性结构），照样挂、照样记，假驱动不判红
-KHR_ALIAS = {'VK_EXT_index_type_uint8': 'VK_KHR_index_type_uint8', 'VK_EXT_swapchain_maintenance1': 'VK_KHR_swapchain_maintenance1'}
+# KHR 别名正控：各扩展只列 KHR。除数特性结构共用，独立 KHR 属性另外核对。
+KHR_ALIAS = {'VK_EXT_index_type_uint8': 'VK_KHR_index_type_uint8',
+             'VK_EXT_swapchain_maintenance1': 'VK_KHR_swapchain_maintenance1',
+             'VK_EXT_vertex_attribute_divisor': 'VK_KHR_vertex_attribute_divisor'}
 
 
 def variants(out):
@@ -244,6 +255,8 @@ def variants(out):
                 assert e in ex, '基准档没列 ' + e
                 ex[k] = ex.pop(e)
             p['vulkan']['extensions'] = dict(sorted(ex.items()))
+            p['vulkan']['properties']['maxVertexAttribDivisor'] = 17
+            p['vulkan']['properties']['supportsNonZeroFirstInstance'] = 0
         elif name == 'v-hqr':
             p['vulkan']['extensions']['VK_EXT_host_query_reset'] = 1
             p['vulkan']['extensions'] = dict(sorted(p['vulkan']['extensions'].items()))
@@ -290,14 +303,18 @@ def check_variant(name, got_path):
             print('FAIL: [%s] pipeline_creation_cache_control 正控：\n  %s' % (name, '\n  '.join(bad))); return 1
         print('PASS: [%s] VK_EXT_pipeline_creation_cache_control：特性位查询与建设备启用一致' % name); return 0
     if name == 'v-khr-alias':
-        # 逐值对照：生成档里这两项必须等于基准档（adreno）的输入值；只查键在不在的话，回填成 0 也会过（#1879 复审）
+        # 逐值对照：只查存在会漏掉把支持位和属性清成零的回归。
         base = load('adreno-8xx-qcom')['vulkan']['features']
         bad = ['只列 KHR 别名时 %s：输入 %r / 生成 %r' % (k, base.get(k), f.get(k))
-               for k in ('indexTypeUint8', 'swapchainMaintenance1') if k not in base or f.get(k) != base[k]]
+               for k in ('indexTypeUint8', 'swapchainMaintenance1', 'vertexAttributeInstanceRateDivisor')
+               if k not in base or f.get(k) != base[k]]
+        for key, value in (('maxVertexAttribDivisor', 17), ('supportsNonZeroFirstInstance', 0)):
+            if pr.get(key) != value:
+                bad.append('%s：期望 %r / 生成 %r' % (key, value, pr.get(key)))
         bad += ['生成的档案不合格：' + b for b in lint.check(got)]
         if bad:
             print('FAIL: [%s] KHR 别名正控：\n  %s' % (name, '\n  '.join(bad))); return 1
-        print('PASS: [%s] 只列 KHR 版 index_type_uint8 / swapchain_maintenance1：照样挂结构、记特性，假驱动放行' % name); return 0
+        print('PASS: [%s] 只列 KHR 别名：UINT8、交换链维护与实例除数特性和属性均正确' % name); return 0
     if name == 'v-hqr':
         bad = []
         if f.get('hostQueryReset') != 1:

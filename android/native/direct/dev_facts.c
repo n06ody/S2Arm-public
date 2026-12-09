@@ -444,7 +444,8 @@ static void query_vulkan(VkPhysicalDevice physical, struct s2a_dev_facts *f) {
         if ((f->have_placed = listed(f, "VK_EXT_map_memory_placed"))) LINK(chain, &placed);
         if ((f->have_border = listed(f, "VK_EXT_custom_border_color"))) LINK(chain, &f->border);
         if ((f->have_di = listed(f, VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME) || api >= VK_API_VERSION_1_2)) LINK(chain, &f->di);
-        if ((f->have_vdiv = listed(f, "VK_EXT_vertex_attribute_divisor"))) LINK(chain, &f->vdiv);   // 只认 EXT：下面属性链挂的是 EXT 的属性结构（KHR 版属性结构是另一个类型）
+        if ((f->have_vdiv = listed(f, VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME) ||
+                            listed(f, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME))) LINK(chain, &f->vdiv);
         if ((f->have_swapchain_m1 = listed(f, "VK_EXT_swapchain_maintenance1") || listed(f, "VK_KHR_swapchain_maintenance1"))) LINK(chain, &f->swapchain_m1);
         if ((f->have_hqr = listed(f, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME) || api >= VK_API_VERSION_1_2)) LINK(chain, &f->hqr);
         if ((f->have_pipe_cache_ctl = listed(f, VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME))) LINK(chain, &f->pipe_cache_ctl);
@@ -461,7 +462,11 @@ static void query_vulkan(VkPhysicalDevice physical, struct s2a_dev_facts *f) {
     VkPhysicalDeviceSubgroupProperties sg = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
     VkPhysicalDeviceCustomBorderColorPropertiesEXT bp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT };
     VkPhysicalDeviceSamplerFilterMinmaxPropertiesEXT mp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_FILTER_MINMAX_PROPERTIES_EXT };
-    VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT vp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT };
+    const int vdiv_khr = f->have_vdiv && listed(f, VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+    VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR vp_khr = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR };
+    VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT vp = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT };
     VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT };
     VkPhysicalDeviceMapMemoryPlacedPropertiesEXT pp = { .sType = S2A_FSTYPE_PLACED_PROPERTIES };
     f->fc = (VkPhysicalDeviceFloatControlsProperties){ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES };
@@ -473,7 +478,8 @@ static void query_vulkan(VkPhysicalDevice physical, struct s2a_dev_facts *f) {
         LINK(chain, &m3); LINK(chain, &sg);
         if (f->have_border) LINK(chain, &bp);
         if ((f->have_minmax = listed(f, "VK_EXT_sampler_filter_minmax"))) LINK(chain, &mp);
-        if (f->have_vdiv) LINK(chain, &vp);
+        if (vdiv_khr) LINK(chain, &vp_khr);
+        else if (f->have_vdiv) LINK(chain, &vp);
         if ((f->have_host_import = listed(f, "VK_EXT_external_memory_host"))) LINK(chain, &hp);
         if (f->have_placed) LINK(chain, &pp);
         // 浮点控制属性：1.2 核心或列了 VK_KHR_shader_float_controls 才挂（同 driverProperties 的挂法）
@@ -491,7 +497,9 @@ static void query_vulkan(VkPhysicalDevice physical, struct s2a_dev_facts *f) {
     f->subgroup_quad_all = sg.quadOperationsInAllStages;
     f->border_max = bp.maxCustomBorderColorSamplers;
     f->minmax_single = mp.filterMinmaxSingleComponentFormats; f->minmax_mapping = mp.filterMinmaxImageComponentMapping;
-    f->vdiv_max = vp.maxVertexAttribDivisor;
+    f->vdiv_max = vdiv_khr ? vp_khr.maxVertexAttribDivisor : vp.maxVertexAttribDivisor;
+    f->have_vdiv_khr = vdiv_khr;
+    f->vdiv_nonzero_first_instance = vp_khr.supportsNonZeroFirstInstance;
     f->host_align = hp.minImportedHostPointerAlignment;
     f->placed_align = pp.minPlacedMemoryMapAlignment;
 
@@ -759,6 +767,8 @@ static void emit_vulkan(struct jw *w, const struct s2a_dev_facts *f) {
             kv_add(t, &n, "filterMinmaxImageComponentMapping", "%d", f->minmax_mapping ? 1 : 0);
         }
         if (f->have_vdiv) kv_add(t, &n, "maxVertexAttribDivisor", "%u", f->vdiv_max);
+        if (f->have_vdiv_khr)
+            kv_add(t, &n, "supportsNonZeroFirstInstance", "%d", f->vdiv_nonzero_first_instance ? 1 : 0);
         if (f->have_host_import) kv_add(t, &n, "minImportedHostPointerAlignment", "%llu", (unsigned long long)f->host_align);
         if (f->have_placed) kv_add(t, &n, "minPlacedMemoryMapAlignment", "%llu", (unsigned long long)f->placed_align);
         kv_add(t, &n, "limits", "%s", "");   // 占位：排序后在这里写整组限值

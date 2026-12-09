@@ -19,6 +19,8 @@
 #pragma weak rp_tex_ensure_storage
 #pragma weak rp_tex_afbc_generation
 #pragma weak nvn_gpu_xfb_set
+// 弱链接[replay]：nvn_gpu_set_vertex_input
+#pragma weak nvn_gpu_set_vertex_input
 
 static uint64_t afbc_generation(void) { return rp_tex_afbc_generation ? rp_tex_afbc_generation() : 0; }
 
@@ -508,7 +510,13 @@ static inline uint64_t rp_pfail_mix(uint64_t h, uint64_t m, const void *p, size_
     return h;
 }
 // 着色器句柄 + 前 nspec 条特化常量 + 描述里阶段表之后的全部字节（调用方先把描述整个清零再填，填充位是 0）
-static rp_pfail_k rp_pfail_key(const nvn_gpu_pipe_desc *d) {
+static rp_pfail_k rp_pfail_key(const nvn_gpu_pipe_desc *d, int vids) {
+    nvn_gpu_pipe_desc key;
+    if (vids) {
+        key = *d;
+        nvn_gpu_pipe_vertex_key_norm(&key);
+        d = &key;
+    }
     static const uint64_t m[2] = {0xff51afd7ed558ccdull, 0xc4ceb9fe1a85ec53ull}, s0[2] = {0x9e3779b97f4a7c15ull, 0x6a09e667f3bcc909ull};
     uint64_t h[2];
     for (int l = 0; l < 2; l++) {
@@ -2334,7 +2342,7 @@ static _Thread_local uint64_t t_dt_last; static _Thread_local int t_dt_step;
 uint64_t rp_draw_resid_ns[11], rp_draw_resid_n[11];   // 下标：0 = 一个计时点都没到；1..9 = 九步（取程序 / 准备 / 取贴图 / 开通道 / 取管线 / 动态 / 绑定 / 交后端 / 收尾）；10 = 别的
 static int dt_step_ix(int step) { switch (step) { case RP_PERF_D_PROG: return 1; case RP_PERF_D_PREP: return 2; case RP_PERF_D_TEX: return 3; case RP_PERF_D_PASS: return 4; case RP_PERF_D_PIPE: return 5;
     case RP_PERF_D_DYN: return 6; case RP_PERF_D_BIND: return 7; case RP_PERF_D_DRAW: return 8; case RP_PERF_D_TAIL: return 9; default: return 10; } }
-#define DT(step) do { if (tm_) { uint64_t n_ = dt_now(); rp_perf_add(step, n_ - dt_); dt_ = n_; t_dt_last = n_; t_dt_step = dt_step_ix(step); } } while (0)
+#define DT(step) do { if (tm_ || ((step) == RP_PERF_D_PROG && dprog_)) { uint64_t n_ = dt_now(); rp_perf_add(step, n_ - dt_); if ((step) == RP_PERF_D_PROG) rp_perf_add(RP_PERF_D_PROG_N, 1); dt_ = n_; t_dt_last = n_; t_dt_step = dt_step_ix(step); } } while (0)
 struct rp_vertex_decode {
     uint32_t mask;
     uint8_t stream[16];
@@ -2700,7 +2708,8 @@ static void rp_draw_body(nvn_gpu_cmd c, const p_draw *dr, const p_draw_idx *di, 
     g_cold_drv.buf = NULL;
     memset(g_ind_drv_ok, 0, sizeof g_ind_drv_ok);
     const int tm_ = rp_tm();   // 采样帧才逐步计时：非采样帧不取时钟、不做原子加
-    uint64_t dt_ = tm_ ? dt_now() : 0;
+    const int dprog_ = tm_ || rp_fr_perf_on();   // nvk_hitch_log：取程序步每帧都计（长帧需要逐帧归因）
+    uint64_t dt_ = dprog_ ? dt_now() : 0;
     uint32_t prim = (uint32_t)(di ? di->prim : dr->prim);
     const uint64_t ind = di ? di->ind : dr->ind;
     const uint64_t mcnt = di ? di->mdi_cnt : dr->mdi_cnt;
@@ -2716,7 +2725,8 @@ static void rp_draw_body(nvn_gpu_cmd c, const p_draw *dr, const p_draw_idx *di, 
         nvn_gpu_caps caps; nvn_gpu_caps_get(&caps);   // 设备没开 drawIndirectCount 就不交（交了后端整段判失败），照旧报名跳过
         if (!(caps.caps & NVN_GPU_CAP_INDIRECT_COUNT)) { skip(g_decoded_count_n ? "indirect_count_unsupported" : "indirect_count_no_device_support", rec); return; }
     }
-    if (ind && (prim == 2 || prim == 7 || prim == 8 || prim == 9 || (di && di->itype == 0))) {
+    if (ind && (prim == 2 || prim == 7 || prim == 8 || prim == 9 ||
+                (di && di->itype == 0 && !(caps_cached()->caps & NVN_GPU_CAP_INDEX_UINT8)))) {
         skip("indirect_topology_or_index_conversion", rec); return;
     }
     same_mode_tick(); same_report();
@@ -3017,7 +3027,7 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
         }
         if (di) {
             const uint8_t *mem = NULL; uint64_t bytes = 0;
-            const uint64_t isz = di->itype == 1 ? 2 : 4;
+            const uint64_t isz = 1u << di->itype;
             // The GPU owns firstIndex/indexCount. Resolve the registered binding tail,
             // not a CPU-derived count, without reading index or argument bytes.
             if (!rp_pool_find(di->ibuf, isz, &mem, &bytes)) { skip("index_buffer_unresolved", rec); return; }
@@ -3499,8 +3509,16 @@ afbc_draw_rebind:;
         nvn_gpu_pipe np = NULL; nvn_gpu_err err = {0};
         const uint64_t pg0_ = tm_ ? dt_now() : 0;
         // 失败表（见 rp_pfail_kind）：表空时不算摘要；在表里 / 还在退避期的不交后端，跳过这笔
+        const int vids = (caps_cached()->caps & NVN_GPU_CAP_VERTEX_INPUT_DYNAMIC) != 0;
+        if (vids && nvn_gpu_set_vertex_input) {
+            if (!nvn_gpu_ok(nvn_gpu_set_vertex_input(c, pd.attr, pd.stream, &err))) {
+                if (nvn_unimpl("gpu", "vertex_input_dynamic", rec) == 1)
+                    nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", err.why);
+                g_skips++; g_pipe = NULL; goto draw_done;
+            }
+        }
         const int pf_have = g_pipe_bad.n || g_pipe_retry.n;
-        rp_pfail_k pfk = {0, 0}; if (pf_have) pfk = rp_pfail_key(&pd);
+        rp_pfail_k pfk = {0, 0}; if (pf_have) pfk = rp_pfail_key(&pd, vids);
         if (pf_have && rp_pfail_hit(&pfk)) { nvn_unimpl("gpu", "pipe_get_cached_fail", rec); g_skips++; g_pipe = NULL; goto draw_done; }
         const poly_st pf_poly0 = pd.poly;   // 点 / 线退回填充重试会改描述；失败表的键按本笔原样算
         int fu_skip = 0;
@@ -3527,7 +3545,7 @@ afbc_draw_rebind:;
             }
             const uint64_t un = nvn_unimpl("gpu", name, rec);
             if (rp_pfail_kind(r.code) != RP_PFAIL_NONE) {   // 记表 + 每类第一次打红行（带原因、签名、程序键）
-                if (!pf_have) { const poly_st cur = pd.poly; pd.poly = pf_poly0; pfk = rp_pfail_key(&pd); pd.poly = cur; }
+                if (!pf_have) { const poly_st cur = pd.poly; pd.poly = pf_poly0; pfk = rp_pfail_key(&pd, vids); pd.poly = cur; }
                 rp_pfail_note(pfk, &pd, r.code, err.why);
             }
             else if (un == 1) nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", err.why);   // 不记表的（会话关闭 / 设备丢失）照旧只报首行

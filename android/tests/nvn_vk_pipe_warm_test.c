@@ -25,6 +25,8 @@ static int g_pipe_get_calls;
 static nvn_gpu_pipe_desc g_last_desc;  // 假 nvn_gpu_pipe_get 收到的描述
 static int g_pipe_fail;
 static uint64_t g_fake_hits = 12345;
+static int g_vids;
+int nvn_vk_pipe_vids_on(void) { return g_vids; }
 
 int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_compute_warm")) return getenv("S2A_COMPUTE_WARM") ? atoi(getenv("S2A_COMPUTE_WARM")) : dflt;
@@ -705,6 +707,60 @@ static int mode_load(void) {
     }
     struct nvk_pipe_rec extra;
     CHECK(nvk_pipe_warm_take(&extra) == 0, "take must end after 3");
+    return g_fail;
+}
+
+static int mode_vids_load(void) {
+    const char *base_dir = getenv("S2A_PW_DIR");
+    char dir[600], manifest[700];
+    CHECK(base_dir && snprintf(dir, sizeof dir, "%s/vids", base_dir) < (int)sizeof dir,
+          "VIDS fixture cache directory");
+    if (g_fail) return g_fail;
+    CHECK(!mkdir(dir, 0700), "create VIDS fixture directory");
+    setenv("S2A_PW_DIR", dir, 1);
+
+    uint8_t id[32];
+    ident_fill(id, 0x64);
+    prog_setup(0x64);
+    nvn_gpu_pipe_desc a;
+    base_desc(&a);
+    nvn_gpu_pipe_desc b = a, other = a;
+    b.attr[0].offset += 4;
+    b.stream[0].stride += 4;
+    other.prim += 1;
+
+    struct nvk_pipe_rec raw_a, raw_b;
+    nvk_pipe_warm_rec_of(&a, id, &raw_a);
+    nvk_pipe_warm_rec_of(&b, id, &raw_b);
+    CHECK(nvk_pipe_warm_hash(&raw_a) != nvk_pipe_warm_hash(&raw_b), "static layouts have distinct keys");
+    for (int i = 0; i < 3; i++) nvk_pipe_warm_note(&a, id);
+    for (int i = 0; i < 3; i++) nvk_pipe_warm_note(&b, id);
+    for (int i = 0; i < 4; i++) nvk_pipe_warm_note(&other, id);
+    nvk_pipe_warm_save();
+    file_path(manifest, sizeof manifest);
+    struct stat before = {0}, after;
+    CHECK(!stat(manifest, &before) && before.st_size == 32 + 3 * (32 + NVK_PW_DESC_BYTES + 4),
+          "static manifest contains 3 unchanged-size records");
+
+    g_vids = 1;  // New session reads the static manifest with dynamic vertices enabled.
+    CHECK(nvk_pipe_warm_hash(&raw_a) == nvk_pipe_warm_hash(&raw_b), "VIDS layouts share one key");
+    CHECK(nvk_pipe_warm_load() == 2, "VIDS load collapses only vertex-layout variants");
+    struct nvk_pipe_rec hot, next;
+    CHECK(nvk_pipe_warm_take(&hot) == 1 && hot.uses == 6, "VIDS uses merge and rank above uses=4");
+    CHECK(!memcmp(hot.desc, raw_b.desc, sizeof hot.desc), "VIDS retains the first raw static recipe");
+    CHECK(nvk_pipe_warm_take(&next) == 1 && next.uses == 4, "different topology remains independent");
+    CHECK(nvk_pipe_warm_take(&next) == 0, "exactly two VIDS warm entries");
+    uint64_t hash_a, hash_b;
+    CHECK(nvk_pipe_warm_miss_key(&a, id, &hash_a) == 1 &&
+          nvk_pipe_warm_miss_key(&b, id, &hash_b) == 1 && hash_a == hash_b,
+          "driver misses for both input layouts see the same warm entry");
+    CHECK(nvk_pipe_warm_build(&hot) == 0, "build normalized warm entry");
+    CHECK(nvk_pipe_warm_miss_key(&a, id, &hash_a) == 2, "both layouts recognize the built warm entry");
+    CHECK(g_last_desc.attr[0].offset == b.attr[0].offset && g_last_desc.stream[0].stride == b.stream[0].stride,
+          "prewarm recipe still carries valid static vertex layout");
+    CHECK(!stat(manifest, &after) && before.st_size == after.st_size, "load preserves original manifest");
+    unlink(manifest);
+    rmdir(dir);
     return g_fail;
 }
 
@@ -1520,7 +1576,7 @@ static int mode_aging_epoch(void) {
 }
 
 static const char *k_modes[] = {"compute", "compute_off", "compute_first", "compute_keep", "fields", "dedup", "collide", "cap", "defcap", "hardcap", "frozen", "lease", "save", "load", "periodic", "save_race",
-                                "tag_reload", "tag_prog", "tag_twin",
+                                "tag_reload", "tag_prog", "tag_twin", "vids_load",
                                 "aging_thrash", "aging_touch", "aging_epoch",
                                 "diag_thrash", "diag_vary", "diag_calm", "diag_evict", "diag_clear", "diag_mt"};
 static const char *k_bad[] = {"magic", "fmt", "descver", "entry", "count", "sum", "trunc", "payload"};
@@ -1584,6 +1640,7 @@ int main(int argc, char **argv) {
                           !strcmp(m, "collide") ? mode_collide : !strcmp(m, "cap") ? mode_cap :
                           !strcmp(m, "defcap") ? mode_defcap : !strcmp(m, "hardcap") ? mode_hardcap :
                           !strcmp(m, "frozen") ? mode_frozen : !strcmp(m, "lease") ? mode_lease :
+                          !strcmp(m, "vids_load") ? mode_vids_load :
                           !strcmp(m, "save_race") ? mode_save_race : !strcmp(m, "tag_reload") ? mode_tag_reload :
                           !strcmp(m, "tag_prog") ? mode_tag_prog : !strcmp(m, "tag_twin") ? mode_tag_twin :
                           !strcmp(m, "aging_thrash") ? mode_aging_thrash : !strcmp(m, "aging_touch") ? mode_aging_touch :

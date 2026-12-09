@@ -136,7 +136,9 @@ int s2a_dev_policy_derive(const struct s2a_dev_policy_inputs *inputs, struct s2a
     item[S2A_POLICY_TEX_BC] = bc_native(facts);
     item[S2A_POLICY_DEPTH_SUBST] = depth_substitution(facts);
     item[S2A_POLICY_PACKED16] = packed16_fallback(facts);
-    item[S2A_POLICY_INDEX_UINT8] = feature_path(facts, VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME,
+    const char *index_ext = extension(facts, "VK_KHR_index_type_uint8") == 1 ?
+        "VK_KHR_index_type_uint8" : VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME;
+    item[S2A_POLICY_INDEX_UINT8] = feature_path(facts, index_ext,
         facts->have_index_u8, facts->index_u8.indexTypeUint8, "indexTypeUint8");
     item[S2A_POLICY_GS_PATH] = facts->features.geometryShader ? unknown("缺 GS+遮挡实测判定")
                                                             : queried(0, "geometryShader=0");

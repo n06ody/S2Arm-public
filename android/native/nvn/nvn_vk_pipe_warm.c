@@ -25,6 +25,7 @@
 #include "nvn_vk_warm_options.h"
 #include "nvn_plat.h"     // nvn_plat_flag / nvn_plat_log
 #include "nvn_fmt_info.h"
+#include "rp_pipe_norm.h"
 #include "rp_shader.h"    // struct rp_prog / rp_shader_prog_identity
 
 // 会话缓存目录（android/native/gfx_plat/nvk_session.c 定义；会话没开返回 NULL）。声明成弱符号：
@@ -41,6 +42,11 @@ int nvk_prog_warm_seed_dir(char *out, size_t n) __attribute__((weak));
 int nvk_prog_warm_contains(const uint8_t identity[32]) __attribute__((weak));
 // 程序清单载入时按本局翻译器改算了身份：本清单引用的旧身份经它换成本局身份（-1 = 程序清单还没定）。
 int nvk_prog_warm_remap(const uint8_t old_id[32], uint8_t new_id[32]) __attribute__((weak));
+
+// 弱链接[pipewarm]：nvn_vk_pipe_vids_on（宿主预热夹具可不链 Vulkan 后端）
+int nvn_vk_pipe_vids_on(void) __attribute__((weak));
+
+static int pw_vids_on(void) { return nvn_vk_pipe_vids_on && nvn_vk_pipe_vids_on(); }
 
 // ---- 文件格式 ----
 // 头 32 字节：magic(8) + 格式版本 + 描述版本（=紧凑配方字节数）+ 条目大小 + 条数 + FNV-1a 整份校验。
@@ -60,7 +66,8 @@ static const char k_magic[8] = {'S', '2', 'A', 'P', 'W', '1', 0, 0};
 _Static_assert(sizeof(blend_st) == 8 && sizeof(ds_st) == 8 && sizeof(poly_st) == 4 && sizeof(va_st) == 4 &&
                sizeof(vs_st) == 8 && sizeof(color_st) == 4 && sizeof(chmask_st) == 4 && sizeof(ms_st) == 10,
                "NVN 状态记录字节宽变了：nvk_pw_desc_write / pw_desc_read 与 NVK_PW_DESC_BYTES 要同批改");
-#define NVK_PW_DESC_SUM (1u + 8u * 4u + 12u + 8u + 8u + 1u + 8u * 8u + 4u + 4u + 10u + 16u * 4u + 16u * 8u + 8u + 4u + 4u)
+#define NVK_PW_VERTEX_OFF (1u + 8u * 4u + 12u + 8u + 8u + 1u + 8u * 8u + 4u + 4u + 10u)
+#define NVK_PW_DESC_SUM (NVK_PW_VERTEX_OFF + 16u * 4u + 16u * 8u + 8u + 4u + 4u)
 _Static_assert(NVK_PW_DESC_SUM == NVK_PW_DESC_BYTES, "紧凑配方的字段长度与 NVK_PW_DESC_BYTES 不一致");
 
 // ---- 状态。全部字段受 g.mu 保护；只有这一把锁 ----
@@ -138,6 +145,12 @@ static uint64_t pw_get64(const uint8_t *b, size_t *at) {
     return v;
 }
 
+static void pw_vertex_write(const nvn_gpu_pipe_desc *d, uint8_t *o, size_t *at) {
+    for (int i = 0; i < 16; i++)
+        pw_put32(o, at, (uint32_t)d->attr[i].fmt | (uint32_t)d->attr[i].offset << 8 | (uint32_t)d->attr[i].stream << 27);
+    for (int i = 0; i < 16; i++) { pw_put32(o, at, d->stream[i].stride); pw_put32(o, at, d->stream[i].divisor); }
+}
+
 // 一条管线描述 → 紧凑字节。st[].sh / nspec / spec / _rsv_prim 不进记录：sh 由程序身份还原，
 // nspec 恒 0（note 处已挡），spec 是它的空参数区，_rsv_prim 是保留位。
 static void pw_desc_write(const nvn_gpu_pipe_desc *d, uint8_t *o) {
@@ -163,9 +176,7 @@ static void pw_desc_write(const nvn_gpu_pipe_desc *d, uint8_t *o) {
     pw_put32(o, &at, (uint32_t)d->color.blend_en | (uint32_t)d->color.logic_op << 8 | (uint32_t)d->color.alpha_func << 12);
     pw_put32(o, &at, d->chmask.mask);
     { const uint8_t *m = &d->ms.enable; for (int i = 0; i < 10; i++) o[at++] = m[i]; }
-    for (int i = 0; i < 16; i++)
-        pw_put32(o, &at, (uint32_t)d->attr[i].fmt | (uint32_t)d->attr[i].offset << 8 | (uint32_t)d->attr[i].stream << 27);
-    for (int i = 0; i < 16; i++) { pw_put32(o, &at, d->stream[i].stride); pw_put32(o, &at, d->stream[i].divisor); }
+    pw_vertex_write(d, o, &at);
     { const ds_st *s = &d->ds;
       pw_put64(o, &at, (uint64_t)s->dt | (uint64_t)s->dw << 1 | (uint64_t)s->df << 2 | (uint64_t)s->st << 6 |
                        (uint64_t)s->sf_f << 7 | (uint64_t)s->sf_b << 11 | (uint64_t)s->fail_f << 15 |
@@ -238,18 +249,32 @@ static int pw_desc_read(const uint8_t *b, uint32_t bytes, nvn_gpu_pipe_desc *d) 
     return 1;
 }
 
+// 键使用当前设备的规则。盘上仍保存原始布局，关掉 VIDS 以后可按静态管线预热。
+static const uint8_t *pw_key_desc(const uint8_t *desc, uint8_t key[NVK_PW_DESC_BYTES], int vids) {
+    if (!vids || desc[0] == 0x80) return desc;
+    nvn_gpu_pipe_desc layout;
+    nvn_gpu_pipe_vertex_key_norm(&layout);
+    memcpy(key, desc, NVK_PW_DESC_BYTES);
+    size_t at = NVK_PW_VERTEX_OFF;
+    pw_vertex_write(&layout, key, &at);
+    return key;
+}
+
 // ---- 散列 / 判等 ----
 // 只需快筛：命中一律再看 identity + 整份字节（pw_same）。
-static uint64_t pw_hash(const uint8_t *desc, const uint8_t ident[32]) {
+static uint64_t pw_hash(const uint8_t *desc, const uint8_t ident[32], int vids) {
+    uint8_t key[NVK_PW_DESC_BYTES];
+    desc = pw_key_desc(desc, key, vids);
     uint64_t h = 1469598103934665603ull;
     for (uint32_t i = 0; i < NVK_PW_DESC_BYTES; i++) h = (h ^ desc[i]) * 1099511628211ull;
     for (int i = 0; i < 32; i++) h = (h ^ ident[i]) * 1099511628211ull;
     return h;
 }
 
-static int pw_same(const struct nvk_pipe_rec *r, const uint8_t *desc, const uint8_t ident[32]) {
-    return r->bytes == NVK_PW_DESC_BYTES && memcmp(r->desc, desc, NVK_PW_DESC_BYTES) == 0 &&
-           memcmp(r->prog_identity, ident, 32) == 0;
+static int pw_same(const struct nvk_pipe_rec *r, const uint8_t *desc, const uint8_t ident[32], int vids) {
+    if (r->bytes != NVK_PW_DESC_BYTES || memcmp(r->prog_identity, ident, 32)) return 0;
+    uint8_t a[NVK_PW_DESC_BYTES], b[NVK_PW_DESC_BYTES];
+    return memcmp(pw_key_desc(r->desc, a, vids), pw_key_desc(desc, b, vids), NVK_PW_DESC_BYTES) == 0;
 }
 
 // ---- 槽位与桶 ----
@@ -631,14 +656,13 @@ void nvk_pipe_warm_rec_of(const nvn_gpu_pipe_desc *d, const uint8_t prog_identit
 static int g_hash_const;   // 用例钩子：见 nvn_vk_pipe_warm.h（读写一律走 __atomic_*）
 
 // 槽里存的散列：note 和 load 都从这里取，钩子开着时两边给同一个常数（否则载入的条目和之后 note 的散列对不上）。
-static uint64_t pw_slot_hash(const uint8_t *desc, const uint8_t ident[32]) {
-    return __atomic_load_n(&g_hash_const, __ATOMIC_ACQUIRE) ? 0x5a5a5a5a5a5a5a5aull : pw_hash(desc, ident);
+static uint64_t pw_slot_hash(const uint8_t *desc, const uint8_t ident[32], int vids) {
+    return __atomic_load_n(&g_hash_const, __ATOMIC_ACQUIRE) ? 0x5a5a5a5a5a5a5a5aull : pw_hash(desc, ident, vids);
 }
 
 uint64_t nvk_pipe_warm_hash(const struct nvk_pipe_rec *rec) {
     if (!rec || rec->bytes != NVK_PW_DESC_BYTES) return 0;
-    if (__atomic_load_n(&g_hash_const, __ATOMIC_ACQUIRE)) return 0x5a5a5a5a5a5a5a5aull;
-    return pw_hash(rec->desc, rec->prog_identity);
+    return pw_slot_hash(rec->desc, rec->prog_identity, pw_vids_on());
 }
 
 void nvk_pipe_warm_test_hash_const(int on) { __atomic_store_n(&g_hash_const, on ? 1 : 0, __ATOMIC_RELEASE); }
@@ -657,7 +681,8 @@ static void pw_note(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
     uint8_t desc[NVK_PW_DESC_BYTES];
     if (compute) { memset(desc, 0, sizeof desc); desc[0] = 0x80; }
     else pw_desc_write(d, desc);
-    uint64_t h = pw_slot_hash(desc, prog_identity);
+    const int vids = pw_vids_on();
+    uint64_t h = pw_slot_hash(desc, prog_identity, vids);
     pthread_mutex_lock(&g.mu);
     if (pw_init_locked() != 0) { pthread_mutex_unlock(&g.mu); return; }
     struct pw_dg_out dgo;                         // 诊断：持锁时备好、解锁后输出的东西
@@ -665,7 +690,7 @@ static void pw_note(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
     if (dgon) pw_dg_call_locked(&dgo);
     for (int i = 0; i < NVK_PW_MEMO; i++) {   // 最近 4 条：同散列且整份相等就只 uses ++，不再拷配方
         int32_t slot = g.memo[i].slot;
-        if (slot >= 0 && g.memo[i].h == h && pw_same(&g.recs[slot], desc, prog_identity)) {
+        if (slot >= 0 && g.memo[i].h == h && pw_same(&g.recs[slot], desc, prog_identity, vids)) {
             if (dgon) dg.c.memo_hits++;
             pw_touch_locked((uint32_t)slot);
             pw_memo_touch_locked(h, slot);
@@ -678,7 +703,7 @@ static void pw_note(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
     {   // 桶链（memo 没挡住时：隔了 4 条以上又回到同一份配方，或第一次见）
         uint32_t b = pw_bucket_of(h, g.nbucket);
         for (int32_t slot = g.bucket[b]; slot >= 0; slot = g.next[slot])
-            if (g.hash[slot] == h && pw_same(&g.recs[slot], desc, prog_identity)) {
+            if (g.hash[slot] == h && pw_same(&g.recs[slot], desc, prog_identity, vids)) {
                 if (dgon) dg.c.chain_hits++;
                 pw_touch_locked((uint32_t)slot);
                 pw_memo_touch_locked(h, (int32_t)slot);
@@ -891,7 +916,7 @@ int nvk_pipe_warm_build(const struct nvk_pipe_rec *rec) {
     pthread_mutex_lock(&g.mu);
     if (rec->plan_slot && rec->plan_slot <= g.plan_n) {
         uint32_t slot = rec->plan_slot - 1;
-        if (pw_same(&g.plan[slot], rec->desc, rec->prog_identity)) g.plan_built[slot] = 1;
+        if (pw_same(&g.plan[slot], rec->desc, rec->prog_identity, pw_vids_on())) g.plan_built[slot] = 1;
     }
     pthread_mutex_unlock(&g.mu);
 out:
@@ -908,12 +933,13 @@ int nvk_pipe_warm_miss_key(const nvn_gpu_pipe_desc *d, const uint8_t identity[32
     if (borrowed == 1) rp_shader_prog_return(identity);
     // 跨进程日志固定按原始程序身份算键；清单则仍按本局代表身份匹配。
     nvk_pipe_warm_rec_of(d, identity, &rec);
-    *hash = nvk_pipe_warm_hash(&rec);
+    const int vids = pw_vids_on();
+    *hash = rec.bytes ? pw_slot_hash(rec.desc, rec.prog_identity, vids) : 0;
     if (!known || !rec.bytes) return -1;
     int state = 0;
     pthread_mutex_lock(&g.mu);
     for (uint32_t i = 0; i < g.plan_n; i++) {
-        if (!pw_same(&g.plan[i], rec.desc, representative)) continue;
+        if (!pw_same(&g.plan[i], rec.desc, representative, vids)) continue;
         state = g.plan_built[i] ? 2 : 1;
         break;
     }
@@ -1092,25 +1118,40 @@ int nvk_pipe_warm_load(void) {
     // 程序身份先换成本局的（程序清单换翻译器后改算过；映射不到的照旧：同一翻译器本来就对）。管线配方本身不重算：
     //   其中取决于翻译结果的字段换翻译器后可能变——变了只是这条预建的管线
     //   不被真实 draw 命中（后端缓存按整份描述判等），不会建错的东西给它用。
-    uint32_t kept = 0, dropped = 0, remapped = 0, file_cnt = cnt;
+    const int vids = pw_vids_on();
+    uint32_t kept = 0, dropped = 0, remapped = 0, merged = 0, file_cnt = cnt;
     for (uint32_t i = 0; i < cnt; i++) {
         const uint8_t *e = buf + NVK_PW_HDR + (size_t)i * NVK_PW_ENTRY;
         uint8_t ident[32];
         if (nvk_prog_warm_remap && nvk_prog_warm_remap(e, ident) == 1) remapped++;
         else memcpy(ident, e, 32);
         if (from_seed && !(nvk_prog_warm_contains && nvk_prog_warm_contains(ident))) { dropped++; continue; }
-        uint32_t k = kept++;
+        const uint8_t *desc = e + 32;
+        const uint32_t uses = pw_r32(desc + NVK_PW_DESC_BYTES);
+        const uint64_t hash = pw_slot_hash(desc, ident, vids);
+        const uint32_t b = pw_bucket_of(hash, g.nbucket);
+        int32_t same = -1;
+        if (vids) {
+            for (int32_t slot = g.bucket[b]; slot >= 0; slot = g.next[slot])
+                if (g.hash[slot] == hash && pw_same(&g.recs[slot], desc, ident, vids)) { same = slot; break; }
+        }
+        if (same >= 0) {
+            g.uses[same] += uses > UINT32_MAX - g.uses[same] ? UINT32_MAX - g.uses[same] : uses;
+            g.recs[same].uses = g.uses[same];
+            merged++;
+            continue;
+        }
+        const uint32_t k = kept++;
         struct nvk_pipe_rec *r = &g.recs[k];
         memcpy(r->prog_identity, ident, 32);
-        memcpy(r->desc, e + 32, NVK_PW_DESC_BYTES);
+        memcpy(r->desc, desc, NVK_PW_DESC_BYTES);
         r->bytes = NVK_PW_DESC_BYTES;
-        r->uses = pw_r32(e + 32 + NVK_PW_DESC_BYTES);
+        r->uses = uses;
         g.uses[k] = r->uses;
         g.seen[k] = cnt - i;   // 文件按热点降序写：前面 = 更近
-        g.hash[k] = pw_slot_hash(r->desc, r->prog_identity);
+        g.hash[k] = hash;
         g.gen[k] = pw_next_gen_locked();   // 槽里换了一份配方：这之前发出去的标签全部作废
         g.used[k] = 1;
-        uint32_t b = pw_bucket_of(g.hash[k], g.nbucket);
         g.next[k] = g.bucket[b];
         g.bucket[b] = (int32_t)k;
     }
@@ -1126,10 +1167,19 @@ int nvk_pipe_warm_load(void) {
         g.plan = (struct nvk_pipe_rec *)malloc((size_t)cnt * sizeof *g.plan);
         // 计算配方排最前（文件顺序 = 热点在前，计算项是后记的、uses 小，原样会排到几千条图形之后）：单条计算管线驱动建要
         //   7–8 秒，比图形贵两个数量级，预热线程还没走到时玩家就撞上了（11-29 真机：撞上时图形才建了 675 / 7903 条）。
-        if (g.plan) { int cs = nvn_plat_flag("nvk_compute_warm", 1);
-            if (cs) for (uint32_t i = 0; i < cnt; i++) if (g.recs[i].desc[0] == 0x80) g.plan[g.plan_n++] = g.recs[i];
+        if (g.plan) {
+            if (merged) pw_build_order_locked(); // 合并 uses 后，按合并后的热度冻结预热顺序。
+            if (nvn_plat_flag("nvk_compute_warm", 1))
+                for (uint32_t i = 0; i < cnt; i++) {
+                    const struct nvk_pipe_rec *r = &g.recs[merged ? (uint32_t)g.order[i] : i];
+                    if (r->desc[0] == 0x80) g.plan[g.plan_n++] = *r;
+                }
             plan_cs = g.plan_n;
-            for (uint32_t i = 0; i < cnt; i++) if (g.recs[i].desc[0] != 0x80) g.plan[g.plan_n++] = g.recs[i]; }
+            for (uint32_t i = 0; i < cnt; i++) {
+                const struct nvk_pipe_rec *r = &g.recs[merged ? (uint32_t)g.order[i] : i];
+                if (r->desc[0] != 0x80) g.plan[g.plan_n++] = *r;
+            }
+        }
         else pw_log(1, "【红】管线预热清单：本局预热集快照分配失败（本局不预热，清单照常记录）");
     }
     if (g.plan_n) {
@@ -1148,6 +1198,7 @@ int nvk_pipe_warm_load(void) {
     g.st.loaded_disk = from_seed ? 0 : cnt;
     pthread_mutex_unlock(&g.mu);
     free(buf);
+    if (merged) pw_log(0, "管线预热清单：按动态顶点输入键合并 %u 条", merged);
     if (from_seed) pw_log(0, "管线预热清单（随包种子，本机还没有清单）：%u 条（程序不在程序清单里的 %u 条不收；程序身份按本局翻译器换过 %u 条；%s）；计算配方 %u 条排最前", (unsigned)cnt, (unsigned)dropped, (unsigned)remapped, seed_path, (unsigned)plan_cs);
     else pw_log(0, "管线预热清单：%u 条（%s，%zu 字节；程序身份按本局翻译器换过 %u 条）；计算配方 %u 条排最前", (unsigned)cnt, path, bytes, (unsigned)remapped, (unsigned)plan_cs);
     return (int)cnt;

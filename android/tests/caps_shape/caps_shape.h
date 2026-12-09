@@ -17,7 +17,7 @@ struct cs_shape {
     const char *driver_name;
     uint64_t max_alloc, host_align;
     uint32_t max_per_set, subgroup_size, subgroup_stages, subgroup_ops;
-    uint32_t subgroup_quad_all, border_max, divisor_max, minmax_single, minmax_mapping;
+    uint32_t subgroup_quad_all, border_max, divisor_max, divisor_nonzero_first_instance, minmax_single, minmax_mapping;
     uint32_t n_heap; struct { uint64_t size; uint32_t flags; } heaps[VK_MAX_MEMORY_HEAPS];
     uint32_t n_type; struct { uint32_t flags, heap; } types[VK_MAX_MEMORY_TYPES];
     uint32_t n_queue; struct { uint32_t flags, count, timestamp_bits; } queues[8];

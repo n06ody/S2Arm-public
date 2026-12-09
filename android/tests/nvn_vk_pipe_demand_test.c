@@ -18,10 +18,13 @@ static nvn_gpu_pipe_desc g_inst_desc;
 static int g_has_inst;
 static int g_fail_next;
 static int g_build_calls;
+static int g_vids;
+int nvn_vk_pipe_vids_on(void) { return g_vids; }
 static int g_try_cached_enable, g_try_cached_calls;
 static nvn_gpu_pipe g_try_cached_pipe;
 static int g_probe_hold, g_probe_entered;
 static int g_gate_hold, g_gate_entered;
+static int g_allow_submit_build, g_last_build_worker = -1;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 int nvn_vk_pipe_try_cached(const nvn_gpu_pipe_desc *d, const uint8_t identity[32], nvn_gpu_pipe *out) {
     (void)identity;
@@ -59,7 +62,8 @@ nvn_gpu_rc nvn_gpu_pipe_get(const nvn_gpu_pipe_desc *d, int mode, nvn_gpu_pipe *
         pthread_cond_broadcast(&g_cv);
         pthread_cond_wait(&g_cv, &g_mu);
     }
-    int fail = g_fail_next || !demand_worker;
+    int fail = g_fail_next || (!demand_worker && !g_allow_submit_build);
+    g_last_build_worker = demand_worker;
     nvn_gpu_pipe built = (nvn_gpu_pipe)(uintptr_t)(0x9000 + g_build_calls);
     if (!fail) { g_inst_desc = *d; g_installed = built; g_has_inst = 1; }
     if (out) *out = fail ? NULL : built;
@@ -68,7 +72,11 @@ nvn_gpu_rc nvn_gpu_pipe_get(const nvn_gpu_pipe_desc *d, int mode, nvn_gpu_pipe *
     if (fail && err) snprintf(err->why, sizeof err->why, "fake compile fail");
     return r;
 }
-int nvn_plat_flag(const char *name, int dflt) { if (!strcmp(name, "nvk_pipe_async")) return 1; return dflt; }
+int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "nvk_pipe_async")) return 1;
+    if (!strcmp(name, "nvk_demand_steal")) return 1;   // 单测显式开抢活；生产缺省 0，三机 AB 后定
+    return dflt;
+}
 static _Atomic int g_start_denial_logs;
 static char g_last_start_denial[160];
 void nvn_plat_log(int level, const char *cls, const char *text) {
@@ -231,6 +239,26 @@ static void check_cold_pair(void) {
           "a mismatched variant cannot produce a pipeline");
 }
 
+static void check_vertex_input_keys(void) {
+    const uint8_t id[32] = {0x41}, other_id[32] = {0x42};
+    nvn_gpu_pipe_desc a = {.prim = 4, .attr = {{.fmt = NVN_FORMAT_RG32F}}, .stream = {{.stride = 8}}};
+    a.st[0].sh = g_prog.sh[0];
+    nvn_gpu_pipe_desc b = a;
+    b.attr[0].offset = 4;
+    b.stream[0].stride = 16;
+    nvn_gpu_pipe first = NULL, second = NULL;
+    g_vids = 1;
+    CHECK(nvn_vk_pipe_demand_kick(&a, id, &first) == NVK_DEMAND_PENDING, "VIDS first layout queues");
+    CHECK(nvn_vk_pipe_demand_wait(&a, id, 2000, &first, NULL, 0) == 0 && first, "VIDS first layout builds");
+    CHECK(nvn_vk_pipe_demand_kick(&b, id, &second) == NVK_DEMAND_READY && second == first,
+          "VIDS demand key reuses the same physical pipeline across different layouts");
+    CHECK(nvn_vk_pipe_demand_kick(&b, other_id, &second) == NVK_DEMAND_PENDING,
+          "VIDS normalization preserves program identity");
+    CHECK(nvn_vk_pipe_demand_wait(&b, other_id, 2000, &second, NULL, 0) == 0 && second && second != first,
+          "VIDS separate program builds independently");
+    g_vids = 0;
+}
+
 int main(void) {
     const enum demand_event safe_order[] = {DEMAND_WORKER_START, DEMAND_WORKER_EXIT, DEMAND_BACKEND_RELEASE};
     const enum demand_event release_while_active[] = {DEMAND_WORKER_START, DEMAND_BACKEND_RELEASE, DEMAND_WORKER_EXIT};
@@ -246,6 +274,7 @@ int main(void) {
     CHECK(atomic_load_explicit(&g_start_denial_logs, memory_order_acquire) == logs_before, "disabled demand start emits no diagnostic");
     CHECK(nvn_vk_pipe_demand_worker_count() == 0, "disabled demand start creates no worker");
     nvn_vk_pipe_demand_test_set_on(1);
+    pthread_mutex_lock(&g_mu); g_allow_submit_build = 1; pthread_mutex_unlock(&g_mu);   // PR-F1：提交线程偷活时 fake 后端也要能建
     int start_lifecycle_lock = nvn_vk_pipe_demand_test_lock_lifecycle();
     CHECK(start_lifecycle_lock == 0, "test holds g_stop_mu for denied-start case");
     if (start_lifecycle_lock == 0) {
@@ -288,6 +317,18 @@ int main(void) {
     nvn_gpu_pipe hit = NULL;
     CHECK(nvn_gpu_pipe_lookup(&a, &hit) && hit == out, "lookup hits after build");
     CHECK(nvn_vk_pipe_demand_state(&a, idA, &cached) == NVK_DEMAND_READY, "state READY");
+
+    // PR-F1：worker 停在出队前，wait 必须在提交线程把队列里的这条摘出来同步建完（g_last_build_worker=0）。
+    // 负对照：-DS2A_DEMAND_NO_STEAL 时 wait 只能等 2 秒超时，下面 CHECK 必红。
+    pthread_mutex_lock(&g_mu); g_last_build_worker = -1; pthread_mutex_unlock(&g_mu);
+    nvn_vk_pipe_demand_test_worker_pause(1);
+    uint8_t idS[32]; set_ident(idS, 0x5B);
+    nvn_gpu_pipe_desc st = a; st.prim = 5;
+    nvn_gpu_pipe sc = NULL;
+    CHECK(nvn_vk_pipe_demand_kick(&st, idS, &sc) == NVK_DEMAND_PENDING, "steal: kick queues while worker paused");
+    int sw = nvn_vk_pipe_demand_wait(&st, idS, 2000, &sc, why, sizeof why);
+    CHECK(sw == 0 && sc != NULL && g_last_build_worker == 0, "steal: wait builds queued job on the submit thread");
+    nvn_vk_pipe_demand_test_worker_pause(0);
 
     k = nvn_vk_pipe_demand_kick(&a, idA, &cached);
     CHECK(k == NVK_DEMAND_READY && cached == out, "second kick READY from cache");
@@ -547,6 +588,7 @@ int main(void) {
         }
         pthread_mutex_lock(&g_mu); g_try_cached_enable = 0; g_try_cached_pipe = NULL; g_probe_hold = 0; pthread_mutex_unlock(&g_mu);
     }
+    check_vertex_input_keys();
     nvn_vk_pipe_demand_stop();
     CHECK(nvn_vk_pipe_demand_quiescent(), "final stop leaves no joinable worker");
     CHECK(nvn_vk_pipe_demand_worker_count() == 0, "final stop leaves no active worker");

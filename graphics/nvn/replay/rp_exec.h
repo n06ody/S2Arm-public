@@ -216,6 +216,8 @@ enum { RP_PERF_SUBMIT_NS, RP_PERF_COMMIT_NS, RP_PERF_SUBS, RP_PERF_WAIT_NS, RP_P
        RP_PERF_P_DSNONE, RP_PERF_P_DSNONE_KB,   // 深度按需（nvk_ds_none）：没挂深度模板附件的通道数 / 因此省掉的载入 + 保存千字节（按深度图那一级的像素数 × 每像素字节，rp_pass.c）
        RP_PERF_D_TOTAL, RP_PERF_PSPLIT_NS,   // 一笔绘制 rp_draw 进门到出门的墙钟（九步之外还有多少）；绘制命令前 pass_split 的耗时（帧回放分项拆「绘制类命令」用，开 nvk_tm_full / nvk_exec_tm）
        RP_PERF_SPLIT_RESERVED, RP_PERF_SUB_MID_EXHAUSTED,
+       RP_PERF_D_PROG_N,   // 取程序步进过的绘制笔数（nvk_hitch_log 帧级账；时间见 RP_PERF_D_PROG）
+       RP_PERF_TEX_DESW_NS,   // CPU 解排（nvn_deswizzle）的帧级耗时（nvk_hitch_log）
        RP_PERF_N };   // P_CONT：同目标续接命中的 SET_RT 次数；P_CLEARONLY：一笔绘制都没有的通道数；P_PARK：记进挂起表的待折清除条数；BIND_FAST：整组绑定直接沿用没重建；TEX_EPOCH：贴图内容检查按纪元跳过的次数；PC_HIT/MISS：后端开通道缓存命中 / 新建   /* FX_*：做完时要写回游戏内存的提交数，和各类回写的个数（事件 / 计数器报告 / 遮挡事件 / 显卡写缓冲） */   // TEX_UP_*：贴图整张上传的次数与千字节；BUF_SYNC_KB：池镜像同步的千字节   // P_*：通道的构成（见 rp_pass.c rp_pass_end）   // D_*：一笔绘制里各步（见 rp_draw.c）
 void rp_perf_add(int i, uint64_t v);
 // 分时读数抽样（#1103）：一笔绘制取 10 次时钟 + 9 次原子加、一次贴图解析取 3 次、一个通道取 5 次，世界稳态每帧合计约 2.2 万次取时钟，占回放线程约 3%。
@@ -257,10 +259,17 @@ void rp_frame_take(uint64_t *exec_ns, uint64_t *draws, uint64_t *subs);   // 取
 // 这一组只在帧边界由上屏线程取走一次（取即清零），累计点与 rp_perf 的 D_* 同源（见 rp_exec.c 的 fr_perf_project）。
 // 口径：取程序 / 顶点流与索引 / 取贴图视图 / 开通道 / 取管线 / 动态状态 / 绑定 / 后端绘制 / 收尾依次占一笔绘制的整段，
 // 派发是一次计算派发的整段；「后端取与设」「管线缓存写盘」嵌套在取管线里，只细分显示、不再加进合计。
-enum { RP_FR_PROG, RP_FR_PREP, RP_FR_TEX, RP_FR_PASS, RP_FR_PIPE, RP_FR_PGET, RP_FR_DYN, RP_FR_BIND, RP_FR_DRAW, RP_FR_TAIL, RP_FR_DISP, RP_FR_PLC, RP_FR_N };
+enum { RP_FR_PROG, RP_FR_PREP, RP_FR_TEX, RP_FR_PASS, RP_FR_PIPE, RP_FR_PGET, RP_FR_DYN, RP_FR_BIND, RP_FR_DRAW, RP_FR_TAIL, RP_FR_DISP, RP_FR_PLC,
+       RP_FR_PROG_N,
+       RP_FR_IMG_N, RP_FR_IMG_NS, RP_FR_BUF_ALLOC_NS, RP_FR_BUF_MAP_NS, RP_FR_VIEW_NS,
+       RP_FR_STG_CP_NS, RP_FR_STG_REC_NS, RP_FR_STG_NEW_N, RP_FR_STG_NEW_B, RP_FR_STG_HIT, RP_FR_STG_MISS, RP_FR_STG_EVICT,
+       RP_FR_DEM_WAIT_NS, RP_FR_DEM_WAIT_N, RP_FR_DEM_QMAX, RP_FR_DEM_CMP_NS, RP_FR_DEM_CMP_N, RP_FR_DEM_CMP_MAX, RP_FR_DEM_CPU,
+       RP_FR_MINFLT, RP_FR_TEX_REG_N, RP_FR_TEX_GAP_P50, RP_FR_TEX_GAP_P90, RP_FR_TEX_DESW_NS,
+       RP_FR_N };
 int rp_fr_perf_on(void);   // 开关（nvk_hitch_log，进程内缓存一次，与长帧日志同一个值）：关着时帧级分项不做任何累计
 void rp_fr_perf_take(uint64_t out[RP_FR_N]);   // [上屏] 取走本帧分项并清零；每帧只调一次（与 rp_frame_take 同一个帧边界）
 int rp_hitch_line(char *b, size_t n, uint64_t gap_ns, uint64_t exec_ns, uint64_t draws, uint64_t subs, const uint64_t fr[RP_FR_N]);   // 长帧行（见 rp_exec.c）
+int rp_hitch_detail_line(char *b, size_t n, const uint64_t fr[RP_FR_N]);   // 长帧第二行：贴图建 / 暂存拆账 / demand 等管线 / 缺页
 uint64_t rp_sub_serial(void);   // 第几次提交（一次提交内可复用的暂存内容按它判）
 void rp_perf_take(uint64_t out[RP_PERF_N]);
 long rp_sub_tid(void);   // 最近一次提交所在线程（三条时间线：比对是不是上屏那条线程）

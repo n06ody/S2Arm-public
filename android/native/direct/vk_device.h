@@ -41,11 +41,13 @@ struct s2a_vk_device {
     int swapchain_maintenance1_enabled;
     int timeline_semaphore_enabled;
     int index_type_uint8_enabled;
+    PFN_vkCmdSetVertexInputEXT set_vertex_input; // 扩展和特性已启用，且入口可用
     int draw_indirect_count_enabled; // KHR extension actually enabled, both entry points present
-    // #977：VK_EXT_vertex_attribute_divisor 的 vertexAttributeInstanceRateDivisor 已启用（实例除数大于 1 要它）；
+    // #977：KHR/EXT vertex_attribute_divisor 的 vertexAttributeInstanceRateDivisor 已启用（实例除数大于 1 要它）；
     // max_vertex_attrib_divisor 是设备上限（未启用时为 0）。
     int vertex_divisor_enabled;
     uint32_t max_vertex_attrib_divisor;
+    int vertex_divisor_requires_zero_first_instance; // KHR 的 supportsNonZeroFirstInstance 为 false
     PFN_vkCmdDrawIndirectCountKHR draw_indirect_count;
     PFN_vkCmdDrawIndexedIndirectCountKHR draw_indexed_indirect_count;
     int shader_draw_parameters_enabled;
@@ -76,6 +78,7 @@ struct s2a_vk_device {
     int calibrated_timestamps;
     VkPhysicalDeviceFeatures core_features;
     uint32_t device_extension_count;
+    int memory_budget_enabled;   // VK_EXT_memory_budget 已启用（只读 heap usage/budget 监控；不参与淘汰）
     // descriptor indexing 仅建可选设备能力；编译器的 non-uniform profile 仍独立关闭。
     // ext_state: -1 枚举失败（未知），0 未列出，1 列出。后续位为物理设备支持，不等于启用。
     int descriptor_indexing_ext_state, descriptor_indexing_enabled;

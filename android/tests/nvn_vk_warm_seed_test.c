@@ -46,6 +46,7 @@ static const int32_t g_abi = 7;
 static char g_warn[4096];   // 本用例所有黄行（拼起来）
 static int g_warnings, g_no_local_info;
 const char *nvn_plat_dir(int which) { return which == NVN_PLAT_DIR_CACHE && g_cache[0] ? g_cache : NULL; }
+int nvn_vk_pipe_vids_on(void) { return 0; } // 该夹具使用静态顶点布局。
 const char *nvk_session_cache_dir(void) { return g_cache[0] ? g_cache : NULL; }
 static int g_nowindow = 1;   // nvk_warm_nowindow：缺省开（同产品缺省）；--installed 旧用例关掉，只测程序清单旁的种子叶子
 int nvn_plat_flag(const char *name, int dflt) { return !strcmp(name, "nvk_warm_nowindow") ? g_nowindow : dflt; }
